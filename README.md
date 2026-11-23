@@ -25,7 +25,7 @@ VHS などのアナログ取り込み動画から AviSynth のスクリプト(.a
 
 Pillow などが入っていなくてもツールは起動しますが、その機能だけ使えなくなります。
 
-**ffmpeg の入れかた:** avs-maker は PATH を使いません。Windows 10/11 なら、コマンドプロンプトで `winget install Gyan.FFmpeg` を実行すると full 版が入ります。入ったあとの `ffmpeg.exe` と `ffprobe.exe` を、通常用と 24p 用の別々のフォルダへコピーし、ツールの画面で `ffmpeg.exe` の場所を選びます。手動で入れる方法や、2つのフォルダの作りかた(24p 用には `avisynth.dll` も置きます)は、[使い方のページ](https://tatata17.github.io/avs-maker/)の「はじめての準備」を見てください。
+**ffmpeg の入れかた:** avs-maker は PATH を使いません。[gyan.dev の ffmpeg ビルド](https://www.gyan.dev/ffmpeg/builds/)から「release builds」の `ffmpeg-release-full.7z` をダウンロードして、7-Zip などで展開します。中の `bin` にある `ffmpeg.exe` と `ffprobe.exe` を、通常用と 24p 用の別々のフォルダへコピーし(例: `C:\ffmpeg\neo` と `C:\ffmpeg\avs375`)、ツールの画面で `ffmpeg.exe` の場所を選びます。24p 用のフォルダには `avisynth.dll` も置きます。くわしくは、[使い方のページ](https://tatata17.github.io/avs-maker/)の「はじめての準備」を見てください。
 
 ## 起動のしかた
 
