@@ -52,7 +52,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -75,11 +75,11 @@ DEFAULTS = {
     "levels": False,      # 明るさ補正は初期はオフ
     "in_low": "16",
     "gamma": "1.0",
-    "in_high": "220",
+    "in_high": "235",     # 235 = 白は変えない（v1.6.0 までは 220 だった。保存済みの設定はそのまま）
     "out_low": "16",
     "out_high": "235",
     "tweak": False,       # 色相・彩度も初期はオフ
-    "hue": "-16",         # ＋で赤寄り、－で緑寄り
+    "hue": "0",           # ＋で赤寄り、－で緑寄り（v1.6.0 までは -16 だった。保存済みの設定はそのまま）
     "sat": "1.0",         # 1.0 = そのまま
     "cast": False,        # 色かぶり補正も初期はオフ
     "cast_by": "0",       # 青 ↔ 黄（−100 〜 +100。＋で黄色寄り＝青かぶりを取る）
@@ -993,6 +993,69 @@ def cast_gains(by, gm):
     b = math.exp(-2 * t / 3 + m / 3)
     k = 1.0 / (0.299 * r + 0.587 * g + 0.114 * b)
     return tuple(round(x * k, 4) for x in (r, g, b))     # avs に書く桁数（小数4桁）にそろえる
+
+
+WHITE_DARK = 40.0          # 白・グレーの見本：これより暗い所は、ノイズで色が安定しないので使わない（表示の明るさ 0〜255）
+WHITE_BRIGHT = 250.0       # これ以上の色がある所は、白飛びで色かぶりが隠れているので使わない
+WHITE_TINT = 0.30          # 色の差がこれより大きい所は、白やグレーではなさそうなので使わない
+WHITE_UNEVEN = 14.0        # 明るさのばらつきがこれより大きい所は、模様や輪郭にかかっているので使わない
+
+
+def patch_block(raw, xr, yr):
+    """画像の (xr, yr)（0〜1の位置）のまわりの小さな範囲の画素（patch_mean と同じ範囲）"""
+    a = np.asarray(raw)
+    h, w = a.shape[:2]
+    r = max(3, w // 120)
+    cx, cy = int(xr * w), int(yr * h)
+    return a[max(0, cy - r):cy + r + 1, max(0, cx - r):cx + r + 1]
+
+
+def white_sample(raw, xr, yr, o):
+    """白・グレーの見本1点を調べる。(色かぶり補正を掛ける直前の色 RGB, 使えない理由 or None)
+    色は、今の明るさ補正・色相彩度を掛けたあと（色かぶり補正の前）の値。色かぶり補正はここに掛かるので、
+    今入っている色かぶり補正の値には左右されない"""
+    block = patch_block(raw, xr, yr)
+    pre, _, _ = simulate_stages(block, dict(o, cast=False))
+    pre = np.clip(pre, 0, 255).reshape(-1, 3)
+    mean = pre.mean(axis=0)
+    luma = 0.299 * mean[0] + 0.587 * mean[1] + 0.114 * mean[2]
+    lumas = pre @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    reason = None
+    if (block.reshape(-1, 3).max(axis=1) >= WHITE_BRIGHT).mean() > 0.1 or mean.max() >= WHITE_BRIGHT:
+        reason = "明るすぎ（白飛び）"
+    elif luma < WHITE_DARK:
+        reason = "暗すぎ"
+    elif float(lumas.std()) > WHITE_UNEVEN:
+        reason = "模様や輪郭にかかっている"
+    elif (mean.max() - mean.min()) / max(mean.max(), 1.0) > WHITE_TINT:
+        reason = "色が濃い（白やグレーではなさそう）"
+    return mean, reason
+
+
+def suggest_cast(colors):
+    """白・グレーの見本の色（色かぶり補正を掛ける直前の RGB のリスト）から、
+    それが無彩色になる色かぶり補正の値 (青↔黄, 緑↔マゼンタ) を出す。複数の点は、点ごとに出した値の平均"""
+    ts, ms = [], []
+    for r, g, b in colors:
+        r, g, b = max(r, 1.0), max(g, 1.0), max(b, 1.0)
+        ts.append(math.log(b / r))        # 青が赤より強いほど ＋（黄のほうへ）
+        ms.append(math.log(g / r))        # 緑が赤より強いほど ＋（マゼンタのほうへ）
+    to_val = lambda x: int(round(max(-100.0, min(100.0, x / CAST_STRENGTH * 100))))
+    return to_val(sum(ts) / len(ts)), to_val(sum(ms) / len(ms))
+
+
+def fmt_signed(v):
+    """色かぶり補正の値の表示（+20 / -10 / 0）"""
+    return f"{v:+d}" if v else "0"
+
+
+def cast_tint(colors, gains):
+    """見本に倍率を掛けたあとの、色のかたより（%）。0 なら完全な無彩色。見本の平均"""
+    out = []
+    for c in colors:
+        v = np.clip(np.asarray(c, dtype=float) * np.asarray(gains, dtype=float), 0, 255)
+        out.append((v.max() - v.min()) / max(v.mean(), 1.0) * 100)
+    return float(np.mean(out))
 
 
 def cast_active(s):
@@ -2073,6 +2136,7 @@ class AssistWindow:
         self.title_label = ttk.Label(top, text="", font=self.app.font_bold)
         self.title_label.pack(side="left")
         self.mode = tk.StringVar(value="split")
+        self.pick = tk.StringVar(value="skin")       # 画像をクリックしたときに登録するもの（skin＝肌 / white＝白・グレー）
         self.zebra = tk.BooleanVar(value=True)
         right = ttk.Frame(top)
         right.pack(side="right")
@@ -2102,8 +2166,14 @@ class AssistWindow:
         self.split_scale.pack(side="left", fill="x", expand=True, padx=6)
         self.legend = ttk.Label(left, foreground="#666", text=(
             "赤の斜線＝白飛び ／ 青の斜線＝黒潰れ ／ オレンジの横線＝色の張り付き ／ 黄色の点線の外＝判定しない所（VHSの端の縁など）\n"
-            "肌の部分をクリック＝肌の見本に登録 ／ 右クリック＝近くの見本を消す"))
+            "画像をクリック＝下で選んだ見本に登録（○＝肌 ／ □＝白・グレー） ／ 右クリック＝近くの見本を消す"))
         self.legend.pack(anchor="w", pady=(2, 0))
+        prow = ttk.Frame(left)
+        prow.pack(anchor="w", pady=(2, 0))
+        ttk.Label(prow, text="クリックで登録するもの：").pack(side="left")
+        for val, text in (("skin", "肌の見本"), ("white", "白・グレーの見本（色かぶり用）")):
+            ttk.Radiobutton(prow, text=text, value=val, variable=self.pick,
+                            command=self.show_pick_section).pack(side="left", padx=(0, 10))
 
         # 右の列は項目が多いので、画面が低いときは縦にスクロールできるようにする
         try:
@@ -2168,6 +2238,18 @@ class AssistWindow:
         self.b_hue.pack(side="left")
         ttk.Button(r3, text="肌の見本を全部消す", command=self.clear_skins).pack(side="left", padx=4)
 
+        f5 = ttk.LabelFrame(side, text="色かぶり（白・グレーの見本）")
+        f5.pack(fill="x", pady=(6, 0))
+        self.white_label = ttk.Label(f5, text="", wraplength=430, justify="left")
+        self.white_label.pack(anchor="w", padx=6, pady=(6, 2))
+        r5 = ttk.Frame(f5)
+        r5.pack(fill="x", padx=6, pady=(0, 6))
+        self.b_cast = ttk.Button(r5, text="提案の値を使う", command=self.apply_cast, state="disabled")
+        self.b_cast.pack(side="left")
+        ttk.Button(r5, text="白・グレーの見本を全部消す", command=self.clear_whites).pack(side="left", padx=4)
+        self.cast_rec = None
+        self.white_bad = {}           # 見本の番号（0〜） → 使えない理由
+
         for wdg, tip in (
             (self.tree, "覚えた場面ごとの判定です。行を選ぶと左に大きく表示します。\n"
                         "白飛び・黒潰れ：模様が消えている部分の割合（判定する範囲の中で）。赤字は多めです。\n"
@@ -2179,6 +2261,12 @@ class AssistWindow:
                         "（夜の場面の真っ黒な空、光っている物など、潰れていて正しい場面に使います）。"),
             (self.b_rec, "おすすめの値を、メイン画面の「明るさ補正」に入れます（選んでいる動画に反映）。"),
             (self.b_hue, "肌の見本が自然な肌色の範囲に入る色相を、メイン画面の「色相・彩度の補正」に入れます。"),
+            (self.b_cast, "提案された値を、メイン画面の「色かぶり補正」に入れます（チェックも入ります。選んでいる動画に反映）。\n"
+                          "見本をクリックしただけでは、設定は変わりません。このボタンを押したときだけ入ります。"),
+            (self.white_label, "「クリックで登録するもの」を「白・グレーの見本」にして、本当は白や灰色のはずの所をクリックします\n"
+                               "（白い服、紙、壁、雲、灰色の道路など）。そこが無彩色になる色かぶり補正の値を計算して、提案します。\n"
+                               "明るすぎる所（白飛び）・暗すぎる所・色が濃い所・模様や輪郭にかかった所は、計算に使いません。\n"
+                               "アニメでは、白い物にわざと色が付けてあることがあります（夕方の場面など）。提案は目安です。"),
             (self.b_sat, "彩度による色の張り付きがほぼ出ない、いちばん大きい彩度（目安）を、メイン画面の「色相・彩度の補正」に入れます。\n"
                          "覚えた場面のプレビュー用の画像から計算した目安です。最後は見た目で決めてください。"),
             (self.b_notweak, "「色相・彩度の補正」と「色かぶり補正」のチェックを外して、値を 0（彩度は 1.0）に戻します（選んでいる動画に反映）。"),
@@ -2206,6 +2294,9 @@ class AssistWindow:
 
     def skins(self):
         return self.app.skins.setdefault(self.path(), []) if self.path() else []
+
+    def whites(self):
+        return self.app.whites.setdefault(self.path(), []) if self.path() else []
 
     def options(self):
         return self.app.options()
@@ -2305,6 +2396,7 @@ class AssistWindow:
         self.update_recommend(o)
         self.update_color(o)
         self.update_skin(o)
+        self.update_white(o)
         self.schedule_render()
 
     def set_summary(self, lines):
@@ -2564,26 +2656,38 @@ class AssistWindow:
         x, y, w, h = self.img_box
         if not (x <= event.x < x + w and y <= event.y < y + h):
             return
-        self.skins().append([n, round((event.x - x) / w, 4), round((event.y - y) / h, 4)])
-        self.app.schedule_save()
-        self.update_skin(self.options())
+        point = [n, round((event.x - x) / w, 4), round((event.y - y) / h, 4)]
+        if self.pick.get() == "white":        # 登録するだけ。設定は変えない（提案を使うかどうかは、ボタンで選ぶ）
+            self.whites().append(point)
+            self.app.schedule_save()
+            self.update_white(self.options())
+            self.show_pick_section()
+        else:
+            self.skins().append(point)
+            self.app.schedule_save()
+            self.update_skin(self.options())
         self.schedule_render()
 
     def on_right_click(self, event):
         if not self.img_box or self.cur is None:
             return
         x, y, w, h = self.img_box
+        white = self.pick.get() == "white"
+        points = self.whites() if white else self.skins()
         best, bi = 18 ** 2, None
-        for i, (n, xr, yr) in enumerate(self.skins()):
+        for i, (n, xr, yr) in enumerate(points):
             if n != self.cur:
                 continue
             d = (x + xr * w - event.x) ** 2 + (y + yr * h - event.y) ** 2
             if d <= best:
                 best, bi = d, i
         if bi is not None:
-            del self.skins()[bi]
+            del points[bi]
             self.app.schedule_save()
-            self.update_skin(self.options())
+            if white:
+                self.update_white(self.options())
+            else:
+                self.update_skin(self.options())
             self.schedule_render()
 
     def clear_skins(self):
@@ -2593,6 +2697,92 @@ class AssistWindow:
                 self.app.schedule_save()
                 self.update_skin(self.options())
                 self.schedule_render()
+
+    def show_pick_section(self):
+        """「白・グレーの見本」を選んだら、右の列のいちばん下（提案の欄）が見えるようにスクロールする"""
+        try:
+            if self.pick.get() == "white":
+                self.win.update_idletasks()
+                self.scol.fit()
+                self.scol.canvas.yview_moveto(1.0)
+        except tk.TclError:
+            pass
+
+    def clear_whites(self):
+        if self.path() and self.app.whites.get(self.path()):
+            if messagebox.askyesno(APP_TITLE, "この動画の白・グレーの見本を全部消しますか？", parent=self.win):
+                self.app.whites[self.path()] = []
+                self.app.schedule_save()
+                self.update_white(self.options())
+                self.schedule_render()
+
+    def update_white(self, o):
+        """白・グレーの見本から、色かぶり補正の値を提案する（表示するだけ。設定は変えない）"""
+        self.cast_rec = None
+        self.white_bad = {}
+        self.b_cast.config(state="disabled", text="提案の値を使う")
+        pts = self.whites()
+        if not pts:
+            self.white_label.config(foreground="", text=nb(
+                "上の「クリックで登録するもの」を「白・グレーの見本」にして、本当は白や灰色のはずの所を"
+                "クリックしてください（場面をまたいで何点でも）。\nそこが無彩色になる色かぶり補正の値を提案します。"))
+            return
+        try:
+            c = parse_color(o)
+        except ValueError:
+            return
+        colors, waiting, reasons = [], 0, {}
+        for i, (n, xr, yr) in enumerate(pts):
+            if n not in self.raws:
+                waiting += 1
+                continue
+            color, reason = white_sample(self.raws[n], xr, yr, o)
+            if reason:
+                self.white_bad[i] = reason
+                reasons[reason] = reasons.get(reason, 0) + 1
+            else:
+                colors.append(color)
+        if waiting and not colors and not reasons:
+            self.white_label.config(foreground="", text="（場面を読み込むと表示されます）")
+            return
+        lines = [f"白・グレーの見本 {len(pts)} 点：使える点 {len(colors)}"
+                 + (f"・使えない点 {sum(reasons.values())}（" + "、".join(f"{k} {v}" for k, v in reasons.items()) + "）"
+                    if reasons else "")]
+        bad = False
+        if not colors:
+            lines.append("計算に使える点がありません。白飛びしていない、明るめの白や灰色の所を選んでください。")
+            bad = True
+        else:
+            by, gm = suggest_cast(colors)
+            now_g = c.get("cast", (1.0, 1.0, 1.0))
+            try:
+                cur = (int(round(float(o.get("cast_by", 0)))), int(round(float(o.get("cast_gm", 0))))) if cast_active(o) else (0, 0)
+            except (TypeError, ValueError):
+                cur = (0, 0)
+            t_now, t_new = cast_tint(colors, now_g), cast_tint(colors, cast_gains(by, gm))
+            lines.append(f"提案：青↔黄 {fmt_signed(by)}・緑↔マゼンタ {fmt_signed(gm)}　（今：{fmt_signed(cur[0])}・{fmt_signed(cur[1])}）")
+            lines.append(f"見本の色のかたより：今 {t_now:.1f}% → 提案の値で {t_new:.1f}%（0% が完全な無彩色）")
+            if abs(by) <= 2 and abs(gm) <= 2:
+                lines.append("色かぶりは、ほとんどありません。補正しなくて大丈夫です。")
+            if (by, gm) == cur:
+                lines.append("今の値は、提案と同じです。")
+            else:                 # 提案を表示するだけ。使うかどうかは、ボタンで選ぶ
+                self.cast_rec = (by, gm)
+                self.b_cast.config(state="normal", text=f"提案の値を使う（{fmt_signed(by)}・{fmt_signed(gm)}）")
+            if len(colors) < 2:
+                lines.append("※1点だけだと当てにならないことがあります。別の場面の白い所も足してください。")
+            lines.append("※作品によっては、白い物にわざと色が付けてあります。使う前に、比較画像で確かめてください。")
+        self.white_label.config(foreground="#b00020" if bad else "", text=nb("\n".join(lines)))
+
+    def apply_cast(self):
+        if self.cast_rec is None:
+            return
+        by, gm = self.cast_rec
+        v = self.app.vars
+        v["cast"].set(True)
+        v["cast_by"].set(str(by))
+        v["cast_gm"].set(str(gm))
+        self.app.status.config(text=f"色かぶり補正を 青↔黄 {fmt_signed(by)}・緑↔マゼンタ {fmt_signed(gm)} にしました")
 
     def apply_rec(self):
         if not self.rec:
@@ -2695,6 +2885,18 @@ class AssistWindow:
             c.create_oval(px - 7, py - 7, px + 7, py + 7, outline="#ffffff", width=2)
             c.create_oval(px - 8, py - 8, px + 8, py + 8, outline="#000000", width=1)
             c.create_text(px + 11, py - 11, text=str(k), fill="#ffffff", anchor="sw")
+        for i, (sn, xr, yr) in enumerate(self.whites()):      # 白・グレーの見本は四角。使えない点は × を付ける
+            if sn != n:
+                continue
+            px, py = x0 + xr * w, y0 + yr * h
+            bad = i in self.white_bad
+            col = "#ff9d9d" if bad else "#ffffff"
+            c.create_rectangle(px - 7, py - 7, px + 7, py + 7, outline=col, width=2)
+            c.create_rectangle(px - 8, py - 8, px + 8, py + 8, outline="#000000", width=1)
+            if bad:
+                c.create_line(px - 6, py - 6, px + 6, py + 6, fill=col, width=2)
+                c.create_line(px - 6, py + 6, px + 6, py - 6, fill=col, width=2)
+            c.create_text(px + 11, py - 11, text=f"白{i + 1}", fill=col, anchor="sw")
 
     def close(self):
         self.app.assistant = None
@@ -2767,6 +2969,7 @@ class App:
         self.marks = {}            # 動画のパス → チェックする場面（フレーム番号のリスト）
         self.mflags = {}           # 動画のパス → {フレーム: {"b": 黒は演出, "w": 白は演出}}
         self.skins = {}            # 動画のパス → 肌の見本 [[フレーム, x(0-1), y(0-1)], ...]
+        self.whites = {}           # 動画のパス → 白・グレーの見本（色かぶり用。形は肌の見本と同じ）
         self.assistant = None      # 補正アシスタントのウインドウ
         self.frame_cache = {}      # 取り出した1コマの控え（同じ場面をすぐ出すため）
         self._batch_running = False
@@ -3464,6 +3667,7 @@ class App:
             self.marks[path] = marks
             self.mflags[path] = mflags
             self.skins[path] = skins
+            self.whites[path] = self.recall_whites(path)
         else:
             s = dict(base)
             if tweak_active(s) or cast_active(s):   # 色の補正は引き継いだだけ、という印（自分で変えると消える）
@@ -3652,6 +3856,17 @@ class App:
         data.setdefault("presets", {})
         return data
 
+    def recall_whites(self, path):
+        """記録から、白・グレーの見本を戻す（ファイルの大きさが同じ＝同じ中身のときだけ。古い記録には無い）"""
+        ent = self.record.get("files", {}).get(os.path.basename(path).lower()) or {}
+        sig = self._file_sig(path)
+        if not (sig and ent.get("size") == sig[0]):
+            return []
+        try:
+            return [[int(a), float(b), float(c)] for a, b, c in ent.get("whites") or []]
+        except (ValueError, TypeError):
+            return []
+
     def recall(self, path):
         """記録から、この動画の設定とカット区間を探す。(設定 or None, 区間 or None)
         同じ場所の同じファイル → 同じ名前のファイル の順に探す。
@@ -3700,6 +3915,7 @@ class App:
                 "marks": list(self.marks.get(p, [])),
                 "mflags": {str(k): v for k, v in self.mflags.get(p, {}).items() if v.get("b") or v.get("w")},
                 "skins": [list(x) for x in self.skins.get(p, [])],
+                "whites": [list(x) for x in self.whites.get(p, [])],
             }
         if len(files) > RECORD_MAX_FILES:      # 古いものから忘れる
             for k in sorted(files, key=lambda k: files[k].get("updated", 0))[:len(files) - RECORD_MAX_FILES]:
@@ -3745,6 +3961,7 @@ class App:
             self.marks.pop(p, None)
             self.mflags.pop(p, None)
             self.skins.pop(p, None)
+            self.whites.pop(p, None)
         self.select_index(first)             # 消したところの次（なければ前）のファイルを選び直す
         self.update_hint()
         self.save_settings()
@@ -3758,6 +3975,7 @@ class App:
             self.marks.pop(p, None)
             self.mflags.pop(p, None)
             self.skins.pop(p, None)
+            self.whites.pop(p, None)
         self.files.clear()
         self.update_hint()
         self.on_select()
@@ -4118,6 +4336,8 @@ class App:
         self.mflags.get(p, {}).pop(n, None)
         if p in self.skins:
             self.skins[p] = [x for x in self.skins[p] if x[0] != n]
+        if p in self.whites:
+            self.whites[p] = [x for x in self.whites[p] if x[0] != n]
         if refresh:
             self.refresh_marks()
             self.schedule_save()
