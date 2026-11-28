@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -52,7 +53,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.6.2"
+APP_VERSION = "1.7.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2020,7 +2021,7 @@ TIPS_BY_TEXT = {
                           "・全部の場面で潰れにくい「入力 黒」「入力 白」のおすすめ値\n"
                           "・肌をクリックして、自然な肌色になる色相のおすすめ値\n"
                           "先にメイン画面で、明るい場面・暗い場面・顔のアップを「この場面を覚える」で登録しておくと便利です。",
-    "この場面を覚える": "今表示している場面を「チェックする場面」に登録します（1本の動画に8つまで）。\n"
+    "この場面を覚える": "今表示している場面を「チェックする場面」に登録します（1本の動画に16まで）。\n"
                         "明るい場面・暗い場面・顔のアップなどを覚えておくと、設定を変えたあとすぐ見直せます。\n"
                         "覚えた場面は動画ごとに記録され、次に同じ動画を追加したときも残っています。",
     "選んだ場面を忘れる": "リストで選んだ場面を消します（Delete キーでも可）。",
@@ -2168,6 +2169,297 @@ def suggest_hue(means, o):
     return best[0], best[1]
 
 
+# ---------------------------------------------------------------- 動画全体を調べる（判定に向いた場面を自動で選ぶ）
+# 動画を小さく縮めながら最後まで読み、コマごとの特徴（暗い所・明るい所・色の濃さ・白っぽい所など）を記録して、
+# 判定に効く場面を選ぶ。選んだ場面は「覚えた場面」に足すだけで、設定・avs には触らない。
+# 記録は avs_maker_scan フォルダに残し、場面を選び直すときに、動画を読み直さなくて済むようにする。
+SCAN_W, SCAN_H = 160, 120        # 調べるときの大きさ（画素を間引くだけ。ならさないので、暗い点・明るい点が残る）
+SCAN_PICKS = 8                   # 自動で選ぶ場面の数
+MARK_MAX = 16                    # 1本の動画で覚えておける場面の数（手で覚えた分と、自動で選んだ分の合計）
+SCAN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "avs_maker_scan")
+SCAN_KEEP = 40                   # 残しておく記録の数（古いものから消す）
+SCAN_FORMAT = 1
+(F_LO, F_HI, F_MEAN, F_STD, F_U, F_V, F_SAT, F_SATM, F_WFRAC, F_WT, F_WM, F_ROUGH) = range(12)
+SCAN_SPAN_MIN = 40.0             # 暗い所と明るい所の差がこれより小さいコマは使わない（真っ黒・単色・ブルーバックなど）
+SCAN_FADE = 4.0                  # 前後 0.5 秒で、全体の明るさがこれより変わるコマは使わない（フェード・場面の変わり目・点滅）
+SCAN_ROUGH = 0.7                 # 隣どうしの画素の差が大きすぎるコマは使わない（砂嵐など。ふつうの絵は 0.1〜0.4）
+SCAN_DIFF = 0.35                 # 選んだ場面どうしは、画面の特徴がこれ以上ちがうこと（似た場面ばかり選ばないため）
+
+
+class ScanCancelled(Exception):
+    pass
+
+
+def scan_features(buf):
+    """小さくしたコマ（n, 高さ, 幅, 3 の uint8）から、コマごとの特徴（n, 12）を出す"""
+    y0, y1, x0, x1 = judge_area(SCAN_H, SCAN_W)
+    a = buf[:, y0:y1, x0:x1].astype(np.float32)
+    n = a.shape[0]
+    R, G, B = a[..., 0], a[..., 1], a[..., 2]
+    Yf = 0.299 * R + 0.587 * G + 0.114 * B
+    flat = Yf.reshape(n, -1)
+    Yv = 16.0 + flat * (219.0 / 255.0)
+    out = np.zeros((n, 12), dtype=np.float32)
+    out[:, F_LO] = np.percentile(Yv, 0.5, axis=1)
+    out[:, F_HI] = np.percentile(Yv, 99.9, axis=1)
+    out[:, F_MEAN] = Yv.mean(axis=1)
+    out[:, F_STD] = Yv.std(axis=1)
+    U = ((B - Yf) / 1.772 * (224.0 / 255.0)).reshape(n, -1)
+    V = ((R - Yf) / 1.402 * (224.0 / 255.0)).reshape(n, -1)
+    out[:, F_U] = U.mean(axis=1)
+    out[:, F_V] = V.mean(axis=1)
+    mag = np.hypot(U, V)
+    out[:, F_SAT] = np.percentile(mag, 95, axis=1)
+    out[:, F_SATM] = mag.mean(axis=1)
+    mx, mn = a.max(axis=-1), a.min(axis=-1)
+    white = ((Yf >= WHITE_AUTO_LUMA) & ((mx - mn) <= WHITE_AUTO_TINT * np.maximum(mx, 1.0)) & (mx < WHITE_CLIPPED)).reshape(n, -1)
+    cnt = white.sum(axis=1)
+    out[:, F_WFRAC] = cnt / white.shape[1]
+    sums = (a.reshape(n, -1, 3) * white[..., None]).sum(axis=1)
+    col = np.maximum(sums / np.maximum(cnt, 1)[:, None], 1.0)
+    has = cnt > 0
+    out[:, F_WT] = np.where(has, np.log(col[:, 2] / col[:, 0]) / CAST_STRENGTH * 100, 0.0)
+    out[:, F_WM] = np.where(has, np.log(col[:, 1] / col[:, 0]) / CAST_STRENGTH * 100, 0.0)
+    out[:, F_ROUGH] = np.abs(np.diff(Yf, axis=2)).mean(axis=(1, 2)) / (flat.std(axis=1) + 1.0)
+    return out
+
+
+def scan_ranges(cuts, nframes):
+    """調べる範囲 [(開始, 終了), …]（両端を含む）。「残す区間」があればその中だけ、なければ動画全体"""
+    last = max(int(nframes) - 1, 0)
+    cuts = normalize_cuts(cuts or [])
+    if not cuts:
+        return [(0, last)]
+    return [(max(0, s), min(e, last)) for s, e, _ in cuts if s <= last]
+
+
+def ranges_frames(ranges):
+    return sum(e - s + 1 for s, e in ranges)
+
+
+def scan_video(ffmpeg, path, fps, ranges, on_progress, stop, holder):
+    """動画（の ranges の中）を全コマ読んで、(フレーム番号の配列, 特徴の配列) を返す。
+    stop（threading.Event）が立ったら ffmpeg を止めて ScanCancelled。holder["proc"] に、動いている ffmpeg を入れる"""
+    total = ranges_frames(ranges)
+    size = SCAN_W * SCAN_H * 3
+    batch = 48
+    frames, feats, done = [], [], 0
+    for s, e in ranges:
+        want = e - s + 1
+        cmd = [ffmpeg, "-v", "error", "-nostdin"]
+        if s > 0:
+            cmd += ["-ss", f"{max(0.0, (s - 0.3) / fps):.4f}"]
+        cmd += ["-i", path, "-frames:v", str(want), "-an", "-sn",
+                "-vf", f"scale={SCAN_W}:{SCAN_H}:flags=neighbor",
+                "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+        with tempfile.TemporaryFile() as errf:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, stdin=subprocess.DEVNULL,
+                                    creationflags=NOCONSOLE)
+            holder["proc"] = proc
+            got, rest = 0, b""
+            try:
+                while True:
+                    if stop.is_set():
+                        raise ScanCancelled()
+                    chunk = proc.stdout.read(size * batch)
+                    if not chunk:
+                        break
+                    data = rest + chunk
+                    k = len(data) // size
+                    rest = data[k * size:]
+                    if k:
+                        buf = np.frombuffer(data, dtype=np.uint8, count=k * size).reshape(k, SCAN_H, SCAN_W, 3)
+                        feats.append(scan_features(buf))
+                        frames.append(np.arange(s + got, s + got + k, dtype=np.int32))
+                        got += k
+                        done += k
+                        on_progress(min(done, total), total)
+                proc.wait()
+                if stop.is_set():
+                    raise ScanCancelled()
+                if got == 0:
+                    errf.seek(0)
+                    msg = errf.read().decode(errors="replace").strip().splitlines()
+                    raise RuntimeError(msg[-1] if msg else "ffmpeg が映像を返しませんでした")
+            finally:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+                holder["proc"] = None
+    if not frames:
+        raise RuntimeError("調べるコマがありませんでした")
+    return np.concatenate(frames), np.concatenate(feats)
+
+
+def scan_valid(frames, feats, fps):
+    """場面の候補にできるコマ（True）と、外した理由ごとの数。
+    外すもの：真っ黒・単色、フェードや場面の変わり目（前後 0.5 秒で明るさが変わる）、砂嵐のようなノイズ"""
+    n = len(frames)
+    idx = np.arange(n)
+    k = max(1, int(round(fps * 0.5)))
+    mean = feats[:, F_MEAN]
+    prev, nxt = np.maximum(idx - k, 0), np.minimum(idx + k, n - 1)
+    # 続いていない所（残す区間の境目・動画の端）をまたいでは比べない
+    dp = np.where(frames - frames[prev] == idx - prev, np.abs(mean - mean[prev]), 0.0)
+    dn = np.where(frames[nxt] - frames == nxt - idx, np.abs(mean[nxt] - mean), 0.0)
+    flat = (feats[:, F_HI] - feats[:, F_LO]) < SCAN_SPAN_MIN
+    noise = feats[:, F_ROUGH] > SCAN_ROUGH
+    moving = (dp > SCAN_FADE) | (dn > SCAN_FADE)
+    valid = ~(flat | noise | moving)
+    why = {"flat": int(flat.sum()), "noise": int((noise & ~flat).sum()), "moving": int((moving & ~flat & ~noise).sum())}
+    return valid, why
+
+
+def _median3(v):
+    """前後1コマとの中央値（1コマだけの傷やノイズで、暗い所・明るい所が決まらないように）"""
+    p = np.concatenate([v[:1], v[:-1]])
+    q = np.concatenate([v[1:], v[-1:]])
+    return np.median(np.stack([p, v, q]), axis=0)
+
+
+def pick_scenes(frames, feats, fps, ranges, existing, skip, count):
+    """判定に向いた場面を count 個まで選ぶ。[(フレーム番号, 選んだ理由), …] と、候補から外したコマの数。
+    existing（もう覚えている場面）と似た場面・近い場面は選ばない。skip（利用者が外した場面）の近くも選ばない。
+    時間が離れているだけでなく、画面の特徴（明るさ・コントラスト・色の向き・色の濃さ）もちがう場面を選ぶ"""
+    valid, why = scan_valid(frames, feats, fps)
+    inr = np.zeros(len(frames), dtype=bool)
+    for s, e in ranges:
+        inr |= (frames >= s) & (frames <= e)
+    cand = valid & inr
+    for f in skip:
+        cand &= np.abs(frames - int(f)) > int(fps * 2)
+    why = dict(why, total=int(inr.sum()), cand=int(cand.sum()))
+    if count <= 0 or not cand.any():
+        return [], why
+    min_gap = int(max(10 * fps, inr.sum() / 60))
+    z = np.stack([feats[:, F_MEAN] / 30, feats[:, F_STD] / 20, feats[:, F_U] / 12,
+                  feats[:, F_V] / 12, feats[:, F_SATM] / 12], axis=1)
+    lo, hi = _median3(feats[:, F_LO]), _median3(feats[:, F_HI])
+    picked, result = [], []
+    for f in existing:
+        i = int(np.argmin(np.abs(frames - int(f))))
+        if abs(int(frames[i]) - int(f)) <= fps:
+            picked.append(i)
+
+    def choose(pool, label, score, force=False):
+        if len(result) >= count:
+            return
+        m = cand & pool
+        if force and any(m[i] for i in picked):
+            return                              # いちばん暗い・明るい場面は、もう一覧にある
+        for i in picked:
+            m &= np.abs(frames - frames[i]) >= min_gap
+        ids = np.nonzero(m)[0]
+        if not len(ids):
+            return
+        if picked:
+            d = np.min(np.stack([np.linalg.norm(z[ids] - z[i], axis=1) for i in picked]), axis=0)
+            if d.max() < SCAN_DIFF and not force:
+                return                          # 似た場面しか残っていない
+            best = int(ids[int(np.argmax(d))])
+        else:
+            best = int(ids[int(np.argmax(score[ids]))])
+        picked.append(best)
+        result.append((int(frames[best]), label))
+
+    c = cand
+    mean, sat, wf = feats[:, F_MEAN], feats[:, F_SAT], feats[:, F_WFRAC]
+    choose(lo <= lo[c].min() + 1.5, "いちばん暗い所がある", -lo, force=True)
+    choose(hi >= hi[c].max() - 1.5, "いちばん明るい所がある", hi, force=True)
+    choose(sat >= sat[c].max() * 0.92, "色がいちばん濃い", sat)
+    wmax = float(wf[c].max())
+    if wmax >= 0.03:
+        choose(wf >= max(0.03, wmax * 0.6), "白っぽい所が多い", wf)
+    choose(mean <= np.percentile(mean[c], 5), "全体が暗い", -mean)
+    choose(mean >= np.percentile(mean[c], 95), "全体が明るい", mean)
+    if wmax >= 0.03:
+        choose(wf >= 0.03, "白っぽい所がある", wf)
+    while len(result) < count:
+        before = len(result)
+        choose(np.ones(len(frames), dtype=bool), "ほかと傾向がちがう", mean)
+        if len(result) == before:
+            break
+    return sorted(result), why
+
+
+def scan_cache_base(path, sig):
+    """記録のファイル名（拡張子なし）。同じ名前でも、大きさ・更新日時が違えば別の記録になる"""
+    name = os.path.basename(path)
+    h = hashlib.sha1(f"{name.lower()}|{sig[0]}|{sig[1]}".encode("utf-8")).hexdigest()[:16]
+    return os.path.join(SCAN_DIR, h)
+
+
+def save_scan_meta(scan):
+    """記録のうち、小さい部分（調べた範囲・外した場面・選んだ場面）だけを書く"""
+    meta = {k: scan[k] for k in ("format", "name", "size", "mtime", "fps", "nframes", "ranges",
+                                 "elapsed", "when", "skip", "picked")}
+    tmp = scan["base"] + ".json.tmp"
+    try:
+        os.makedirs(SCAN_DIR, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False)
+        os.replace(tmp, scan["base"] + ".json")
+        return True
+    except OSError:
+        return False
+
+
+def save_scan(scan):
+    """調べた結果を avs_maker_scan フォルダに残す（次に開いたときも、動画を読み直さなくて済むように）"""
+    tmp = scan["base"] + ".tmp.npz"
+    try:
+        os.makedirs(SCAN_DIR, exist_ok=True)
+        np.savez_compressed(tmp, frames=scan["frames"], feats=scan["feats"])
+        os.replace(tmp, scan["base"] + ".npz")
+    except OSError:
+        return False
+    ok = save_scan_meta(scan)
+    try:                                 # 古い記録を消す
+        metas = sorted((os.path.join(SCAN_DIR, n) for n in os.listdir(SCAN_DIR) if n.endswith(".json")),
+                       key=os.path.getmtime, reverse=True)
+        for old in metas[SCAN_KEEP:]:
+            for p in (old, old[:-5] + ".npz"):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return ok
+
+
+def load_scan(path, sig):
+    """残してある記録を読む。無い・壊れている・動画が変わっている（大きさ・更新日時が違う）ときは None"""
+    base = scan_cache_base(path, sig)
+    try:
+        with open(base + ".json", encoding="utf-8") as f:
+            meta = json.load(f)
+        if meta.get("format") != SCAN_FORMAT or meta.get("size") != sig[0] or meta.get("mtime") != sig[1]:
+            return None
+        with np.load(base + ".npz") as d:
+            frames, feats = d["frames"].astype(np.int32), d["feats"].astype(np.float32)
+        if frames.ndim != 1 or feats.shape != (len(frames), 12) or not len(frames):
+            return None
+        return {
+            "format": SCAN_FORMAT, "base": base, "name": str(meta.get("name", "")),
+            "size": sig[0], "mtime": sig[1], "fps": float(meta["fps"]), "nframes": int(meta["nframes"]),
+            "ranges": [(int(s), int(e)) for s, e in meta["ranges"]],
+            "elapsed": float(meta.get("elapsed", 0)), "when": float(meta.get("when", 0)),
+            "skip": [int(x) for x in meta.get("skip", [])],
+            "picked": {str(int(k)): str(v) for k, v in (meta.get("picked") or {}).items()},
+            "frames": frames, "feats": feats,
+        }
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 class AssistWindow:
     """別ウインドウ：覚えた場面を大きく表示して、白飛び・黒潰れの判定、おすすめの明るさ、肌の色を見る"""
 
@@ -2190,6 +2482,9 @@ class AssistWindow:
         self._refresh_job = None
         self.rec = None
         self.hue_rec = None
+        self.sq = queue.Queue()   # 動画全体を調べる：別スレッドからの知らせ
+        self.scan_job = None      # 調べている最中の情報（path / stop / holder / t0 / done / total）
+        self.scan_note = ""       # 最後の結果のひとこと（中止した・エラーなど）
         self.build()
         self.refresh(reload=True)
         self.win.after(150, self.poll)
@@ -2264,7 +2559,10 @@ class AssistWindow:
             self.tree.column(c, width=wid, minwidth=40, anchor="center", stretch=(c == "t"))
         self.tree.tag_configure("warn", foreground="#b00020")
         self.tree.tag_configure("muted", foreground="#888")
-        self.tree.pack(fill="both", expand=True, padx=6, pady=(6, 2))
+        tsb = ttk.Scrollbar(f1, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=tsb.set)
+        tsb.pack(side="right", fill="y", pady=(6, 2))
+        self.tree.pack(fill="both", expand=True, padx=(6, 0), pady=(6, 2))
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.on_tree_select())
         self.tree.bind("<Button-1>", self.on_tree_click, add="+")
         brow = ttk.Frame(f1)
@@ -2273,6 +2571,21 @@ class AssistWindow:
         ttk.Button(brow, text="選んだ場面を忘れる", command=self.forget_scene).pack(side="left", padx=4)
         self.summary_box = ttk.Frame(f1)        # まとめ（1行ずつ色を変えられるように、行ごとのラベルにする）
         self.summary_box.pack(fill="x", padx=6, pady=(0, 6))
+
+        f6 = ttk.LabelFrame(side, text="動画全体を調べる（場面を自動で選ぶ）")
+        f6.pack(fill="x", pady=(0, 6))
+        self.scan_label = ttk.Label(f6, text="", wraplength=430, justify="left")
+        self.scan_label.pack(anchor="w", padx=6, pady=(6, 2))
+        self.scan_bar = ttk.Progressbar(f6, maximum=1000)
+        r6 = ttk.Frame(f6)
+        r6.pack(fill="x", padx=6, pady=(0, 6))
+        self.scan_row = r6
+        self.b_scan = ttk.Button(r6, text="動画全体を調べる", command=self.start_scan)
+        self.b_scan.pack(side="left")
+        self.b_scan_stop = ttk.Button(r6, text="中止", command=self.stop_scan, state="disabled")
+        self.b_scan_stop.pack(side="left", padx=4)
+        self.b_repick = ttk.Button(r6, text="場面を選び直す", command=self.repick, state="disabled")
+        self.b_repick.pack(side="left")
 
         f2 = ttk.LabelFrame(side, text="おすすめの明るさ（Levels）")
         f2.pack(fill="x", pady=(0, 6))
@@ -2330,6 +2643,14 @@ class AssistWindow:
                         "「黒は演出」「白は演出」の欄を押すと ☑ になり、その場面のその判定を、おすすめ値の計算から外します\n"
                         "（夜の場面の真っ黒な空、光っている物など、潰れていて正しい場面に使います）。"),
             (self.b_rec, "おすすめの値を、メイン画面の「明るさ補正」に入れます（選んでいる動画に反映）。"),
+            (self.b_scan, "動画を最初から最後まで読んで（「残す区間」があればその中だけ）、判定に向いた場面を自動で選び、\n"
+                          f"上の一覧に足します（{SCAN_PICKS} つ前後）。いちばん暗い所・明るい所がある場面、色が濃い場面、白っぽい所がある場面などを、\n"
+                          "似た場面ばかりにならないように選びます。設定は変わりません。\n"
+                          "時間がかかります（動画の長さとパソコンによります。長い動画だと10分以上）。調べている間も、ほかの操作はできます。\n"
+                          "真っ黒・単色のコマ、フェードや場面の変わり目、砂嵐のようなノイズは、候補から外します。"),
+            (self.b_scan_stop, "調べるのをやめます。途中までの結果は残しません（一覧も変わりません）。"),
+            (self.b_repick, "調べた結果をもう一度使って、足りない分の場面を選び直します（動画は読み直しません）。\n"
+                            "自動で選ばれた場面のうち、いらないものを「選んだ場面を忘れる」で消してから押すと、別の場面が入ります。"),
             (self.b_hue, "肌の見本が自然な肌色の範囲に入る色相を、メイン画面の「色相・彩度の補正」に入れます。"),
             (self.b_cast, "提案された値を、メイン画面の「色かぶり補正」に入れます（チェックも入ります。選んでいる動画に反映）。\n"
                           "見本をクリックしただけでは、設定は変わりません。このボタンを押したときだけ入ります。"),
@@ -2400,6 +2721,201 @@ class AssistWindow:
             self.cur = frames[0] if frames else None
         self.start_loading()
         self.analyze_all()
+        self.update_scan_ui()
+
+    # ----- 動画全体を調べる
+    def scan_cover(self, scan, ranges):
+        """今の「残す区間」のうち、調べ終わっているコマの割合（0〜1）"""
+        total = ranges_frames(ranges)
+        got = 0
+        for s, e in ranges:
+            for a, b in scan["ranges"]:
+                got += max(0, min(e, b) - max(s, a) + 1)
+        return got / total if total else 1.0
+
+    def update_scan_ui(self):
+        job, path = self.scan_job, self.path()
+        info = self.app.cur_info()
+        try:
+            if job:
+                frac = job["done"] / job["total"] if job["total"] else 0.0
+                el = time.time() - job["t0"]
+                rate = job["done"] / el if el > 0.5 else 0.0
+                left = f"・残り 約 {fmt_dur((job['total'] - job['done']) / rate)}" if rate > 0 and job["done"] else ""
+                who = "" if job["path"] == path else f"「{os.path.basename(job['path'])}」を"
+                self.scan_label.config(foreground="", text=nb(
+                    f"{who}調べています… {frac * 100:.0f}%（{job['done']:,} / {job['total']:,} コマ"
+                    + (f"・毎秒 {rate:.0f} コマ" if rate else "") + left + "）\n"
+                    "調べている間も、ほかの操作はできます。"))
+                self.scan_bar.configure(value=int(frac * 1000))
+                if not self.scan_bar.winfo_ismapped():
+                    self.scan_bar.pack(fill="x", padx=6, pady=(0, 4), before=self.scan_row)
+                self.b_scan.config(state="disabled")
+                self.b_scan_stop.config(state="normal")
+                self.b_repick.config(state="disabled")
+                return
+            if self.scan_bar.winfo_ismapped():
+                self.scan_bar.pack_forget()
+            self.b_scan_stop.config(state="disabled")
+            scan = self.app.get_scan(path) if path else None
+            ok = bool(path and info and self.app.tool("ffmpeg"))
+            lines, warn = [], False
+            if not scan:
+                self.b_scan.config(state="normal" if ok else "disabled", text="動画全体を調べる")
+                self.b_repick.config(state="disabled")
+                lines.append(f"動画を最初から最後まで読んで、判定に向いた場面を {SCAN_PICKS} つ前後、自動で選んで上の一覧に足します"
+                             "（設定は変わりません）。時間がかかります。")
+                if info and path:
+                    ranges = scan_ranges(self.app.cuts.get(path), info["nframes"])
+                    part = "「残す区間」の中だけ" if self.app.cuts.get(path) else "動画全体"
+                    lines.append(f"調べる範囲：{part}（{ranges_frames(ranges):,} コマ）")
+            else:
+                ranges = scan_ranges(self.app.cuts.get(path), info["nframes"]) if info else scan["ranges"]
+                when = time.strftime("%m/%d %H:%M", time.localtime(scan["when"])) if scan["when"] else ""
+                lines.append(f"調べ終わっています（{when}・{len(scan['frames']):,} コマ・かかった時間 {fmt_dur(scan['elapsed'])}）。"
+                             "場面を選び直すときは、動画を読み直しません。")
+                marks = self.frames()
+                fps = info["fps"] if info else scan["fps"]
+                mine = [(int(k), v) for k, v in scan["picked"].items() if int(k) in marks]
+                if mine:
+                    lines.append("自動で選んだ場面：" + " ／ ".join(f"{fmt_tc(n, fps)}＝{v}" for n, v in sorted(mine)))
+                if self.scan_cover(scan, ranges) < 0.98:
+                    lines.append("「残す区間」が変わって、まだ調べていない所があります。その分も見るには、もう一度調べてください。")
+                    warn = True
+                self.b_scan.config(state="normal" if ok else "disabled", text="もう一度調べる")
+                self.b_repick.config(state="normal")
+            if self.scan_note:
+                lines.append(self.scan_note)
+            self.scan_label.config(foreground=WARN_COLOR if warn else "", text=nb("\n".join(lines)))
+        except tk.TclError:
+            pass
+
+    def start_scan(self):
+        if self.scan_job:
+            return
+        path, info, ffmpeg = self.path(), self.app.cur_info(), self.app.tool("ffmpeg")
+        sig = self.app._file_sig(path) if path else None
+        if not (path and info and ffmpeg and sig):
+            messagebox.showinfo(APP_TITLE, "動画の長さがまだ分かりません（ffmpeg が見つからないか、動画を読めません）。", parent=self.win)
+            return
+        ranges = scan_ranges(self.app.cuts.get(path), info["nframes"])
+        total = ranges_frames(ranges)
+        if total <= 0:
+            return
+        if self.app.running and not messagebox.askyesno(
+                APP_TITLE, "エンコード中です。同時に調べると、どちらも遅くなります。調べ始めますか？", parent=self.win):
+            return
+        job = {"path": path, "stop": threading.Event(), "holder": {}, "t0": time.time(), "done": 0, "total": total}
+        self.scan_job = job
+        self.scan_note = ""
+        fps, nframes, q = info["fps"], info["nframes"], self.sq
+
+        def work():
+            last = [0.0]
+
+            def prog(done, tot):
+                now = time.time()
+                if now - last[0] >= 0.25:
+                    last[0] = now
+                    q.put(("prog", job, done))
+            try:
+                frames, feats = scan_video(ffmpeg, path, fps, ranges, prog, job["stop"], job["holder"])
+                q.put(("done", job, {
+                    "format": SCAN_FORMAT, "base": scan_cache_base(path, sig), "name": os.path.basename(path),
+                    "size": sig[0], "mtime": sig[1], "fps": fps, "nframes": nframes,
+                    "ranges": [(int(s), int(e)) for s, e in ranges],
+                    "elapsed": time.time() - job["t0"], "when": time.time(), "skip": [], "picked": {},
+                    "frames": frames, "feats": feats}))
+            except ScanCancelled:
+                q.put(("cancel", job, None))
+            except Exception as e:
+                q.put(("error", job, str(e)))
+        threading.Thread(target=work, daemon=True).start()
+        self.update_scan_ui()
+
+    def stop_scan(self):
+        job = self.scan_job
+        if not job:
+            return
+        job["stop"].set()
+        proc = job["holder"].get("proc")
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            self.b_scan_stop.config(state="disabled")
+        except tk.TclError:
+            pass
+
+    def poll_scan(self):
+        """別スレッドからの知らせを受け取る（poll から呼ぶ）"""
+        try:
+            while True:
+                kind, job, data = self.sq.get_nowait()
+                if job is not self.scan_job:
+                    continue
+                if kind == "prog":
+                    job["done"] = data
+                    self.update_scan_ui()
+                    continue
+                self.scan_job = None
+                path = job["path"]
+                if kind == "done":
+                    old = self.app.scans.get(path)
+                    if old:                          # 前に外した場面は、調べ直しても覚えておく
+                        data["skip"] = list(old.get("skip", []))
+                        data["picked"] = dict(old.get("picked", {}))
+                    self.app.scans[path] = data
+                    saved = save_scan(data)
+                    self.scan_note = "" if saved else "※調べた結果をファイルに残せませんでした（このソフトを閉じるまでは使えます）。"
+                    self.pick_from_scan(path)
+                elif kind == "cancel":
+                    self.scan_note = "中止しました（一覧は変わっていません）。"
+                else:
+                    self.scan_note = f"調べられませんでした：{data}"
+                self.update_scan_ui()
+        except queue.Empty:
+            pass
+
+    def repick(self):
+        if self.scan_job or not self.path():
+            return
+        self.scan_note = ""
+        self.pick_from_scan(self.path())
+        self.update_scan_ui()
+
+    def pick_from_scan(self, path):
+        """調べた結果から場面を選んで、覚えた場面に足す（動画は読み直さない。設定は変えない）"""
+        scan = self.app.get_scan(path)
+        if not scan:
+            return
+        info = self.app.info_for(path) if path != self.path() else self.app.cur_info()
+        fps = info["fps"] if info else scan["fps"]
+        ranges = scan_ranges(self.app.cuts.get(path), info["nframes"]) if info else scan["ranges"]
+        marks = list(self.app.marks.get(path, []))
+        scan["picked"] = {k: v for k, v in scan["picked"].items() if int(k) in marks}
+        want = min(SCAN_PICKS - len(scan["picked"]), MARK_MAX - len(marks))
+        if want <= 0:
+            self.scan_note = (f"自動で選んだ場面が、もう {len(scan['picked'])} つあります。"
+                              "入れ替えたい場面を「選んだ場面を忘れる」で消してから押すと、別の場面が入ります。"
+                              if len(scan["picked"]) >= SCAN_PICKS else
+                              f"覚えた場面がいっぱいです（{MARK_MAX} まで）。いらない場面を消してから押してください。")
+            save_scan_meta(scan)
+            return
+        picks, why = pick_scenes(scan["frames"], scan["feats"], fps, ranges, marks, scan["skip"], want)
+        for n, label in picks:
+            scan["picked"][str(n)] = label
+        save_scan_meta(scan)
+        out = (f"候補から外したコマ：真っ黒・単色 {why['flat']:,}、ノイズ {why['noise']:,}、"
+               f"フェード・場面の変わり目・動きの大きい所 {why['moving']:,}（調べた {len(scan['frames']):,} コマのうち）")
+        if picks:
+            self.scan_note = f"{len(picks)} 場面を足しました。" + out
+            self.app.add_scan_marks(path, [n for n, _ in picks])
+        else:
+            self.scan_note = ("足せる場面が見つかりませんでした（残っているのは、もう一覧にある場面と似た場面だけです）。" if why.get("cand")
+                              else "場面の候補が見つかりませんでした（真っ黒・単色・ノイズ・フェードのコマしかありません）。") + out
 
     def start_loading(self):
         path, info = self.path(), self.app.cur_info()
@@ -2447,6 +2963,7 @@ class AssistWindow:
         except queue.Empty:
             pass
         try:
+            self.poll_scan()
             if changed:
                 self.analyze_all()
             self.win.after(150, self.poll)
@@ -3050,6 +3567,7 @@ class AssistWindow:
             c.create_text(px + 11, py - 11, text="自動", fill="#ffffff", anchor="sw")
 
     def close(self):
+        self.stop_scan()
         self.app.assistant = None
         self.win.destroy()
 
@@ -3121,6 +3639,7 @@ class App:
         self.mflags = {}           # 動画のパス → {フレーム: {"b": 黒は演出, "w": 白は演出}}
         self.skins = {}            # 動画のパス → 肌の見本 [[フレーム, x(0-1), y(0-1)], ...]
         self.whites = {}           # 動画のパス → 白・グレーの見本（色かぶり用。形は肌の見本と同じ）
+        self.scans = {}            # 動画のパス → 動画全体を調べた結果（無いと分かったものは None）
         self.assistant = None      # 補正アシスタントのウインドウ
         self.frame_cache = {}      # 取り出した1コマの控え（同じ場面をすぐ出すため）
         self._batch_running = False
@@ -4281,8 +4800,35 @@ class App:
             return info
         return old
 
+    def get_scan(self, path):
+        """動画全体を調べた結果（メモリ → avs_maker_scan フォルダ の順に探す）。無ければ None。
+        動画が変わっていれば（大きさ・更新日時が違えば）使わない"""
+        if not path or not HAS_PREVIEW:
+            return None
+        sig = self._file_sig(path)
+        if not sig:
+            return None
+        sc = self.scans.get(path, 0)
+        if sc == 0 or (sc is not None and (sc["size"], sc["mtime"]) != sig):
+            sc = load_scan(path, sig)
+            self.scans[path] = sc
+        return sc
+
+    def add_scan_marks(self, path, frames):
+        """自動で選んだ場面を、覚えた場面に足す（設定は変えない）"""
+        lst = self.marks.setdefault(path, [])
+        for n in frames:
+            if n not in lst and len(lst) < MARK_MAX:
+                lst.append(int(n))
+        lst.sort()
+        if path == self.cur_path:
+            self.refresh_marks()
+        self.schedule_save()
+        self.notify_assistant()
+
     def forget_file(self, path):
         """一覧から消した・入れ直したファイルの、覚えていた長さや表示中の情報を捨てる"""
+        self.scans.pop(path, None)
         self.finfo.pop(path, None)
         if path == self.cur_path:
             self.cur_path = None
@@ -4456,8 +5002,8 @@ class App:
         if n in lst:
             self.status.config(text=f"フレーム {n} はもう覚えています")
             return
-        if len(lst) >= 8:
-            messagebox.showinfo(APP_TITLE, "覚えておける場面は8つまでです。いらない場面を「選んだ場面を忘れる」で消してください。")
+        if len(lst) >= MARK_MAX:
+            messagebox.showinfo(APP_TITLE, f"覚えておける場面は {MARK_MAX} までです。いらない場面を「選んだ場面を忘れる」で消してください。")
             return
         lst.append(n)
         lst.sort()
@@ -4484,6 +5030,11 @@ class App:
         p = self.cur_path
         if p in self.marks and n in self.marks[p]:
             self.marks[p].remove(n)
+        sc = self.get_scan(p)                # 自動で選んだ場面を外したら、選び直すときに同じ所を選ばないように覚えておく
+        if sc and str(n) in sc["picked"]:
+            del sc["picked"][str(n)]
+            sc["skip"].append(int(n))
+            save_scan_meta(sc)
         self.mflags.get(p, {}).pop(n, None)
         if p in self.skins:
             self.skins[p] = [x for x in self.skins[p] if x[0] != n]
@@ -4860,6 +5411,8 @@ class App:
                     pass
             if tmp:
                 self._remove(tmp)
+        if self.assistant is not None:
+            self.assistant.stop_scan()
         self.save_settings()
         self.root.destroy()
 
