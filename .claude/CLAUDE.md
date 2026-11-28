@@ -23,6 +23,9 @@ m2ts-encoder / avs-maker / syncdub の3つの使い方ページは、同じデ�
 
 1. avs の中: 読み込み → インターレース解除(KFMDeint か QTGMC) → `Levels` → `Tweak` → `Spline36Resize` → 色空間変換 → CCD
 2. 色空間変換(「色空間変換」がオンのとき)は avs の中だけで行う。`ConvertBits(16)` → RGB(matrix="Rec601") → YUV 4:2:0(matrix="Rec709") → `ConvertBits(8)`。Neo は `ConvertToRGB48` / `ConvertToYV12`、3.7.5 は `ConvertToPlanarRGB` / `ConvertToYUV420`
+   - 色かぶり補正(v1.6.0 から)は、この 16bit の RGB の所に `RGBAdjust(r=, g=, b=)` を1行足す(倍率だけ。足し算の `rb` などは 16bit だと単位が変わるので使わない)。「色空間変換」がオフのときは、色かぶり補正があるときだけ同じ往復を足し、matrix="Rec601" のまま戻す(インターレースのままなら `interlaced=true` を付ける)
+   - 倍率は `cast_gains()` で作り、小数4桁に丸めた同じ値を avs とプレビューの両方で使う。灰色の明るさ(BT.601 の輝度)が変わらないようにそろえてある
+   - 色かぶり補正が「なし」(チェックなし、または両方 0)のときは、avs は v1.5.2 と1文字も変わらない
 3. CCD は 8bit の RGB32 を往復する(オンなら matrix="Rec709"、オフなら "Rec601")
 4. ffmpeg は色を変換しない。BT.709 の印(タグ)を付けるだけ
 
@@ -40,4 +43,4 @@ ffmpeg -hide_banner -y -nostdin -loglevel error -progress pipe:1 -nostats -i x.a
 - `-vf setparams=…` を外さないこと。avs から来る映像には色空間の印がなく、新しい ffmpeg(2026-11 のビルドで確認。6.1.1 では起きない)は、印のない入力を BT.601 とみなして、出力の `-colorspace bt709` に合わせて自分で変換する。avs でも変換しているので、色が2回変換される(v1.5.1 までの不具合。v1.5.2 で修正)。
 - `setparams` は中身を変えず、印だけを付ける。古い ffmpeg では、付けても出力は1バイトも変わらない(6.1.1 で確認)。
 - 「色空間変換」がオフのときは、v1.5.1 までと同じコマンドのままにしてある(動きを変えないという方針)。このときは ffmpeg の版によって結果が違う: 古い ffmpeg は BT.601 の中身に BT.709 の印を付けるだけ、新しい ffmpeg は自分で BT.709 に変換する(8bit のまま)。
-- プレビューの計算(`simulate` / `apply_yuv`)は Levels と Tweak だけを再現する。Levels は色(U・V)も (出力幅 ÷ 入力幅) 倍にする。AviSynth+ 3.7.5 を実際に動かして照合済み。
+- プレビューの計算(`simulate` / `simulate_stages` / `apply_yuv`)は Levels・Tweak・色かぶり補正を再現する。色かぶり補正は、RGB を 0〜255 に切り捨ててから倍率を掛ける(avs と同じ順番)。Levels は色(U・V)も (出力幅 ÷ 入力幅) 倍にする。AviSynth+ 3.7.5 を実際に動かして照合済み。

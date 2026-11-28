@@ -52,7 +52,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.6.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -81,6 +81,9 @@ DEFAULTS = {
     "tweak": False,       # 色相・彩度も初期はオフ
     "hue": "-16",         # ＋で赤寄り、－で緑寄り
     "sat": "1.0",         # 1.0 = そのまま
+    "cast": False,        # 色かぶり補正も初期はオフ
+    "cast_by": "0",       # 青 ↔ 黄（−100 〜 +100。＋で黄色寄り＝青かぶりを取る）
+    "cast_gm": "0",       # 緑 ↔ マゼンタ（−100 〜 +100。＋でマゼンタ寄り＝緑かぶりを取る）
     "anime24": False,     # アニメを24pにする（QTGMC+SRestore）。区間なし＝全体／区間あり＝新しい区間の初期値
     "plug24": r"C:\avs_srestore",   # 24p化に使うプラグインのフォルダ（空ならなし）
     "ccd": False,         # 色ノイズ除去（CCD）も初期はオフ
@@ -102,11 +105,13 @@ DEFAULTS = {
 # 動画ごとに別々に持つ設定（それ以外の ffmpeg の場所・保存先・画質などは全部の動画で共通）
 FILE_KEYS = ["source", "deint", "field", "anime24", "levels", "in_low", "gamma", "in_high",
              "out_low", "out_high", "tweak", "hue", "sat", "ccd", "ccd_th",
-             "resize", "width", "height", "color"]
+             "resize", "width", "height", "color", "cast", "cast_by", "cast_gm"]
 
 # 動画を追加したとき、色相・彩度が前の動画から引き継いだまま（この動画では決めていない）という印
 INHERIT_KEY = "tweak_inherited"
 TWEAK_KEYS = ("tweak", "hue", "sat")
+CAST_KEYS = ("cast", "cast_by", "cast_gm")      # 色かぶり補正（v1.6.0 から。古い記録・プリセットには無い）
+CAST_STRENGTH = 0.5                             # 値が ±100 のときの強さ（色どうしの比で、およそ 0.6 倍〜1.65 倍）
 WARN_COLOR = "#b25e00"
 
 # 動画ごとの設定とプリセットをまとめて保存するファイル（ツールと同じフォルダに1つだけ）
@@ -121,6 +126,7 @@ KEY_GROUPS = [
     ("24p化", ["anime24"]),
     ("明るさ補正", ["levels", "in_low", "gamma", "in_high", "out_low", "out_high"]),
     ("色相・彩度", ["tweak", "hue", "sat"]),
+    ("色かぶり", ["cast", "cast_by", "cast_gm"]),
     ("CCD", ["ccd", "ccd_th"]),
     ("リサイズ", ["resize", "width", "height"]),
     ("色空間変換", ["color"]),
@@ -153,6 +159,8 @@ def settings_row(s, cuts):
         tw = " ".join(parts) or "なし"
     else:
         tw = "なし"
+    if cast_active(s):
+        tw = ("" if tw == "なし" else tw + " ") + f"かぶり{s.get('cast_by')}/{s.get('cast_gm')}"
     ccd = str(s.get("ccd_th")) if s.get("ccd") else "なし"
     return mode, lv, tw, ccd
 
@@ -833,6 +841,41 @@ def bump_value(text, sign, step, lo, hi, decimals, big=False):
     return fmt_num(x, decimals)
 
 
+def make_cast_scale(parent, var, length=120):
+    """色かぶり補正のつまみ（−100〜+100）。横の数字の欄と同じ変数につながっていて、どちらを動かしても同じ値になる"""
+    state = {"busy": False}
+
+    def from_scale(val):
+        if state["busy"]:
+            return
+        new = str(int(round(float(val))))
+        if var.get() != new:
+            state["busy"] = True
+            try:
+                var.set(new)
+            finally:
+                state["busy"] = False
+
+    sc = ttk.Scale(parent, from_=-100, to=100, orient="horizontal", length=length, command=from_scale)
+
+    def from_var(*_):
+        if state["busy"]:
+            return
+        try:
+            val = max(-100.0, min(100.0, float(var.get())))
+        except (ValueError, tk.TclError):
+            return
+        state["busy"] = True
+        try:
+            sc.configure(value=val)      # set() は、欄が無効（チェックなし）のときに効かないので、値を直接入れる
+        finally:
+            state["busy"] = False
+
+    var.trace_add("write", from_var)
+    from_var()
+    return sc
+
+
 def make_spin(parent, var, step, lo, hi, decimals=0, width=6):
     """↑↓キー（Shiftで5倍）・マウスホイール・▲▼ボタンで値を増減できる入力欄"""
     def bump(sign, big=False):
@@ -929,7 +972,35 @@ def parse_color(o):
         if sat < 0:
             raise ValueError("「彩度」は0以上にしてください")
         c["tweak"] = (hue, sat)
+    if o.get("cast"):
+        by = float(_num(o.get("cast_by", "0"), "色かぶり（青↔黄）"))
+        gm = float(_num(o.get("cast_gm", "0"), "色かぶり（緑↔マゼンタ）"))
+        if not (-100 <= by <= 100 and -100 <= gm <= 100):
+            raise ValueError("「色かぶり補正」は -100 〜 100 の間で入れてください")
+        if by != 0 or gm != 0:
+            c["cast"] = cast_gains(by, gm)
     return c
+
+
+def cast_gains(by, gm):
+    """色かぶり補正の2つの値を、赤・緑・青それぞれの倍率にする（プレビューとavsで同じ値を使う）。
+    by：＋で黄色寄り（赤と緑を上げて青を下げる）／－で青寄り。 gm：＋でマゼンタ寄り（緑を下げる）／－で緑寄り。
+    灰色の明るさ（BT.601 の輝度）が変わらないように、3つの倍率をそろえて割る"""
+    t = by / 100.0 * CAST_STRENGTH
+    m = gm / 100.0 * CAST_STRENGTH
+    r = math.exp(t / 3 + m / 3)
+    g = math.exp(t / 3 - 2 * m / 3)
+    b = math.exp(-2 * t / 3 + m / 3)
+    k = 1.0 / (0.299 * r + 0.587 * g + 0.114 * b)
+    return tuple(round(x * k, 4) for x in (r, g, b))     # avs に書く桁数（小数4桁）にそろえる
+
+
+def cast_active(s):
+    """色かぶり補正が、実際に何かを変える設定になっているか"""
+    try:
+        return bool(s.get("cast")) and (float(s.get("cast_by", 0)) != 0 or float(s.get("cast_gm", 0)) != 0)
+    except (TypeError, ValueError):
+        return bool(s.get("cast"))
 
 
 def build_script(path, o, cuts=None, nframes=0):
@@ -1028,19 +1099,38 @@ def build_script(path, o, cuts=None, nframes=0):
         h = _num(o["height"], "縦幅", True)
         L += ["", f"Spline36Resize({w}, {h})"]
 
+    # 色かぶり補正：16bit の RGB にした所で、赤・緑・青に倍率を掛ける（Levels・Tweak・リサイズのあと）
+    cast = color.get("cast")
+    adj = ["RGBAdjust(r=%.4f, g=%.4f, b=%.4f)      # 色かぶり補正" % cast] if cast else []
+
     if o["color"]:
         if any24:
             # AviSynth+ 3.7.5 では ConvertToYV12 は8bit専用なので、16bitのまま使える関数で変換する
             L += ["", "# 色空間変換（BT.601 → BT.709）RGB経由版",
                   "ConvertBits(16)",
-                  'ConvertToPlanarRGB(matrix="Rec601")',
+                  'ConvertToPlanarRGB(matrix="Rec601")'] + adj + [
                   'ConvertToYUV420(matrix="Rec709")',
                   "ConvertBits(8, dither=0)"]
         else:
             L += ["", "# 色空間変換（BT.601 → BT.709）RGB経由版",
                   "ConvertBits(16)",
-                  'ConvertToRGB48(matrix="Rec601")',
+                  'ConvertToRGB48(matrix="Rec601")'] + adj + [
                   'ConvertToYV12(matrix="Rec709")',
+                  "ConvertBits(8)"]
+    elif cast:
+        # 色空間変換をしないとき：色かぶり補正のためだけに RGB を往復する（BT.601 のまま戻す）
+        il_c = "" if (o["deint"] or any24) else ", interlaced=true"
+        if any24:
+            L += ["", "# 色かぶり補正（16bit の RGB で掛けて、BT.601 のまま戻す）",
+                  "ConvertBits(16)",
+                  'ConvertToPlanarRGB(matrix="Rec601")'] + adj + [
+                  'ConvertToYUV420(matrix="Rec601")',
+                  "ConvertBits(8, dither=0)"]
+        else:
+            L += ["", "# 色かぶり補正（16bit の RGB で掛けて、BT.601 のまま戻す）",
+                  "ConvertBits(16)",
+                  f'ConvertToRGB48(matrix="Rec601"{il_c})'] + adj + [
+                  f'ConvertToYV12(matrix="Rec601"{il_c})',
                   "ConvertBits(8)"]
 
     # 24p化（SRestore）は Prefetch を付けない。SRestoreは前のコマの判定を引き継ぎながら
@@ -1124,8 +1214,9 @@ def apply_yuv(Y, U, V, c):
     return Y, U, V
 
 
-def simulate_float(rgb, o):
-    """simulate の中身。(切り捨てる前の RGB（小数。0〜255 をはみ出すことがある）, 補正後の映像の明るさ Y)"""
+def simulate_stages(rgb, o):
+    """simulate の中身。(色かぶり補正の前の RGB, あとの RGB, 補正後の映像の明るさ Y)
+    RGB は小数で、0〜255 をはみ出すことがある（はみ出した所は、実際には切り捨てられる）"""
     c = parse_color(o)
     a = rgb.astype(np.float32)
     R, G, B = a[..., 0], a[..., 1], a[..., 2]
@@ -1140,15 +1231,21 @@ def simulate_float(rgb, o):
     R = Yf + 1.402 * Cr
     B = Yf + 1.772 * Cb
     G = (Yf - 0.299 * R - 0.114 * B) / 0.587
-    return np.stack([R, G, B], axis=-1), Y
+    pre = np.stack([R, G, B], axis=-1)
+    if "cast" in c:
+        # avs と同じ順番：RGB にした所で範囲の外が切り捨てられ、そのあとで倍率が掛かる
+        post = np.clip(pre, 0, 255) * np.array(c["cast"], dtype=np.float32)
+    else:
+        post = pre
+    return pre, post, Y
 
 
 def simulate(rgb, o):
-    """RGB画像(uint8)に、avsのLevels / Tweak と同じ補正をかけた見本を返す。
+    """RGB画像(uint8)に、avsのLevels / Tweak / 色かぶり補正と同じ補正をかけた見本を返す。
     （インターレース解除・リサイズ・色空間変換・CCDは再現しません）"""
     if not parse_color(o):
         return rgb
-    out, _ = simulate_float(rgb, o)
+    _, out, _ = simulate_stages(rgb, o)
     return np.clip(out + 0.5, 0, 255).astype(np.uint8)
 
 
@@ -1162,10 +1259,11 @@ def color_clip_mask(rgb, o):
     範囲をはみ出す画素（そこは切り捨てられて、濃淡が平らになる）。白飛び・黒潰れの所は数えない。
     補正で新しくはみ出した所だけを数える：元の絵でその色がすでに上限・下限いっぱいの所は、
     もう濃淡が残っていない（補正のせいではない）ので数えない"""
-    out, Y = simulate_float(rgb, o)
+    pre, post, Y = simulate_stages(rgb, o)       # 色かぶり補正の前でも、あとでも、はみ出したら数える
     src = np.asarray(rgb)
-    upper = ((out > 255 + COLOR_CLIP_TOL) & (src < 254)).any(axis=-1) & (Y < 234)
-    lower = ((out < -COLOR_CLIP_TOL) & (src > 1)).any(axis=-1) & (Y > COLOR_CLIP_DARK)
+    over = (pre > 255 + COLOR_CLIP_TOL) | (post > 255 + COLOR_CLIP_TOL)
+    upper = (over & (src < 254)).any(axis=-1) & (Y < 234)
+    lower = ((pre < -COLOR_CLIP_TOL) & (src > 1)).any(axis=-1) & (Y > COLOR_CLIP_DARK)
     return upper | lower
 
 
@@ -1246,6 +1344,8 @@ def settings_summary(o):
         items.append(f"Levels({o['in_low']}, {o['gamma']}, {o['in_high']}, {o['out_low']}, {o['out_high']})")
     if o.get("tweak"):
         items.append(f"Tweak(hue={o['hue']}, sat={o['sat']})")
+    if cast_active(o):
+        items.append(f"色かぶり(青黄 {o['cast_by']}, 緑マゼンタ {o['cast_gm']})")
     if o.get("ccd"):
         items.append(f"CCD({o['ccd_th']}) ※画像には未反映")
     if o.get("resize"):
@@ -1275,7 +1375,8 @@ def make_compare_image(raw, o, title="", show_settings=True):
     img.paste(after, (w + gap, head))
     d = ImageDraw.Draw(img)
     d.text((8, 7), "補正前" if jp else "BEFORE", fill=(235, 235, 235), font=font)
-    d.text((w + gap + 8, 7), "補正後（Levels/Tweakの見本）" if jp else "AFTER", fill=(235, 235, 235), font=font)
+    after_label = "補正後（Levels/Tweak/色かぶりの見本）" if cast_active(o) else "補正後（Levels/Tweakの見本）"
+    d.text((w + gap + 8, 7), after_label if jp else "AFTER", fill=(235, 235, 235), font=font)
     y = head + h + 6
     for line in lines:
         d.text((8, y), line, fill=(200, 200, 200), font=small)
@@ -1739,7 +1840,14 @@ TIPS_BY_TEXT = {
         "彩度：1.0 がそのまま。上げると色が濃くなります（1.1〜1.15 くらいまでが目安）。\n"
         "　　　明るさ補正で「入力 白」を下げていると、それだけで色も濃くなります。上げすぎは補正アシスタントが知らせます。\n"
         "動画を追加すると、前の動画の値を引き継ぎます。引き継いだままのときは、右にオレンジの字で出ます。\n"
-        "※白やグレーの色かぶりは、色相では直りません。",
+        "※白やグレーの色かぶりは、色相では直りません（下の「色かぶり補正」を使います）。",
+    "色かぶり補正":
+        "画面全体にうっすら乗った色（色かぶり）を取ります。白い物や灰色の物に色が付いて見えるときに使います。\n"
+        "青 ↔ 黄：全体が青っぽいときは＋（黄のほう）へ、黄色っぽいときは－（青のほう）へ。\n"
+        "緑 ↔ マゼンタ：全体が緑っぽいときは＋（マゼンタのほう）へ、赤紫っぽいときは－（緑のほう）へ。\n"
+        "色相（色の輪を回す）とは別の補正です。色相では、白やグレーの色かぶりは直りません。\n"
+        "全体の明るさは変わらないようにしてあります。効果は右の比較画像に出ます。\n"
+        "値を大きくすると、明るい所の色が上限に張り付きやすくなります（補正アシスタントが知らせます）。",
     "色ノイズ除去（CCD）":
         "VirtualDub の Color Camcorder Denoise（CCD）で、色のザラつき・色ノイズを取ります。\n"
         "閾値を大きくするほど強く効きます（30 が目安）。強すぎると細かい色が薄くなります。\n"
@@ -1877,7 +1985,7 @@ def analyze_scene(raw, o):
         "src_lo": float(np.percentile(yv, 0.5)),
         "src_hi": float(np.percentile(yv, 99.9)),
         "cclip": color_clip_pct(raw, o),                                  # 色の張り付き（今の設定）
-        "cclip_base": color_clip_pct(raw, dict(o, tweak=False)),          # 色相・彩度の補正なしのとき
+        "cclip_base": color_clip_pct(raw, dict(o, tweak=False, cast=False)),   # 色の補正（色相・彩度・色かぶり）なしのとき
     }
 
 
@@ -2037,7 +2145,7 @@ class AssistWindow:
         self.b_rec = ttk.Button(f2, text="この値を使う", command=self.apply_rec, state="disabled")
         self.b_rec.pack(anchor="w", padx=6, pady=(0, 6))
 
-        f4 = ttk.LabelFrame(side, text="色の濃さ（色相・彩度）")
+        f4 = ttk.LabelFrame(side, text="色の濃さ（色相・彩度・色かぶり）")
         f4.pack(fill="x", pady=(0, 6))
         self.inherit_label = ttk.Label(f4, text="", wraplength=430, justify="left", foreground=WARN_COLOR)
         self.color_label = ttk.Label(f4, text="", wraplength=430, justify="left")
@@ -2073,7 +2181,7 @@ class AssistWindow:
             (self.b_hue, "肌の見本が自然な肌色の範囲に入る色相を、メイン画面の「色相・彩度の補正」に入れます。"),
             (self.b_sat, "彩度による色の張り付きがほぼ出ない、いちばん大きい彩度（目安）を、メイン画面の「色相・彩度の補正」に入れます。\n"
                          "覚えた場面のプレビュー用の画像から計算した目安です。最後は見た目で決めてください。"),
-            (self.b_notweak, "「色相・彩度の補正」のチェックを外して、色相 0・彩度 1.0 に戻します（選んでいる動画に反映）。"),
+            (self.b_notweak, "「色相・彩度の補正」と「色かぶり補正」のチェックを外して、値を 0（彩度は 1.0）に戻します（選んでいる動画に反映）。"),
         ):
             ToolTip(wdg, tip)
 
@@ -2290,13 +2398,18 @@ class AssistWindow:
         """色の濃さ：引き継いだ値の注意と、色の張り付きの判定（覚えた場面の映像を実際に計算して判断する）"""
         path = self.path()
         fs = self.app.fsets.get(path, {}) if path else {}
-        active = tweak_active(o)
+        active = tweak_active(o) or cast_active(o)
         self.sat_rec = None
         self.b_sat.config(state="disabled", text="おすすめの彩度にする")
         self.b_notweak.config(state="normal" if active else "disabled")
         if fs.get(INHERIT_KEY) and active:
+            what = []
+            if tweak_active(o):
+                what.append(f"色相 {o.get('hue')}・彩度 {o.get('sat')}")
+            if cast_active(o):
+                what.append(f"色かぶり補正（青黄 {o.get('cast_by')}・緑マゼンタ {o.get('cast_gm')}）")
             self.inherit_label.config(text=nb(
-                f"色相 {o.get('hue')}・彩度 {o.get('sat')} は、前の動画（前回の設定）から引き継いだ値です。"
+                f"{'、'.join(what)} は、前の動画（前回の設定）から引き継いだ値です。"
                 "この動画に合わせて決めた値ではありません。合わないときは「色の補正をなしに戻す」を押してください。"))
             self.inherit_label.pack(anchor="w", padx=6, pady=(6, 0), before=self.color_label)
         else:
@@ -2332,7 +2445,7 @@ class AssistWindow:
             lines.append(f"色の張り付きの可能性：{tc(worst)} の場面で {now:.1f}%（色が濃すぎて、濃淡が平らになりそうな部分）。")
             by_tweak = active and g_now - g_base >= 0.5 and g_now >= COLOR_CLIP_WARN
             if by_tweak:
-                lines.append(f"色相・彩度の補正で増えています（{tc(grown)} の場面：補正なしなら {g_base:.1f}% → 今 {g_now:.1f}%）。")
+                lines.append(f"色の補正（色相・彩度・色かぶり）で増えています（{tc(grown)} の場面：補正なしなら {g_base:.1f}% → 今 {g_now:.1f}%）。")
                 rec = suggest_sat([self.raws[n] for n in self.stats if n in self.raws], o)
                 if rec is not None and rec < sat - 0.001:
                     self.sat_rec = rec
@@ -2340,7 +2453,9 @@ class AssistWindow:
                     lines.append(f"目安：彩度を {fmt_sat(rec)} くらいまで下げると、彩度による分はほぼ出ない見込みです。" if rec > 1.0 else
                                  "目安：彩度は 1.0（そのまま）にすると、彩度による分は出ません。")
                 elif sat <= 1.0:
-                    lines.append("色相を回した分で増えています（元から上限いっぱいの色がある場面です）。"
+                    lines.append("色かぶり補正の分で増えています（明るい所の色が上限を超えています）。"
+                                 "気になるときは、色かぶり補正の値を 0 に近づけてください。" if cast_active(o) else
+                                 "色相を回した分で増えています（元から上限いっぱいの色がある場面です）。"
                                  "気になるときは、色相を 0 に近づけてください。")
             if now - (g_now - g_base if by_tweak else 0) >= COLOR_CLIP_WARN and abs(k - 1) >= 0.02:
                 lines.append("明るさ補正でも色が濃くなっています（「入力 白」を下げた分・「入力 黒」を上げた分だけ濃くなります）。")
@@ -2358,8 +2473,8 @@ class AssistWindow:
         kept = [fs for fs in (self.app.fsets.get(p, {}) for p in self.app.sel_paths()) if fs.get(INHERIT_KEY)]
         v["tweak"].set(True)
         v["sat"].set(fmt_sat(self.sat_rec))
-        for fs in kept:                  # 彩度だけ直した。色相は引き継いだままなので、印は残す
-            if tweak_active(fs):
+        for fs in kept:                  # 彩度だけ直した。色相や色かぶりは引き継いだままなので、印は残す
+            if tweak_active(fs) or cast_active(fs):
                 fs[INHERIT_KEY] = True
         self.app.update_inherit_note()
         self.app.notify_assistant()
@@ -2370,7 +2485,10 @@ class AssistWindow:
         v["tweak"].set(False)
         v["hue"].set("0")
         v["sat"].set("1.0")
-        self.app.status.config(text="色相・彩度の補正をなしに戻しました")
+        v["cast"].set(False)
+        v["cast_by"].set("0")
+        v["cast_gm"].set("0")
+        self.app.status.config(text="色の補正（色相・彩度・色かぶり）をなしに戻しました")
 
     def update_skin(self, o):
         means = []
@@ -2738,7 +2856,7 @@ class App:
         ToolTip(self.marklist, "覚えた場面のリストです。クリックすると、その場面へ移動します。")
         ToolTip(self.cb_preset, "保存してあるプリセットです。選んでから「選んだ動画に適用」を押します。")
         ToolTip(self.edit_label, "② の設定が、どの動画に反映されるかを表示しています。")
-        ToolTip(self.img_label, "押している間は「補正前」、離すと「補正後（Levels/Tweakの見本）」を表示します。\n"
+        ToolTip(self.img_label, "押している間は「補正前」、離すと「補正後（Levels/Tweak/色かぶりの見本）」を表示します。\n"
                                 "押したあとは ←→ キーで1コマ、Shift+←→ で1秒移動できます。")
         ToolTip(self.scale, "動画の中の位置です。動かして離すと、その場面を表示します。")
         ToolTip(self.seglist, "残す区間のリストです。開始点だけ決めて追加＝そこから最後まで／終了点だけ＝先頭からそこまで。\n"
@@ -2870,7 +2988,7 @@ class App:
         self.listbox = ttk.Treeview(inner, columns=cols, show="headings", height=6,
                                     selectmode="extended")
         for c, title, w, st in (("name", "ファイル名", 300, True), ("mode", "処理", 120, False),
-                                ("levels", "明るさ", 90, False), ("tweak", "色相・彩度", 120, False),
+                                ("levels", "明るさ", 90, False), ("tweak", "色", 130, False),
                                 ("ccd", "CCD", 50, False)):
             self.listbox.heading(c, text=title, anchor="w")
             self.listbox.column(c, width=w, minwidth=40, stretch=st, anchor="w")
@@ -2995,6 +3113,22 @@ class App:
         ttk.Label(row, text="（1.0＝そのまま）", foreground="#666").pack(side="left", padx=2)
         self.inherit_note = ttk.Label(row, text="", foreground=WARN_COLOR)
         self.inherit_note.pack(side="left", padx=(8, 0))
+
+        r += 1
+        ttk.Checkbutton(f2, text="色かぶり補正",
+                        variable=v["cast"]).grid(row=r, column=0, sticky="w", padx=8, pady=4)
+        row = ttk.Frame(f2); row.grid(row=r, column=1, columnspan=2, sticky="w")
+        self.cast_widgets = []
+        for name_a, name_b, key in (("青", "黄", "cast_by"), ("緑", "マゼンタ", "cast_gm")):
+            ttk.Label(row, text=name_a).pack(side="left")
+            sc = make_cast_scale(row, v[key])
+            sc.pack(side="left", padx=2)
+            ttk.Label(row, text=name_b).pack(side="left")
+            e = make_spin(row, v[key], 1, -100, 100, 0, width=5)
+            e.pack(side="left", padx=(4, 14))
+            self.cast_widgets += [sc, e]
+        self.cast_note = ttk.Label(row, text="", foreground=WARN_COLOR)
+        self.cast_note.pack(side="left")
 
         r += 1
         ttk.Checkbutton(f2, text="色ノイズ除去（CCD）",
@@ -3320,7 +3454,10 @@ class App:
             self._restored += 1
             s = dict(base)
             s.update({k: v for k, v in settings.items() if k in FILE_KEYS})
-            if settings.get(INHERIT_KEY) and tweak_active(s):
+            for k in CAST_KEYS:             # 古い記録には色かぶり補正がない → 引き継がずに「なし」にする
+                if k not in settings:
+                    s[k] = DEFAULTS[k]
+            if settings.get(INHERIT_KEY) and (tweak_active(s) or cast_active(s)):
                 s[INHERIT_KEY] = True
             self.fsets[path] = s
             self.cuts[path] = cuts
@@ -3329,7 +3466,7 @@ class App:
             self.skins[path] = skins
         else:
             s = dict(base)
-            if tweak_active(s):         # 色相・彩度は引き継いだだけ、という印（自分で変えると消える）
+            if tweak_active(s) or cast_active(s):   # 色の補正は引き継いだだけ、という印（自分で変えると消える）
                 s[INHERIT_KEY] = True
             self.fsets[path] = s
         self.files.append(path)
@@ -3394,8 +3531,10 @@ class App:
         """色相・彩度の横に、「前の動画から引き継いだ値」の注意を出す"""
         try:
             sel = self.sel_paths() or self.files[:1]
-            on = any(self.fsets.get(p, {}).get(INHERIT_KEY) and tweak_active(self.fsets.get(p, {})) for p in sel)
-            self.inherit_note.config(text="← 前の動画から引き継いだ値です（補正アシスタントで確認できます）" if on else "")
+            flagged = [self.fsets.get(p, {}) for p in sel if self.fsets.get(p, {}).get(INHERIT_KEY)]
+            note = "← 前の動画から引き継いだ値です（補正アシスタントで確認できます）"
+            self.inherit_note.config(text=note if any(tweak_active(fs) for fs in flagged) else "")
+            self.cast_note.config(text=note if any(cast_active(fs) for fs in flagged) else "")
         except AttributeError:
             pass
 
@@ -3408,8 +3547,8 @@ class App:
             val = self.vars[key].get()
             for p in targets:
                 fs = self.fsets.setdefault(p, {})
-                if key in TWEAK_KEYS and str(fs.get(key)) != str(val):
-                    fs.pop(INHERIT_KEY, None)       # 色相・彩度を自分で変えたら、「引き継いだ値」ではなくなる
+                if key in TWEAK_KEYS + CAST_KEYS and str(fs.get(key)) != str(val):
+                    fs.pop(INHERIT_KEY, None)       # 色の補正を自分で変えたら、「引き継いだ値」ではなくなる
                 fs[key] = val
                 self.update_row(p)
             if len(targets) > 1:
@@ -3461,6 +3600,9 @@ class App:
         if not s:
             messagebox.showinfo(APP_TITLE, "プリセットがありません。先に「今の設定を保存…」で作ってください。")
             return
+        s = dict(s)
+        for k in CAST_KEYS:                 # 古いプリセットには色かぶり補正がない → 「なし」として使う
+            s.setdefault(k, DEFAULTS[k])
         targets = self.sel_paths()
         if not targets:
             for k, v in s.items():          # 動画がないときは、設定欄（これから追加する動画用）に入れる
@@ -3692,6 +3834,8 @@ class App:
             e.config(state=st(v["levels"].get()))
         self.e_hue.config(state=st(v["tweak"].get()))
         self.e_sat.config(state=st(v["tweak"].get()))
+        for wdg in self.cast_widgets:
+            wdg.config(state=st(v["cast"].get()))
         self.e_ccd.config(state=st(v["ccd"].get()))
         self.e_w.config(state=st(v["resize"].get()))
         self.e_h.config(state=st(v["resize"].get()))
