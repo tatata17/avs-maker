@@ -52,7 +52,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.6.2"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -996,9 +996,18 @@ def cast_gains(by, gm):
 
 
 WHITE_DARK = 40.0          # 白・グレーの見本：これより暗い所は、ノイズで色が安定しないので使わない（表示の明るさ 0〜255）
-WHITE_BRIGHT = 250.0       # これ以上の色がある所は、白飛びで色かぶりが隠れているので使わない
+WHITE_CLIPPED = 254.0      # 元の絵でこれ以上の色がある所は、白飛びで色かぶりが隠れているので使わない
 WHITE_TINT = 0.30          # 色の差がこれより大きい所は、白やグレーではなさそうなので使わない
 WHITE_UNEVEN = 14.0        # 明るさのばらつきがこれより大きい所は、模様や輪郭にかかっているので使わない
+WHITE_SPREAD = 15          # 見本（場面）どうしで、提案の値がこれより離れていたら「そろっていない」とする
+CAST_BIG = 25              # 色かぶり補正の提案がこれ以上なら、使う前に確かめてもらう
+CAST_SMALL = 4             # 自動の判定：これ以下なら「色かぶりは見当たらない」
+HUE_BIG = 15               # 色相の提案がこれ以上なら、使う前に確かめてもらう
+WHITE_AUTO_TINT = 0.15     # 自動で探すとき：色の差がこれ以下の所だけを「白っぽい所」とする（手で選ぶときより厳しい）
+WHITE_AUTO_LUMA = 150.0    # 自動で探すとき：これより明るい所だけ
+WHITE_AUTO_FLAT = 6.0      # 自動で探すとき：明るさのばらつきがこれ以下の、平らな所だけ
+WHITE_AUTO_BAND = 25.0     # 自動で探すとき：その場面でいちばん明るい白っぽい所から、この幅までを使う
+WHITE_AUTO_MIN = 6         # 自動で探すとき：これより少ないマス数しかなければ、その場面は使わない
 
 
 def patch_block(raw, xr, yr):
@@ -1016,12 +1025,13 @@ def white_sample(raw, xr, yr, o):
     今入っている色かぶり補正の値には左右されない"""
     block = patch_block(raw, xr, yr)
     pre, _, _ = simulate_stages(block, dict(o, cast=False))
-    pre = np.clip(pre, 0, 255).reshape(-1, 3)
+    # 上は切り捨てない：明るさ補正で上限に届くだけの白は、色の比がそのまま残っているので使える
+    pre = np.maximum(pre, 0).reshape(-1, 3)
     mean = pre.mean(axis=0)
     luma = 0.299 * mean[0] + 0.587 * mean[1] + 0.114 * mean[2]
     lumas = pre @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
     reason = None
-    if (block.reshape(-1, 3).max(axis=1) >= WHITE_BRIGHT).mean() > 0.1 or mean.max() >= WHITE_BRIGHT:
+    if (block.reshape(-1, 3).max(axis=1) >= WHITE_CLIPPED).mean() > 0.1:     # 元の絵で、本当に上限に張り付いている所だけ
         reason = "明るすぎ（白飛び）"
     elif luma < WHITE_DARK:
         reason = "暗すぎ"
@@ -1030,6 +1040,62 @@ def white_sample(raw, xr, yr, o):
     elif (mean.max() - mean.min()) / max(mean.max(), 1.0) > WHITE_TINT:
         reason = "色が濃い（白やグレーではなさそう）"
     return mean, reason
+
+
+def cast_value(color):
+    """白・グレーの見本1点の色から、それが無彩色になる色かぶり補正の値 (青↔黄, 緑↔マゼンタ)。丸める前の小数"""
+    r, g, b = (max(float(x), 1.0) for x in color)
+    return math.log(b / r) / CAST_STRENGTH * 100, math.log(g / r) / CAST_STRENGTH * 100
+
+
+def cast_spread(values):
+    """提案の値 [(青↔黄, 緑↔マゼンタ), …] のばらつき（いちばん離れた2つの差。2軸の大きいほう）"""
+    if len(values) < 2:
+        return 0.0
+    return max(max(v[i] for v in values) - min(v[i] for v in values) for i in (0, 1))
+
+
+def auto_white(raw, o):
+    """1場面から、白っぽい所（明るくて、平らで、色の薄い所）を自動で探す。
+    (色かぶり補正を掛ける直前の代表の色 RGB, [画面に印を付ける位置 (xr, yr), …])。見つからなければ None
+    その場面でいちばん明るい白っぽい所の近くだけを使う（暗い灰色より、明るい白のほうが当てになるため）"""
+    a = np.asarray(raw)
+    h, w = a.shape[:2]
+    y0, y1, x0, x1 = judge_area(h, w)
+    bs = 2 * max(3, w // 120) + 1
+    hb, wb = (y1 - y0) // bs, (x1 - x0) // bs
+    if hb < 1 or wb < 1:
+        return None
+    src = a[y0:y0 + hb * bs, x0:x0 + wb * bs]
+    pre = np.maximum(simulate_stages(src, dict(o, cast=False))[0], 0)
+    cells = lambda v: v.reshape(hb, bs, wb, bs, 3).transpose(0, 2, 1, 3, 4).reshape(hb, wb, bs * bs, 3)
+    S, P = cells(src.astype(np.float32)), cells(pre)
+    clipped = (S.max(axis=-1) >= WHITE_CLIPPED).mean(axis=-1)
+    mean = P.mean(axis=2)
+    lum = P @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    l_mean, l_std = lum.mean(axis=-1), lum.std(axis=-1)
+    tint = (mean.max(axis=-1) - mean.min(axis=-1)) / np.maximum(mean.max(axis=-1), 1.0)
+    ok = (clipped <= 0.1) & (l_mean >= WHITE_AUTO_LUMA) & (l_std <= WHITE_AUTO_FLAT) & (tint <= WHITE_AUTO_TINT)
+    if int(ok.sum()) < WHITE_AUTO_MIN:
+        return None
+    use = ok & (l_mean >= float(l_mean[ok].max()) - WHITE_AUTO_BAND)
+    if int(use.sum()) < WHITE_AUTO_MIN:
+        return None
+    m = np.maximum(mean[use], 1.0)
+    t = float(np.median(np.log(m[:, 2] / m[:, 0])))
+    g = float(np.median(np.log(m[:, 1] / m[:, 0])))
+    level = float(np.median(m[:, 0]))
+    color = np.array([level, level * math.exp(g), level * math.exp(t)], dtype=np.float32)
+    marks = []
+    ys, xs = np.nonzero(use)
+    for i in np.argsort(-l_mean[use]):                       # 明るい順に、離れた所を3つまで
+        by_, bx_ = int(ys[i]), int(xs[i])
+        if all(abs(by_ - py) + abs(bx_ - px) >= 6 for py, px in marks):
+            marks.append((by_, bx_))
+            if len(marks) >= 3:
+                break
+    points = [((x0 + (bx_ + 0.5) * bs) / w, (y0 + (by_ + 0.5) * bs) / h) for by_, bx_ in marks]
+    return color, points
 
 
 def suggest_cast(colors):
@@ -1053,7 +1119,7 @@ def cast_tint(colors, gains):
     """見本に倍率を掛けたあとの、色のかたより（%）。0 なら完全な無彩色。見本の平均"""
     out = []
     for c in colors:
-        v = np.clip(np.asarray(c, dtype=float) * np.asarray(gains, dtype=float), 0, 255)
+        v = np.maximum(np.asarray(c, dtype=float) * np.asarray(gains, dtype=float), 0)
         out.append((v.max() - v.min()) / max(v.mean(), 1.0) * 100)
     return float(np.mean(out))
 
@@ -2249,6 +2315,10 @@ class AssistWindow:
         ttk.Button(r5, text="白・グレーの見本を全部消す", command=self.clear_whites).pack(side="left", padx=4)
         self.cast_rec = None
         self.white_bad = {}           # 見本の番号（0〜） → 使えない理由
+        self.auto_marks = {}          # 自動で見つけた白っぽい所：フレーム → [(xr, yr), …]
+        self.cast_warn = []           # 提案の値を使う前に確かめてもらうこと
+        self.hue_warn = []
+        self.cc_grown = False         # 色の補正（色相・彩度・色かぶり）で、色の張り付きが増えている
 
         for wdg, tip in (
             (self.tree, "覚えた場面ごとの判定です。行を選ぶと左に大きく表示します。\n"
@@ -2491,6 +2561,7 @@ class AssistWindow:
         path = self.path()
         fs = self.app.fsets.get(path, {}) if path else {}
         active = tweak_active(o) or cast_active(o)
+        self.cc_grown = False
         self.sat_rec = None
         self.b_sat.config(state="disabled", text="おすすめの彩度にする")
         self.b_notweak.config(state="normal" if active else "disabled")
@@ -2537,6 +2608,7 @@ class AssistWindow:
             lines.append(f"色の張り付きの可能性：{tc(worst)} の場面で {now:.1f}%（色が濃すぎて、濃淡が平らになりそうな部分）。")
             by_tweak = active and g_now - g_base >= 0.5 and g_now >= COLOR_CLIP_WARN
             if by_tweak:
+                self.cc_grown = True
                 lines.append(f"色の補正（色相・彩度・色かぶり）で増えています（{tc(grown)} の場面：補正なしなら {g_base:.1f}% → 今 {g_now:.1f}%）。")
                 rec = suggest_sat([self.raws[n] for n in self.stats if n in self.raws], o)
                 if rec is not None and rec < sat - 0.001:
@@ -2603,18 +2675,29 @@ class AssistWindow:
         h, v = suggest_hue(means, o)
         cur_h = int(float(o.get("hue", 0))) if o.get("tweak") else 0
         ok = SKIN_RANGE[0] <= now <= SKIN_RANGE[1]
+        self.hue_warn = []
+        grown = False
         text = (f"肌の見本 {len(means)} 点：元の色 {before:.0f}° → 今の設定 {now:.0f}°"
                 f"（{'自然な肌色の範囲です' if ok else f'自然な肌色（{SKIN_RANGE[0]:.0f}〜{SKIN_RANGE[1]:.0f}°）から外れています'}）\n")
         if abs(h - cur_h) >= 3 and not ok:
             text += f"色相を {h:+d} にすると、{v:.0f}° になります。"
             self.hue_rec = h
             self.b_hue.config(state="normal", text=f"色相を {h:+d} にする")
+            if len(means) < 2:
+                self.hue_warn.append("肌の見本が1点だけです（その1点に、全体が引っぱられます）。")
+            if abs(h) >= HUE_BIG:
+                self.hue_warn.append(f"色相 {h:+d} は大きな値です。ほかの色（髪・服・背景）も一緒に変わります。")
+                text += "\n※大きな値です。見本が本当に肌か（明るい所や服にかかっていないか）確かめてください。"
         else:
-            text += "今の色相のままで大丈夫です。"
+            grown = ok and self.cc_grown and tweak_active(o)
+            text += ("肌の色は範囲に入っていますが、色の補正で色の張り付きが増えています（上の「色の濃さ」を見てください）。"
+                     if grown else "今の色相のままで大丈夫です。")
             self.hue_rec = None
             self.b_hue.config(state="disabled", text="おすすめの色相にする")
+        if len(means) < 2:
+            text += "\n※1点だけだと当てにならないことがあります。別の場面の肌も足してください。"
         text += "\n※作品によって肌の塗りは違います。参考画像があれば、そちらに合わせるのが確実です。"
-        self.skin_label.config(foreground="" if ok else "#b00020", text=text)
+        self.skin_label.config(foreground="#b00020" if (not ok or grown) else "", text=nb(text))
 
     # ----- 操作
     def on_tree_select(self):
@@ -2717,67 +2800,124 @@ class AssistWindow:
                 self.schedule_render()
 
     def update_white(self, o):
-        """白・グレーの見本から、色かぶり補正の値を提案する（表示するだけ。設定は変えない）"""
+        """色かぶり補正の値を提案する（表示するだけ。設定は変えない）。
+        白・グレーの見本があればそこから、なければ、覚えた場面の白っぽい所を自動で探して判定する"""
         self.cast_rec = None
+        self.cast_warn = []
         self.white_bad = {}
+        self.auto_marks = {}
         self.b_cast.config(state="disabled", text="提案の値を使う")
         pts = self.whites()
-        if not pts:
-            self.white_label.config(foreground="", text=nb(
-                "上の「クリックで登録するもの」を「白・グレーの見本」にして、本当は白や灰色のはずの所を"
-                "クリックしてください（場面をまたいで何点でも）。\nそこが無彩色になる色かぶり補正の値を提案します。"))
-            return
         try:
             c = parse_color(o)
         except ValueError:
             return
-        colors, waiting, reasons = [], 0, {}
-        for i, (n, xr, yr) in enumerate(pts):
-            if n not in self.raws:
-                waiting += 1
-                continue
-            color, reason = white_sample(self.raws[n], xr, yr, o)
-            if reason:
-                self.white_bad[i] = reason
-                reasons[reason] = reasons.get(reason, 0) + 1
-            else:
-                colors.append(color)
-        if waiting and not colors and not reasons:
-            self.white_label.config(foreground="", text="（場面を読み込むと表示されます）")
-            return
-        lines = [f"白・グレーの見本 {len(pts)} 点：使える点 {len(colors)}"
-                 + (f"・使えない点 {sum(reasons.values())}（" + "、".join(f"{k} {v}" for k, v in reasons.items()) + "）"
-                    if reasons else "")]
-        bad = False
-        if not colors:
-            lines.append("計算に使える点がありません。白飛びしていない、明るめの白や灰色の所を選んでください。")
-            bad = True
+        lines, bad, auto = [], False, not pts
+        colors, values, waiting, reasons = [], [], 0, {}
+        if auto:
+            for n in sorted(self.raws):
+                found = auto_white(self.raws[n], o)
+                if found:
+                    colors.append(found[0])
+                    self.auto_marks[n] = found[1]
+            if not self.raws:
+                self.white_label.config(foreground="", text="（場面を読み込むと表示されます）")
+                return
+            lines.append(f"自動の判定：覚えた {len(self.raws)} 場面のうち、{len(colors)} 場面で白っぽい所が見つかりました"
+                         "（画像の点線の四角）。" if colors else
+                         f"自動の判定：覚えた {len(self.raws)} 場面に、白っぽい所（明るくて色の薄い所）が見つかりませんでした。")
+            unit = "場面"
         else:
+            for i, (n, xr, yr) in enumerate(pts):
+                if n not in self.raws:
+                    waiting += 1
+                    continue
+                color, reason = white_sample(self.raws[n], xr, yr, o)
+                if reason:
+                    self.white_bad[i] = reason
+                    reasons[reason] = reasons.get(reason, 0) + 1
+                else:
+                    colors.append(color)
+            if waiting and not colors and not reasons:
+                self.white_label.config(foreground="", text="（場面を読み込むと表示されます）")
+                return
+            lines.append(f"白・グレーの見本 {len(pts)} 点：使える点 {len(colors)}"
+                         + (f"・使えない点 {sum(reasons.values())}（" + "、".join(f"{k} {v}" for k, v in reasons.items()) + "）"
+                            if reasons else ""))
+            unit = "点"
+        if not colors:
+            if auto:
+                lines.append("色かぶりがあるかどうかは、自動では分かりません。白い物が映っている場面を足すか、"
+                             "「白・グレーの見本」で本当は白や灰色のはずの所をクリックしてください。")
+            else:
+                lines.append("計算に使える点がありません。白飛びしていない、明るめの白や灰色の所を選んでください。")
+                bad = True
+        else:
+            values = [cast_value(col) for col in colors]
             by, gm = suggest_cast(colors)
             now_g = c.get("cast", (1.0, 1.0, 1.0))
             try:
                 cur = (int(round(float(o.get("cast_by", 0)))), int(round(float(o.get("cast_gm", 0))))) if cast_active(o) else (0, 0)
             except (TypeError, ValueError):
                 cur = (0, 0)
-            t_now, t_new = cast_tint(colors, now_g), cast_tint(colors, cast_gains(by, gm))
-            lines.append(f"提案：青↔黄 {fmt_signed(by)}・緑↔マゼンタ {fmt_signed(gm)}　（今：{fmt_signed(cur[0])}・{fmt_signed(cur[1])}）")
-            lines.append(f"見本の色のかたより：今 {t_now:.1f}% → 提案の値で {t_new:.1f}%（0% が完全な無彩色）")
-            if abs(by) <= 2 and abs(gm) <= 2:
-                lines.append("色かぶりは、ほとんどありません。補正しなくて大丈夫です。")
-            if (by, gm) == cur:
-                lines.append("今の値は、提案と同じです。")
-            else:                 # 提案を表示するだけ。使うかどうかは、ボタンで選ぶ
-                self.cast_rec = (by, gm)
-                self.b_cast.config(state="normal", text=f"提案の値を使う（{fmt_signed(by)}・{fmt_signed(gm)}）")
-            if len(colors) < 2:
-                lines.append("※1点だけだと当てにならないことがあります。別の場面の白い所も足してください。")
-            lines.append("※作品によっては、白い物にわざと色が付けてあります。使う前に、比較画像で確かめてください。")
+            uneven = cast_spread(values) > WHITE_SPREAD
+            small = abs(by) <= CAST_SMALL and abs(gm) <= CAST_SMALL
+            if auto and uneven:
+                # 場面によって向きが違う＝全体にかかった色かぶりではない。提案は出さない
+                each = "、".join(f"{fmt_signed(int(round(v[0])))}・{fmt_signed(int(round(v[1])))}" for v in values[:6])
+                lines.append(f"場面によって、白っぽい所の色の向きがそろっていません（{each}）。"
+                             "全体にかかった色かぶりではなく、塗りの色（照明や影の色）と考えられます。色かぶり補正はおすすめしません。")
+                if cur != (0, 0):
+                    lines.append(f"今は 青↔黄 {fmt_signed(cur[0])}・緑↔マゼンタ {fmt_signed(cur[1])} が入っています。"
+                                 "合わないときは、上の「色の補正をなしに戻す」を押してください。")
+                    bad = True
+            elif auto and small:
+                lines.append(f"色かぶりは見当たりません（白っぽい所のかたより：青↔黄 {fmt_signed(by)}・緑↔マゼンタ {fmt_signed(gm)} 相当）。"
+                             "補正しなくて大丈夫です。")
+                if cur != (0, 0):
+                    lines.append(f"今は 青↔黄 {fmt_signed(cur[0])}・緑↔マゼンタ {fmt_signed(cur[1])} が入っています。")
+            else:
+                t_now, t_new = cast_tint(colors, now_g), cast_tint(colors, cast_gains(by, gm))
+                head = "色かぶりがあるかもしれません。提案（参考）" if auto else ("提案（参考）" if uneven or len(colors) < 2 else "提案")
+                lines.append(f"{head}：青↔黄 {fmt_signed(by)}・緑↔マゼンタ {fmt_signed(gm)}　（今：{fmt_signed(cur[0])}・{fmt_signed(cur[1])}）")
+                lines.append(f"{'白っぽい所' if auto else '見本'}の色のかたより：今 {t_now:.1f}% → 提案の値で {t_new:.1f}%（0% が完全な無彩色）")
+                if not auto and abs(by) <= 2 and abs(gm) <= 2:
+                    lines.append("色かぶりは、ほとんどありません。補正しなくて大丈夫です。")
+                if uneven:
+                    lines.append("見本の色がそろっていません（点によって、色の向きが違います）。"
+                                 "色かぶりではなく、塗りの色（照明や影の色）かもしれません。")
+                    self.cast_warn.append("見本の色がそろっていません（色かぶりではなく、塗りの色かもしれません）。")
+                    bad = True
+                if len(colors) < 2:
+                    lines.append(f"※1{unit}だけだと当てにならないことがあります。別の場面の白い所も足してください。")
+                    self.cast_warn.append(f"もとにした所が1{unit}だけです（その1{unit}に、全体が引っぱられます）。")
+                if abs(by) >= CAST_BIG or abs(gm) >= CAST_BIG:
+                    lines.append("※大きな値です。もとにした所が本当に白・灰色か（色の付いた影や、色の付いた服ではないか）確かめてください。")
+                    self.cast_warn.append(f"青↔黄 {fmt_signed(by)}・緑↔マゼンタ {fmt_signed(gm)} は大きな値です。画面全体の色が変わります。")
+                if auto:
+                    self.cast_warn.append("自動で見つけた所は、本当は白ではないことがあります（クリーム色の服や、色の付いた壁など）。")
+                if (by, gm) == cur:
+                    lines.append("今の値は、提案と同じです。" + ("ただし、色の補正で色の張り付きが増えています（上の「色の濃さ」を見てください）。"
+                                                     if self.cc_grown else ""))
+                    bad = bad or self.cc_grown
+                else:                 # 提案を表示するだけ。使うかどうかは、ボタンで選ぶ
+                    self.cast_rec = (by, gm)
+                    self.b_cast.config(state="normal", text=f"提案の値を使う（{fmt_signed(by)}・{fmt_signed(gm)}）")
+                lines.append("※作品によっては、白い物にわざと色が付けてあります。使う前に、比較画像で確かめてください。")
+        if auto:
+            lines.append("自分で選ぶときは、下の「クリックで登録するもの」を「白・グレーの見本」にして、白や灰色のはずの所をクリックしてください。")
         self.white_label.config(foreground="#b00020" if bad else "", text=nb("\n".join(lines)))
 
     def apply_cast(self):
         if self.cast_rec is None:
             return
         by, gm = self.cast_rec
+        if self.cast_warn and not messagebox.askyesno(
+                APP_TITLE, "この提案は、当てにならないかもしれません。\n\n・" + "\n・".join(self.cast_warn)
+                + f"\n\n色かぶり補正を 青↔黄 {fmt_signed(by)}・緑↔マゼンタ {fmt_signed(gm)} にしますか？\n"
+                "（入れたあとで、比較画像で確かめてください。「色の補正をなしに戻す」で元に戻せます）",
+                icon="warning", default="no", parent=self.win):
+            return
         v = self.app.vars
         v["cast"].set(True)
         v["cast_by"].set(str(by))
@@ -2796,6 +2936,12 @@ class AssistWindow:
 
     def apply_hue(self):
         if self.hue_rec is None:
+            return
+        if self.hue_warn and not messagebox.askyesno(
+                APP_TITLE, "この提案は、当てにならないかもしれません。\n\n・" + "\n・".join(self.hue_warn)
+                + f"\n\n色相を {self.hue_rec:+d} にしますか？\n"
+                "（入れたあとで、比較画像で確かめてください。「色の補正をなしに戻す」で元に戻せます）",
+                icon="warning", default="no", parent=self.win):
             return
         v = self.app.vars
         if not v["tweak"].get():
@@ -2897,6 +3043,11 @@ class AssistWindow:
                 c.create_line(px - 6, py - 6, px + 6, py + 6, fill=col, width=2)
                 c.create_line(px - 6, py + 6, px + 6, py - 6, fill=col, width=2)
             c.create_text(px + 11, py - 11, text=f"白{i + 1}", fill=col, anchor="sw")
+        for xr, yr in self.auto_marks.get(n, []):             # 自動で見つけた白っぽい所（点線の四角）
+            px, py = x0 + xr * w, y0 + yr * h
+            c.create_rectangle(px - 8, py - 8, px + 8, py + 8, outline="#000000", width=1)
+            c.create_rectangle(px - 7, py - 7, px + 7, py + 7, outline="#ffffff", width=1, dash=(3, 2))
+            c.create_text(px + 11, py - 11, text="自動", fill="#ffffff", anchor="sw")
 
     def close(self):
         self.app.assistant = None
