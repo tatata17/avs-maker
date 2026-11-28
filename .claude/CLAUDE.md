@@ -74,3 +74,10 @@ ffmpeg -hide_banner -y -nostdin -loglevel error -progress pipe:1 -nostats -i x.a
 - 結果は `avs_maker_scan` フォルダに残す(.npz と .json。動画の名前・大きさ・更新日時で見分ける)。記録ファイル(`avs_maker_動画ごとの設定とプリセット.json`)の形は変えていない。
 - 覚えておける場面は 16 まで(`MARK_MAX`。v1.6.2 までは 8)。
 - 実機(Windows)では未確認: かかる時間、Lagarith の実際のテープでの選ばれ方、テープ頭の砂嵐の外れ方。
+
+# 実際の AviSynth で1コマ確かめる(診断アシスタント、v1.8.0 から)
+
+- 確かめるためだけの機能。`build_script`・プレビューの計算・エンコードには手を加えない(`build_script` に、場面の前後 10 コマだけの「残す区間」を渡して呼ぶだけ)。
+- 一時フォルダに avs を書き、エンコードと同じ ffmpeg(24p化する区間なら 24p用)で動かして、まん中の1コマを取り出す。RGB に直すときは、「色空間変換」がオンなら BT.709、オフなら BT.601 と明示する。
+- 比べ方(`compare_real`)は、小さくならしてから、明るさの差・色の濃さの比・色相のずれを出す。「ほぼ同じ」は目安(`real_verdict`)。
+- Linux の AviSynth+ 3.7.5 で照合済み(インターレース解除なし・CCD なし)。Neo の書き方(`ConvertToRGB48` → `ConvertToYV12`)は 3.7.5 では動かないので、テストでは 3.7.5 の書き方に置きかえた。実機(Neo・KFMDeint・CCD・24p化)では未確認。

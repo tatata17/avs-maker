@@ -53,7 +53,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.7.1"
+APP_VERSION = "1.8.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2460,6 +2460,105 @@ def load_scan(path, sig):
         return None
 
 
+# ---------------------------------------------------------------- 実際の AviSynth で1コマ確かめる
+# 今の設定どおりの avs を、場面のまわりの数十コマだけに切って実際に動かし、まん中の1コマを取り出す。
+# 確かめるためだけの機能：avs の作り方（build_script）・プレビューの計算・エンコードには手を加えない。
+REAL_HALF = 10                   # 場面の前後に、このコマ数ずつ付けて動かす（インターレース解除が前後のコマを使うため）
+REAL_W, REAL_H = 960, 720        # 取り出すときの大きさ（表示と比較に使うだけ）
+REAL_TIMEOUT = 300
+
+
+def real_cut_flag(cuts, n, anime24):
+    """フレーム n が、24p化する区間に入っているか（区間がなければ、動画全体の設定）"""
+    segs = normalize_cuts(cuts or [])
+    if not segs:
+        return bool(anime24)
+    for s, e, f in segs:
+        if s <= n <= e:
+            return bool(f)
+    return any(f for _, _, f in segs)
+
+
+def real_script(path, o, n, nframes, flag):
+    """場面 n のまわりだけを処理する avs（今の設定のまま。残す区間だけを、場面の前後に置きかえる）と、その範囲"""
+    s, e = max(0, n - REAL_HALF), min(max(nframes - 1, 0), n + REAL_HALF)
+    return build_script(path, o, [(s, e, bool(flag))], nframes), s, e
+
+
+def real_frame(ffmpeg, text, o, n, s, e, holder):
+    """avs を実際に動かして、場面 n にあたる1コマを RGB 画像で返す。
+    色は、avs の出力（「色空間変換」がオンなら BT.709、オフなら BT.601）を、そのとおりに RGB に直す"""
+    tmp = tempfile.mkdtemp(prefix="avs_maker_check_")
+    avs = os.path.join(tmp, "check.avs")
+    try:
+        write_avs(avs, text)
+        matrix = "bt709" if o.get("color") else "bt601"
+        cmd = [ffmpeg, "-v", "error", "-nostdin", "-i", avs, "-an", "-sn",
+               "-vf", f"scale={REAL_W}:{REAL_H}:in_color_matrix={matrix}:in_range=tv:out_range=pc:flags=bilinear,format=rgb24",
+               "-f", "rawvideo", "-"]
+        with tempfile.TemporaryFile() as errf:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, stdin=subprocess.DEVNULL,
+                                    creationflags=NOCONSOLE)
+            holder["proc"] = proc
+            try:
+                data, _ = proc.communicate(timeout=REAL_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise RuntimeError(f"{REAL_TIMEOUT} 秒たっても終わらなかったので、止めました")
+            finally:
+                holder["proc"] = None
+            size = REAL_W * REAL_H * 3
+            count = len(data) // size
+            if count < 1:
+                errf.seek(0)
+                msg = [x for x in errf.read().decode(errors="replace").strip().splitlines() if x.strip()]
+                # 理由は最初のほうの行に出る（例：プラグインが無い、avs の何行目か）。一時フォルダの名前は消す
+                msg = [re.sub(r"^\[[^\]]*\]\s*", "", x).replace(tmp + os.sep, "") for x in msg
+                       if not x.lstrip().startswith(("Error opening input", "[in#")) or "Error opening" not in x]
+                raise RuntimeError("\n".join(msg[:5]) if msg else "AviSynth が映像を返しませんでした")
+        # 出てきたコマ数は、インターレース解除（2倍）や24p化で変わるので、場面の位置を割合で合わせる
+        k = int((n - s + 0.5) / (e - s + 1) * count)
+        k = max(0, min(count - 1, k))
+        arr = np.frombuffer(data, dtype=np.uint8, count=size, offset=k * size).reshape(REAL_H, REAL_W, 3)
+        return Image.fromarray(arr.copy()), count
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def compare_real(raw, real, o):
+    """プレビューの計算（補正後の見本）と、実際の AviSynth の結果を比べる。
+    細かい所（インターレース解除・リサイズ・CCD の違い）に引っぱられないように、小さくならしてから比べる。
+    戻り値：明るさの差（実際 − プレビュー）、明るさの傾き、色の濃さの比、色相のずれ（度）、赤緑青それぞれの差"""
+    size = (160, 120)
+    a = simulate(np.asarray(raw.resize(size, Image.BOX)), o).astype(np.float32)
+    b = np.asarray(real.resize(size, Image.BOX)).astype(np.float32)
+    y0, y1, x0, x1 = judge_area(size[1], size[0])
+    a, b = a[y0:y1, x0:x1].reshape(-1, 3), b[y0:y1, x0:x1].reshape(-1, 3)
+    w = np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    ya, yb = a @ w, b @ w
+    ca = (a[:, 2] - ya) / 1.772 + 1j * (a[:, 0] - ya) / 1.402
+    cb = (b[:, 2] - yb) / 1.772 + 1j * (b[:, 0] - yb) / 1.402
+    den = float((np.abs(ca) ** 2).sum())
+    r = complex((cb * np.conj(ca)).sum() / den) if den > 1e-6 else 1 + 0j
+    va = float(((ya - ya.mean()) ** 2).sum())
+    slope = float(((ya - ya.mean()) * (yb - yb.mean())).sum() / va) if va > 1e-6 else 1.0
+    return {
+        "dy": float((yb - ya).mean()), "slope": slope,
+        "sat": abs(r), "hue": math.degrees(math.atan2(r.imag, r.real)),
+        "chroma": float(np.abs(ca).mean()),
+        "rgb": [float(x) for x in (b - a).mean(axis=0)],
+    }
+
+
+def real_verdict(st):
+    """比べた結果が「ほぼ同じ」と言えるか（目安）。色が薄い場面では、色の濃さ・色相は判定に使わない"""
+    ok = abs(st["dy"]) <= 4.0 and 0.93 <= st["slope"] <= 1.07
+    if st["chroma"] >= 4.0:
+        ok = ok and 0.92 <= st["sat"] <= 1.08 and abs(st["hue"]) <= 3.0
+    return ok
+
+
 class AssistWindow:
     """別ウインドウ：覚えた場面を大きく表示して、白飛び・黒潰れの判定、おすすめの明るさ、肌の色を見る"""
 
@@ -2482,6 +2581,10 @@ class AssistWindow:
         self._refresh_job = None
         self.rec = None
         self.hue_rec = None
+        self.rq = queue.Queue()   # 実際の AviSynth で確かめる：別スレッドからの知らせ
+        self.real_job = None      # 確かめている最中の情報
+        self.real = {}            # フレーム → {"key": 確かめたときの avs, "img": 画像, "st": 比べた結果, "count": 出てきたコマ数}
+        self.real_note = ""
         self.sq = queue.Queue()   # 動画全体を調べる：別スレッドからの知らせ
         self.scan_job = None      # 調べている最中の情報（path / stop / holder / t0 / done / total）
         self.scan_note = ""       # 最後の結果のひとこと（中止した・エラーなど）
@@ -2502,7 +2605,7 @@ class AssistWindow:
         right = ttk.Frame(top)
         right.pack(side="right")
         ttk.Label(right, text="表示").pack(side="left")
-        for val, text in (("after", "補正後"), ("before", "補正前"), ("split", "左右で比べる")):
+        for val, text in (("after", "補正後"), ("before", "補正前"), ("split", "左右で比べる"), ("real", "実際の結果と比べる")):
             ttk.Radiobutton(right, text=text, value=val, variable=self.mode,
                             command=self.schedule_render).pack(side="left", padx=3)
         ttk.Checkbutton(right, text="白飛び・黒潰れ・色の張り付きを色で表示", variable=self.zebra,
@@ -2535,6 +2638,14 @@ class AssistWindow:
         for val, text in (("skin", "肌の見本"), ("white", "白・グレーの見本（色かぶり用）")):
             ttk.Radiobutton(prow, text=text, value=val, variable=self.pick,
                             command=self.show_pick_section).pack(side="left", padx=(0, 10))
+
+        rrow = ttk.Frame(left)
+        rrow.pack(fill="x", pady=(4, 0))
+        self.b_real = ttk.Button(rrow, text="この場面を、実際の AviSynth で確かめる", command=self.start_real)
+        self.b_real.pack(side="left", anchor="n")
+        self.real_label = ttk.Label(rrow, text="", wraplength=560, justify="left", foreground="#666")
+        self.real_label.pack(side="left", padx=8, fill="x", expand=True)
+        rrow.bind("<Configure>", lambda e: self.real_label.config(wraplength=max(240, e.width - self.b_real.winfo_width() - 24)))
 
         # 右の列は項目が多いので、画面が低いときは縦にスクロールできるようにする
         try:
@@ -2645,6 +2756,10 @@ class AssistWindow:
                         "「黒は演出」「白は演出」の欄を押すと ☑ になり、その場面のその判定を、おすすめ値の計算から外します\n"
                         "（夜の場面の真っ黒な空、光っている物など、潰れていて正しい場面に使います）。"),
             (self.b_rec, "おすすめの値を、メイン画面の「明るさ補正」に入れます（選んでいる動画に反映）。"),
+            (self.b_real, "今の設定どおりの avs を、表示している場面のまわりだけ実際に AviSynth で動かして、1コマ取り出します。\n"
+                          "プレビュー（このソフトの計算）と実際の結果を見比べて、明るさ・色の濃さ・色相がどのくらい違うかを数字で出します。\n"
+                          "インターレース解除・リサイズ・色空間変換・CCD も、実際のとおりに掛かります。\n"
+                          "確かめるだけで、設定・avs・エンコードには何も影響しません。数秒〜数十秒かかります。"),
             (self.b_scan, "動画を最初から最後まで読んで（「残す区間」があればその中だけ）、判定に向いた場面を自動で選び、\n"
                           f"上の一覧に足します（{SCAN_PICKS} つ前後）。いちばん暗い所・明るい所がある場面、色が濃い場面、白っぽい所がある場面などを、\n"
                           "似た場面ばかりにならないように選びます。設定は変わりません。\n"
@@ -2713,6 +2828,7 @@ class AssistWindow:
         if reload:
             self.key = self.load_key()
             self.raws, self.stats = {}, {}
+            self.real, self.real_note = {}, ""
             self.loading = set()
         frames = self.frames()
         for n in list(self.raws):
@@ -2724,6 +2840,118 @@ class AssistWindow:
         self.start_loading()
         self.analyze_all()
         self.update_scan_ui()
+
+    # ----- 実際の AviSynth で確かめる
+    def real_plan(self, n):
+        """場面 n を確かめるための (ffmpeg, avs の文字列, 開始, 終了, 24p側か, 設定)。作れないときは理由の文字列"""
+        path, info = self.path(), self.app.cur_info()
+        if not (path and info):
+            return "動画の長さがまだ分かりません。"
+        o = self.options()
+        cuts = self.app.cuts.get(path)
+        flag = real_cut_flag(cuts, n, o.get("anime24"))
+        ff = find_tool("ffmpeg", o.get("ffmpeg24" if flag else "ffmpeg") or "")
+        if not ff:
+            return ("「24p用ffmpeg」が見つかりません。" if flag else "「通常用ffmpeg」が見つかりません。") + "メイン画面の「④ エンコード」で選んでください。"
+        try:
+            text, s, e = real_script(path, o, n, info["nframes"], flag)
+        except ValueError as e:
+            return f"設定にまちがいがあります：{e}"
+        return ff, text, s, e, flag, o
+
+    def update_real_ui(self):
+        try:
+            n = self.cur
+            if self.real_job:
+                self.b_real.config(state="disabled")
+                self.real_label.config(foreground="#666", text="実際の AviSynth で動かしています…（数秒〜数十秒かかります。ほかの操作はできます）")
+                return
+            self.b_real.config(state="normal" if (n is not None and n in self.raws) else "disabled")
+            res = self.real.get(n) if n is not None else None
+            if not res:
+                self.real_label.config(foreground="#b00020" if self.real_note else "#666", text=self.real_note or (
+                    "今の設定の avs を、この場面のまわりだけ実際に動かして、プレビューと見比べます（設定・avs・エンコードには影響しません）。"))
+                return
+            st = res["st"]
+            plan = self.real_plan(n)
+            stale = isinstance(plan, str) or plan[1] != res["key"]
+            ok = real_verdict(st)
+            thin = st["chroma"] < 4.0
+            text = (f"実際 − プレビュー：明るさ {st['dy']:+.1f}（傾き {st['slope']:.2f}）"
+                    + ("・色が薄い場面なので、色の濃さと色相は比べていません" if thin else
+                       f"・色の濃さ {st['sat']:.2f} 倍・色相のずれ {st['hue']:+.1f}°")
+                    + f"・赤 {st['rgb'][0]:+.1f} 緑 {st['rgb'][1]:+.1f} 青 {st['rgb'][2]:+.1f}。"
+                    + ("プレビューとほぼ同じです（目安）。" if ok else
+                       "プレビューとの差が大きめです。上の「実際の結果と比べる」で見比べてください。"))
+            if res.get("mixed"):
+                text += "\n※24p化する区間が混ざった動画です。通常の区間は、実際のエンコードとは別のインターレース解除で確かめています（色の処理は同じです）。"
+            if stale:
+                text += "\n※このあと設定が変わっています。今の設定で確かめるには、もう一度押してください。"
+            else:
+                text += "\n※輪郭や細かい所は、インターレース解除・リサイズ・CCD の分だけプレビューと違います。"
+            self.real_label.config(foreground="#b00020" if not ok else (WARN_COLOR if stale else "#666"), text=text)
+        except tk.TclError:
+            pass
+
+    def start_real(self):
+        n = self.cur
+        if self.real_job or n is None or n not in self.raws:
+            return
+        plan = self.real_plan(n)
+        if isinstance(plan, str):
+            self.real_note = plan
+            self.update_real_ui()
+            return
+        if self.app.running and not messagebox.askyesno(
+                APP_TITLE, "エンコード中です。同時に動かすと、遅くなったり、メモリが足りなくなったりすることがあります。確かめますか？",
+                parent=self.win):
+            return
+        ff, text, s, e, flag, o = plan
+        path = self.path()
+        segs = normalize_cuts(self.app.cuts.get(path) or [])
+        mixed = len({f for _, _, f in segs}) == 2 and not flag
+        job = {"n": n, "path": path, "holder": {}}
+        self.real_job = job
+        self.real_note = ""
+        raw, q = self.raws[n], self.rq
+
+        def work():
+            try:
+                img, count = real_frame(ff, text, o, n, s, e, job["holder"])
+                q.put((job, {"key": text, "img": img, "count": count, "mixed": mixed,
+                             "st": compare_real(raw, img, o)}, None))
+            except Exception as ex:
+                q.put((job, None, str(ex)))
+        threading.Thread(target=work, daemon=True).start()
+        self.update_real_ui()
+
+    def stop_real(self):
+        job = self.real_job
+        proc = job["holder"].get("proc") if job else None
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def poll_real(self):
+        try:
+            while True:
+                job, res, err = self.rq.get_nowait()
+                if job is not self.real_job:
+                    continue
+                self.real_job = None
+                if res is not None and job["path"] == self.path():
+                    self.real[job["n"]] = res
+                    self.real_note = ""
+                    if job["n"] == self.cur:
+                        self.mode.set("real")
+                elif err:
+                    self.real_note = "確かめられませんでした：" + err
+                self.update_real_ui()
+                self.schedule_render()
+        except queue.Empty:
+            pass
 
     # ----- 動画全体を調べる
     def scan_cover(self, scan, ranges):
@@ -2966,6 +3194,7 @@ class AssistWindow:
             pass
         try:
             self.poll_scan()
+            self.poll_real()
             if changed:
                 self.analyze_all()
             self.scol.fit()          # 文が増えて右の列が長くなったとき、いちばん下までスクロールできるようにする
@@ -2987,6 +3216,7 @@ class AssistWindow:
         self.update_color(o)
         self.update_skin(o)
         self.update_white(o)
+        self.update_real_ui()
         self.schedule_render()
 
     def set_summary(self, lines):
@@ -3524,7 +3754,23 @@ class AssistWindow:
             except ValueError:
                 pass
         mode = self.mode.get()
-        if mode == "before":
+        self.update_real_ui()
+        real = self.real.get(n) if mode == "real" else None
+        if mode == "real" and real is None:
+            mode = "split"
+            note_real = True
+        else:
+            note_real = False
+        if mode == "real":
+            # 左＝プレビュー（このソフトの計算）、右＝実際の AviSynth の結果。色の印（斜線など）は付けない
+            try:
+                a = simulate(b, o)
+            except ValueError:
+                a = b
+            rimg = np.asarray(real["img"].resize((w, h), Image.BILINEAR))
+            sx = int(w * self.split.get())
+            out = np.concatenate([a[:, :sx], rimg[:, sx:]], axis=1)
+        elif mode == "before":
             out = b
         elif mode == "after":
             out = a
@@ -3535,11 +3781,14 @@ class AssistWindow:
         x0, y0 = (cw - w) // 2, (ch - h) // 2
         self.img_box = (x0, y0, w, h)
         c.create_image(x0, y0, anchor="nw", image=self.tkimg)
-        if mode == "split":
+        if mode in ("split", "real"):
             sx = x0 + int(w * self.split.get())
             c.create_line(sx, y0, sx, y0 + h, fill="#ffffff", width=2)
-            c.create_text(x0 + 8, y0 + 8, anchor="nw", text="補正前", fill="#fff")
-            c.create_text(x0 + w - 8, y0 + 8, anchor="ne", text="補正後", fill="#fff")
+            c.create_text(x0 + 8, y0 + 8, anchor="nw", text="プレビュー（補正後）" if mode == "real" else "補正前", fill="#fff")
+            c.create_text(x0 + w - 8, y0 + 8, anchor="ne", text="実際（AviSynth）" if mode == "real" else "補正後", fill="#fff")
+        if note_real:
+            c.create_text(x0 + w // 2, y0 + h - 14, fill="#ffd24d",
+                          text="この場面は、まだ実際の AviSynth で確かめていません（下のボタンを押してください）")
         ay0, ay1, ax0, ax1 = judge_area(h, w)
         c.create_rectangle(x0 + ax0, y0 + ay0, x0 + ax1, y0 + ay1, outline="#ffd24d", dash=(4, 4))
         k = 0
@@ -3571,6 +3820,7 @@ class AssistWindow:
 
     def close(self):
         self.stop_scan()
+        self.stop_real()
         self.app.assistant = None
         self.win.destroy()
 
@@ -5416,6 +5666,7 @@ class App:
                 self._remove(tmp)
         if self.assistant is not None:
             self.assistant.stop_scan()
+            self.assistant.stop_real()
         self.save_settings()
         self.root.destroy()
 
