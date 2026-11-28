@@ -16,3 +16,28 @@ m2ts-encoder / avs-maker / syncdub の3つの使い方ページは、同じデ�
 - `avs_maker.pyw` の `APP_VERSION` を上げてから `python tools/release.py "更新内容" ["2つめ" …]` を実行する。`version.json` と `changelog.json` は手で書かない(同じ notes が2か所に入るので、必ずスクリプトで書く)。
 - `version.json` の `sha256` は、改行を LF にそろえた本体の SHA-256。アプリは更新のときに同じ計算で照合する。本体を変えたら、必ず `release.py` を実行し直す(同じ版のまま中身だけ変えると止まる)。
 - 更新のしくみ(最新コミットを調べ、同じコミットから `version.json` と本体を取る)は変えない。
+
+# 色の処理の順番と ffmpeg のコマンド(変えるときは必ず確認)
+
+映像の色は、次の順番で処理している。この順番と、どこで変換するかは変えない。
+
+1. avs の中: 読み込み → インターレース解除(KFMDeint か QTGMC) → `Levels` → `Tweak` → `Spline36Resize` → 色空間変換 → CCD
+2. 色空間変換(「色空間変換」がオンのとき)は avs の中だけで行う。`ConvertBits(16)` → RGB(matrix="Rec601") → YUV 4:2:0(matrix="Rec709") → `ConvertBits(8)`。Neo は `ConvertToRGB48` / `ConvertToYV12`、3.7.5 は `ConvertToPlanarRGB` / `ConvertToYUV420`
+3. CCD は 8bit の RGB32 を往復する(オンなら matrix="Rec709"、オフなら "Rec601")
+4. ffmpeg は色を変換しない。BT.709 の印(タグ)を付けるだけ
+
+ffmpeg のコマンド(`build_ffmpeg_cmd`):
+
+```
+ffmpeg -hide_banner -y -nostdin -loglevel error -progress pipe:1 -nostats -i x.avs
+  -vf setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv     ← 「色空間変換」がオンのときだけ
+  -c:v hevc_nvenc -preset p7 -tune uhq -rc vbr -cq 20 -b:v 0 -spatial-aq 1 -temporal-aq 1
+  -pix_fmt p010le -profile:v main10 -tag:v hvc1 -aspect 15:11
+  -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv
+  -c:a flac -compression_level 8 out.mp4
+```
+
+- `-vf setparams=…` を外さないこと。avs から来る映像には色空間の印がなく、新しい ffmpeg(2026-11 のビルドで確認。6.1.1 では起きない)は、印のない入力を BT.601 とみなして、出力の `-colorspace bt709` に合わせて自分で変換する。avs でも変換しているので、色が2回変換される(v1.5.1 までの不具合。v1.5.2 で修正)。
+- `setparams` は中身を変えず、印だけを付ける。古い ffmpeg では、付けても出力は1バイトも変わらない(6.1.1 で確認)。
+- 「色空間変換」がオフのときは、v1.5.1 までと同じコマンドのままにしてある(動きを変えないという方針)。このときは ffmpeg の版によって結果が違う: 古い ffmpeg は BT.601 の中身に BT.709 の印を付けるだけ、新しい ffmpeg は自分で BT.709 に変換する(8bit のまま)。
+- プレビューの計算(`simulate` / `apply_yuv`)は Levels と Tweak だけを再現する。Levels は色(U・V)も (出力幅 ÷ 入力幅) 倍にする。AviSynth+ 3.7.5 を実際に動かして照合済み。

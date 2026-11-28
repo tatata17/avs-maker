@@ -52,7 +52,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1465,6 +1465,10 @@ def encoder_supports(ffmpeg, encoder, word):
         return None
 
 
+# ffmpeg に「入力はすでに BT.709（放送レンジ）」と伝える指定（映像の中身は変えず、印だけを付けるフィルタ）
+FFMPEG_ALREADY_BT709 = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+
+
 def build_ffmpeg_cmd(ffmpeg, avs, out_mp4, o, video_args=None):
     """VirtualDubで使っていた設定と同じ内容のffmpegコマンドを作る"""
     cq = int(_num(o["cq"], "画質(CQ)", True))
@@ -1478,7 +1482,15 @@ def build_ffmpeg_cmd(ffmpeg, avs, out_mp4, o, video_args=None):
                       "-cq", str(cq), "-b:v", "0", "-spatial-aq", "1", "-temporal-aq", "1",
                       "-pix_fmt", "p010le", "-profile:v", "main10", "-tag:v", "hvc1"]
     cmd = [ffmpeg, "-hide_banner", "-y", "-nostdin", "-loglevel", "error",
-           "-progress", "pipe:1", "-nostats", "-i", avs] + video_args
+           "-progress", "pipe:1", "-nostats", "-i", avs]
+    if o.get("color"):
+        # 色の処理の順番： avs の中で BT.601 → BT.709 に変換（16bit の RGB 経由）→ ffmpeg は印（タグ）を付けるだけ。
+        # avs から来る映像には色空間の印がないので、新しい ffmpeg は「BT.601 だろう」とみなし、下の
+        # -colorspace bt709 に合わせて自分でもう一度変換してしまう（色が2回変換される）。
+        # それを防ぐために、「入力はすでに BT.709」と先に伝える。古い ffmpeg では、付けても結果は変わらない。
+        # 「色空間変換」がオフのときは、今までの動きを変えないために付けない。
+        cmd += ["-vf", FFMPEG_ALREADY_BT709]
+    cmd += video_args
     asp = aspect_arg(o)
     if asp:
         cmd += ["-aspect", asp]

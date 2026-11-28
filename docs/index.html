@@ -397,6 +397,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
 <h3>③ avs と mp4 の保存先 ／ ④ エンコード</h3>
 <ul>
   <li>HEVC(NVENC)p7 / Main10 / BT.709、音声は FLAC(圧縮レベル 8)。</li>
+  <li>色の変換は avs の中だけで行い(BT.601 → 16bit の RGB → BT.709)、ffmpeg は BT.709 の印を付けるだけです。「色空間変換」がオンのときは、ffmpeg が色をもう一度変換しないように、入力がすでに BT.709 であることを伝えています。</li>
   <li>画質 CQ は小さいほど高画質(VHS の保存用なら 18〜20)。</li>
   <li>ffmpeg が <code>-tune uhq</code> に対応していないときは、確認のうえ <code>-tune hq</code> で続けます。</li>
 </ul>
@@ -536,6 +537,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
 <tr><td>24p 化した区間でスクロールやパンがカクカク</td><td>その場面が 60i で作られている。その区間を 24p 化しない区間に分ける</td></tr>
 <tr><td>24p 化しても二重像が少し残る</td><td>元のテープで前後のコマが全部混ざっている場面。ソフトではほぼ限界</td></tr>
 <tr><td>日本語のパスで avs が開けない</td><td>avs は cp932 で保存します。扱えない文字があるときは UTF-8 で保存し、作成時にお知らせが出ます</td></tr>
+<tr><td>v1.5.1 までの版と新しい ffmpeg で作った mp4 の色</td><td>「色空間変換」がオンのとき、新しい ffmpeg が色をもう一度変換していました(赤が少し暗く、緑が少し明るく濃くなります。肌・白・灰色はほぼ同じ)。v1.5.2 で直しました。気になる作品だけ、エンコードし直してください</td></tr>
 </table></div>
 <p>ffmpeg のエラーで失敗したときは、mp4 と同じ場所に <code>〇〇_ffmpeg.log</code>(実行したコマンドと ffmpeg の出力)が保存されます。</p>
 </section>
