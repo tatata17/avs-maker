@@ -52,7 +52,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1159,10 +1159,13 @@ COLOR_CLIP_WARN = 1.0      # 色の張り付きがこの割合（%）以上の�
 
 def color_clip_mask(rgb, o):
     """色の張り付き：補正のあと、明るさは範囲内なのに、色が濃すぎて赤・緑・青のどれかが
-    範囲をはみ出す画素（そこは切り捨てられて、濃淡が平らになる）。白飛び・黒潰れの所は数えない"""
+    範囲をはみ出す画素（そこは切り捨てられて、濃淡が平らになる）。白飛び・黒潰れの所は数えない。
+    補正で新しくはみ出した所だけを数える：元の絵でその色がすでに上限・下限いっぱいの所は、
+    もう濃淡が残っていない（補正のせいではない）ので数えない"""
     out, Y = simulate_float(rgb, o)
-    upper = (out.max(axis=-1) > 255 + COLOR_CLIP_TOL) & (Y < 234)
-    lower = (out.min(axis=-1) < -COLOR_CLIP_TOL) & (Y > COLOR_CLIP_DARK)
+    src = np.asarray(rgb)
+    upper = ((out > 255 + COLOR_CLIP_TOL) & (src < 254)).any(axis=-1) & (Y < 234)
+    lower = ((out < -COLOR_CLIP_TOL) & (src > 1)).any(axis=-1) & (Y > COLOR_CLIP_DARK)
     return upper | lower
 
 
@@ -2049,14 +2052,15 @@ class AssistWindow:
             (self.tree, "覚えた場面ごとの判定です。行を選ぶと左に大きく表示します。\n"
                         "白飛び・黒潰れ：模様が消えている部分の割合（判定する範囲の中で）。赤字は多めです。\n"
                         "最暗部：補正後の一番暗い所の明るさ（0＝真っ黒）。大きいと黒が浮いています。\n"
-                        "色の張り付き：色が濃すぎて、赤・緑・青のどれかが上限・下限に張り付く部分の割合。\n"
+                        "色の張り付き：補正で色が濃くなりすぎて、赤・緑・青のどれかが上限・下限に張り付きそうな部分の割合（目安）。\n"
                         "　　　　　　　そこは濃淡が平らになります（明るさ補正と彩度で増えます）。赤字は多めです。\n"
+                        "　　　　　　　元の絵ですでに上限いっぱいの色は、補正のせいではないので数えません。\n"
                         "「黒は演出」「白は演出」の欄を押すと ☑ になり、その場面のその判定を、おすすめ値の計算から外します\n"
                         "（夜の場面の真っ黒な空、光っている物など、潰れていて正しい場面に使います）。"),
             (self.b_rec, "おすすめの値を、メイン画面の「明るさ補正」に入れます（選んでいる動画に反映）。"),
             (self.b_hue, "肌の見本が自然な肌色の範囲に入る色相を、メイン画面の「色相・彩度の補正」に入れます。"),
-            (self.b_sat, "色の張り付きが増えない範囲で、いちばん大きい彩度を、メイン画面の「色相・彩度の補正」に入れます。\n"
-                         "覚えた場面の映像を実際に計算して決めています。"),
+            (self.b_sat, "彩度による色の張り付きがほぼ出ない、いちばん大きい彩度（目安）を、メイン画面の「色相・彩度の補正」に入れます。\n"
+                         "覚えた場面のプレビュー用の画像から計算した目安です。最後は見た目で決めてください。"),
             (self.b_notweak, "「色相・彩度の補正」のチェックを外して、色相 0・彩度 1.0 に戻します（選んでいる動画に反映）。"),
         ):
             ToolTip(wdg, tip)
@@ -2242,7 +2246,7 @@ class AssistWindow:
                           "（「入力 黒」を上げる余地があります）", True))
         else:
             lines.append(("黒の浮き：問題なし", False))
-        lines.append((f"色の張り付き：{'多めの場面が ' + str(nc) + ' つ（下の「色の濃さ」を見てください）' if nc else '問題なし'}",
+        lines.append((f"色の張り付き：{'多めかもしれない場面が ' + str(nc) + ' つ（下の「色の濃さ」を見てください）' if nc else '問題なし'}",
                       bool(nc)))
         self.set_summary(lines)
 
@@ -2313,7 +2317,7 @@ class AssistWindow:
         if not bad:
             lines.append("色の張り付き：問題なし" + (f"（多い場面でも {now:.1f}%）" if now >= 0.3 else ""))
         else:
-            lines.append(f"色の張り付き：{tc(worst)} の場面で {now:.1f}%（色が濃すぎて、濃淡が平らになる部分）。")
+            lines.append(f"色の張り付きの可能性：{tc(worst)} の場面で {now:.1f}%（色が濃すぎて、濃淡が平らになりそうな部分）。")
             by_tweak = active and g_now - g_base >= 0.5 and g_now >= COLOR_CLIP_WARN
             if by_tweak:
                 lines.append(f"色相・彩度の補正で増えています（{tc(grown)} の場面：補正なしなら {g_base:.1f}% → 今 {g_now:.1f}%）。")
@@ -2321,8 +2325,8 @@ class AssistWindow:
                 if rec is not None and rec < sat - 0.001:
                     self.sat_rec = rec
                     self.b_sat.config(state="normal", text=f"彩度を {fmt_sat(rec)} にする")
-                    lines.append(f"彩度を {fmt_sat(rec)} まで下げると、彩度のせいでは増えません。" if rec > 1.0 else
-                                 "彩度は 1.0（そのまま）がおすすめです。")
+                    lines.append(f"目安：彩度を {fmt_sat(rec)} くらいまで下げると、彩度による分はほぼ出ない見込みです。" if rec > 1.0 else
+                                 "目安：彩度は 1.0（そのまま）にすると、彩度による分は出ません。")
                 elif sat <= 1.0:
                     lines.append("色相を回した分で増えています（元から上限いっぱいの色がある場面です）。"
                                  "気になるときは、色相を 0 に近づけてください。")
@@ -2330,6 +2334,9 @@ class AssistWindow:
                 lines.append("明るさ補正でも色が濃くなっています（「入力 白」を下げた分・「入力 黒」を上げた分だけ濃くなります）。")
             elif not by_tweak:
                 lines.append("元から色が上限に近い場面です。気になるときは、彩度を 1.0 より少し下げると減ります。")
+        if bad:
+            lines.append("※プレビュー用の画像から計算した目安です（実際の結果とは少し違うことがあります）。"
+                         "元の絵で、すでに上限いっぱいの色は数えていません。")
         self.color_label.config(foreground="#b00020" if bad else "", text=nb("\n".join(lines)))
 
     def apply_sat(self):
