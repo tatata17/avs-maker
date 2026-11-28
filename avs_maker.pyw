@@ -53,7 +53,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.9.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2487,8 +2487,10 @@ def plan_real(path, o, cuts, nframes, n):
 def real_summary(st):
     """比較画像に書く、実際の結果とプレビューの差のひとこと"""
     text = f"実際−見本：明るさ {st['dy']:+.1f}"
-    if st["chroma"] >= 4.0:
+    if st["chroma"] >= REAL_CHROMA_MIN:
         text += f"・色の濃さ {st['sat']:.2f}倍・色相 {st['hue']:+.1f}°"
+    else:
+        text += f"・色のずれ {st.get('cdiff', 0.0):.1f}（色が薄い場面）"
     return text + ("（ほぼ同じ）" if real_verdict(st) else "（差が大きめ）")
 
 
@@ -2498,6 +2500,7 @@ def real_summary(st):
 REAL_HALF = 10                   # 場面の前後に、このコマ数ずつ付けて動かす（インターレース解除が前後のコマを使うため）
 REAL_W, REAL_H = 960, 720        # 取り出すときの大きさ（表示と比較に使うだけ）
 REAL_TIMEOUT = 300
+REAL_CHROMA_MIN = 15.0           # 色の濃さの比・色相のずれを出すのは、色の平均がこれ以上の場面だけ
 
 
 def real_cut_flag(cuts, n, anime24):
@@ -2562,8 +2565,9 @@ def compare_real(raw, real, o):
     """プレビューの計算（補正後の見本）と、実際の AviSynth の結果を比べる。
     細かい所（インターレース解除・リサイズ・CCD の違い）に引っぱられないように、小さくならしてから比べる。
     戻り値：明るさの差（実際 − プレビュー）、明るさの傾き、色の濃さの比、色相のずれ（度）、赤緑青それぞれの差"""
-    size = (160, 120)
-    a = simulate(np.asarray(raw.resize(size, Image.BOX)), o).astype(np.float32)
+    # 先に元の大きさで補正を計算してから、大きくならす（細かい網目や輪郭の差が、傾きや色の比に出ないように）
+    size = (48, 36)
+    a = np.asarray(Image.fromarray(simulate(np.asarray(raw), o)).resize(size, Image.BOX)).astype(np.float32)
     b = np.asarray(real.resize(size, Image.BOX)).astype(np.float32)
     y0, y1, x0, x1 = judge_area(size[1], size[0])
     a, b = a[y0:y1, x0:x1].reshape(-1, 3), b[y0:y1, x0:x1].reshape(-1, 3)
@@ -2579,15 +2583,21 @@ def compare_real(raw, real, o):
         "dy": float((yb - ya).mean()), "slope": slope,
         "sat": abs(r), "hue": math.degrees(math.atan2(r.imag, r.real)),
         "chroma": float(np.abs(ca).mean()),
+        "cdiff": float(np.abs(cb - ca).mean()),      # 色のずれの大きさ（色が薄い場面の判定に使う）
+        "coff": float(abs((cb - ca).mean())),        # 画面全体が同じ向きにずれている分（色かぶりのようなずれ）
         "rgb": [float(x) for x in (b - a).mean(axis=0)],
     }
 
 
 def real_verdict(st):
-    """比べた結果が「ほぼ同じ」と言えるか（目安）。色が薄い場面では、色の濃さ・色相は判定に使わない"""
-    ok = abs(st["dy"]) <= 4.0 and 0.93 <= st["slope"] <= 1.07
-    if st["chroma"] >= 4.0:
-        ok = ok and 0.92 <= st["sat"] <= 1.08 and abs(st["hue"]) <= 3.0
+    """比べた結果が「ほぼ同じ」と言えるか（目安）。
+    色が薄い場面（白っぽい・暗い・文字だけ）では、色の濃さの比や色相の角度は、わずかなずれで大きく動いて
+    当てにならないので、色のずれの大きさそのもので見る"""
+    ok = abs(st["dy"]) <= 4.0 and 0.93 <= st["slope"] <= 1.07 and st.get("coff", 0.0) <= 3.0
+    if st["chroma"] >= REAL_CHROMA_MIN:
+        ok = ok and 0.92 <= st["sat"] <= 1.08 and abs(st["hue"]) <= 4.0
+    else:
+        ok = ok and st.get("cdiff", 0.0) <= 3.0
     return ok
 
 
@@ -2900,9 +2910,9 @@ class AssistWindow:
             plan = self.real_plan(n)
             stale = isinstance(plan, str) or plan[1] != res["key"]
             ok = real_verdict(st)
-            thin = st["chroma"] < 4.0
+            thin = st["chroma"] < REAL_CHROMA_MIN
             text = (f"実際 − プレビュー：明るさ {st['dy']:+.1f}（傾き {st['slope']:.2f}）"
-                    + ("・色が薄い場面なので、色の濃さと色相は比べていません" if thin else
+                    + (f"・色のずれ {st.get('cdiff', 0.0):.1f}（色が薄い場面なので、色の濃さの比と色相は出しません）" if thin else
                        f"・色の濃さ {st['sat']:.2f} 倍・色相のずれ {st['hue']:+.1f}°")
                     + f"・赤 {st['rgb'][0]:+.1f} 緑 {st['rgb'][1]:+.1f} 青 {st['rgb'][2]:+.1f}。"
                     + ("プレビューとほぼ同じです（目安）。" if ok else
