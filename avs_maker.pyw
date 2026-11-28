@@ -53,7 +53,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.8.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2626,7 +2626,7 @@ class AssistWindow:
         ttk.Label(srow, text="左右の境目").pack(side="left")
         self.split = tk.DoubleVar(value=0.5)
         self.split_scale = ttk.Scale(srow, from_=0.0, to=1.0, variable=self.split,
-                                     command=lambda e: self.schedule_render())
+                                     command=lambda e: self.render())   # 待たずに、バーと同時に線を動かす
         self.split_scale.pack(side="left", fill="x", expand=True, padx=6)
         self.legend = ttk.Label(left, foreground="#666", text=(
             "赤の斜線＝白飛び ／ 青の斜線＝黒潰れ ／ オレンジの横線＝色の張り付き ／ 黄色の点線の外＝判定しない所（VHSの端の縁など）\n"
@@ -3735,24 +3735,6 @@ class AssistWindow:
             w = cw - 8
             h = int(w / aspect)
         w, h = max(w, 10), max(h, 10)
-        base = raw.resize((w, h), Image.BILINEAR)
-        b = np.asarray(base)
-        try:
-            a = simulate(b, o)
-        except ValueError:
-            a = b
-        if self.zebra.get():
-            a = a.copy()
-            yv = video_luma(b)
-            il, g, ih, ol, oh = levels_params(o)
-            yy, xx = np.mgrid[0:h, 0:w]
-            stripe = ((xx + yy) // 4) % 2 == 0
-            a[(yv >= ih - 0.5) & stripe] = (235, 40, 40)
-            a[(yv <= il + 0.5) & stripe] = (40, 120, 255)
-            try:
-                a[color_clip_mask(b, o) & ((yy // 3) % 2 == 0)] = (255, 150, 0)
-            except ValueError:
-                pass
         mode = self.mode.get()
         self.update_real_ui()
         real = self.real.get(n) if mode == "real" else None
@@ -3761,22 +3743,43 @@ class AssistWindow:
             note_real = True
         else:
             note_real = False
-        if mode == "real":
-            # 左＝プレビュー（このソフトの計算）、右＝実際の AviSynth の結果。色の印（斜線など）は付けない
+        # 画像の計算（縮小・補正・色の印）は重いので、同じ条件のあいだは使い回す。
+        # 境目のバーを動かしたときは、左右をつなぎ直すだけにして、バーと同時に線が動くようにする
+        key = (n, id(raw), w, h, mode, bool(self.zebra.get()), id(real["img"]) if real else None,
+               json.dumps(o, sort_keys=True, default=str))
+        cache = getattr(self, "_img_cache", None)
+        if cache is None or cache[0] != key:
+            b = np.asarray(raw.resize((w, h), Image.BILINEAR))
             try:
                 a = simulate(b, o)
             except ValueError:
                 a = b
-            rimg = np.asarray(real["img"].resize((w, h), Image.BILINEAR))
-            sx = int(w * self.split.get())
-            out = np.concatenate([a[:, :sx], rimg[:, sx:]], axis=1)
-        elif mode == "before":
-            out = b
+            if mode == "real":
+                # 左＝プレビュー（このソフトの計算）、右＝実際の AviSynth の結果。色の印（斜線など）は付けない
+                left, right = a, np.asarray(real["img"].resize((w, h), Image.BILINEAR))
+            else:
+                if self.zebra.get():
+                    a = a.copy()
+                    yv = video_luma(b)
+                    il, g, ih, ol, oh = levels_params(o)
+                    yy, xx = np.mgrid[0:h, 0:w]
+                    stripe = ((xx + yy) // 4) % 2 == 0
+                    a[(yv >= ih - 0.5) & stripe] = (235, 40, 40)
+                    a[(yv <= il + 0.5) & stripe] = (40, 120, 255)
+                    try:
+                        a[color_clip_mask(b, o) & ((yy // 3) % 2 == 0)] = (255, 150, 0)
+                    except ValueError:
+                        pass
+                left, right = b, a
+            cache = self._img_cache = (key, left, right)
+        _, left, right = cache
+        if mode == "before":
+            out = left
         elif mode == "after":
-            out = a
+            out = right
         else:
             sx = int(w * self.split.get())
-            out = np.concatenate([b[:, :sx], a[:, sx:]], axis=1)
+            out = np.concatenate([left[:, :sx], right[:, sx:]], axis=1)
         self.tkimg = ImageTk.PhotoImage(Image.fromarray(np.ascontiguousarray(out)))
         x0, y0 = (cw - w) // 2, (ch - h) // 2
         self.img_box = (x0, y0, w, h)
