@@ -53,7 +53,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.7.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2551,7 +2551,9 @@ class AssistWindow:
         f1 = ttk.LabelFrame(side, text="覚えた場面と判定")
         f1.pack(fill="both", expand=True, pady=(0, 6))
         cols = ("t", "white", "black", "dark", "cc", "b", "w")
-        self.tree = ttk.Treeview(f1, columns=cols, show="headings", height=6, selectmode="browse")
+        tbox = ttk.Frame(f1)
+        tbox.pack(fill="both", expand=True, padx=6, pady=(6, 2))
+        self.tree = ttk.Treeview(tbox, columns=cols, show="headings", height=6, selectmode="browse")
         for c, text, wid in (("t", "場面", 72), ("white", "白飛び", 52), ("black", "黒潰れ", 52),
                              ("dark", "最暗部", 48), ("cc", "色の張り付き", 86),
                              ("b", "黒は演出", 60), ("w", "白は演出", 60)):
@@ -2559,10 +2561,10 @@ class AssistWindow:
             self.tree.column(c, width=wid, minwidth=40, anchor="center", stretch=(c == "t"))
         self.tree.tag_configure("warn", foreground="#b00020")
         self.tree.tag_configure("muted", foreground="#888")
-        tsb = ttk.Scrollbar(f1, orient="vertical", command=self.tree.yview)
+        tsb = ttk.Scrollbar(tbox, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=tsb.set)
-        tsb.pack(side="right", fill="y", pady=(6, 2))
-        self.tree.pack(fill="both", expand=True, padx=(6, 0), pady=(6, 2))
+        tsb.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.on_tree_select())
         self.tree.bind("<Button-1>", self.on_tree_click, add="+")
         brow = ttk.Frame(f1)
@@ -2966,6 +2968,7 @@ class AssistWindow:
             self.poll_scan()
             if changed:
                 self.analyze_all()
+            self.scol.fit()          # 文が増えて右の列が長くなったとき、いちばん下までスクロールできるようにする
             self.win.after(150, self.poll)
         except tk.TclError:          # ウインドウを閉じた
             pass
