@@ -53,7 +53,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.9.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1485,8 +1485,9 @@ def settings_summary(o):
     return " / ".join(items) if items else "補正なし"
 
 
-def make_compare_image(raw, o, title="", show_settings=True):
-    """補正前を左、補正後を右に並べ、見出しと設定の要約を付けた画像を作る"""
+def make_compare_image(raw, o, title="", show_settings=True, real=None):
+    """補正前を左、補正後を右に並べ、見出しと設定の要約を付けた画像を作る。
+    real を渡すと、3列目に「実際の AviSynth の結果」を並べる（画像。取れなかったときは、理由の文字列）"""
     from PIL import ImageDraw
     aspect = display_aspect(raw.width, raw.height, o)
     h = raw.height
@@ -1499,11 +1500,21 @@ def make_compare_image(raw, o, title="", show_settings=True):
     small, _ = _load_font(15)
     lines = [l for l in (title, settings_summary(o) if (jp and show_settings) else "") if l]
     foot = 10 + 22 * len(lines)
-    W, H = w * 2 + gap, head + h + foot
+    W, H = w * (3 if real is not None else 2) + gap * (2 if real is not None else 1), head + h + foot
     img = Image.new("RGB", (W, H), (32, 32, 32))
     img.paste(before, (0, head))
     img.paste(after, (w + gap, head))
     d = ImageDraw.Draw(img)
+    if real is not None:
+        x3 = (w + gap) * 2
+        d.text((x3 + 8, 7), "実際（AviSynth の出力）" if jp else "REAL (AviSynth)", fill=(235, 235, 235), font=font)
+        if isinstance(real, str):
+            d.rectangle([x3, head, x3 + w - 1, head + h - 1], fill=(20, 20, 20))
+            msg = ("取り出せませんでした\n" + real) if jp else "failed"
+            d.multiline_text((x3 + 16, head + 16), "\n".join(l[:60] for l in msg.splitlines()[:8]),
+                             fill=(255, 150, 150), font=small, spacing=6)
+        else:
+            img.paste(real.resize((w, h), Image.LANCZOS), (x3, head))
     d.text((8, 7), "補正前" if jp else "BEFORE", fill=(235, 235, 235), font=font)
     after_label = "補正後（Levels/Tweak/色かぶりの見本）" if cast_active(o) else "補正後（Levels/Tweakの見本）"
     d.text((w + gap + 8, 7), after_label if jp else "AFTER", fill=(235, 235, 235), font=font)
@@ -2460,6 +2471,27 @@ def load_scan(path, sig):
         return None
 
 
+def plan_real(path, o, cuts, nframes, n):
+    """場面 n を実際の AviSynth で確かめるための (ffmpeg, avs の文字列, 開始, 終了, 24p側か)。作れないときは理由の文字列"""
+    flag = real_cut_flag(cuts, n, o.get("anime24"))
+    ff = find_tool("ffmpeg", o.get("ffmpeg24" if flag else "ffmpeg") or "")
+    if not ff:
+        return ("「24p用ffmpeg」が見つかりません。" if flag else "「通常用ffmpeg」が見つかりません。") + "メイン画面の「④ エンコード」で選んでください。"
+    try:
+        text, s, e = real_script(path, o, n, nframes, flag)
+    except ValueError as ex:
+        return f"設定にまちがいがあります：{ex}"
+    return ff, text, s, e, flag
+
+
+def real_summary(st):
+    """比較画像に書く、実際の結果とプレビューの差のひとこと"""
+    text = f"実際−見本：明るさ {st['dy']:+.1f}"
+    if st["chroma"] >= 4.0:
+        text += f"・色の濃さ {st['sat']:.2f}倍・色相 {st['hue']:+.1f}°"
+    return text + ("（ほぼ同じ）" if real_verdict(st) else "（差が大きめ）")
+
+
 # ---------------------------------------------------------------- 実際の AviSynth で1コマ確かめる
 # 今の設定どおりの avs を、場面のまわりの数十コマだけに切って実際に動かし、まん中の1コマを取り出す。
 # 確かめるためだけの機能：avs の作り方（build_script）・プレビューの計算・エンコードには手を加えない。
@@ -2848,16 +2880,8 @@ class AssistWindow:
         if not (path and info):
             return "動画の長さがまだ分かりません。"
         o = self.options()
-        cuts = self.app.cuts.get(path)
-        flag = real_cut_flag(cuts, n, o.get("anime24"))
-        ff = find_tool("ffmpeg", o.get("ffmpeg24" if flag else "ffmpeg") or "")
-        if not ff:
-            return ("「24p用ffmpeg」が見つかりません。" if flag else "「通常用ffmpeg」が見つかりません。") + "メイン画面の「④ エンコード」で選んでください。"
-        try:
-            text, s, e = real_script(path, o, n, info["nframes"], flag)
-        except ValueError as e:
-            return f"設定にまちがいがあります：{e}"
-        return ff, text, s, e, flag, o
+        plan = plan_real(path, o, self.app.cuts.get(path), info["nframes"], n)
+        return plan if isinstance(plan, str) else plan + (o,)
 
     def update_real_ui(self):
         try:
@@ -4468,6 +4492,15 @@ class App:
         self.b_mcopy.pack(side="left", padx=4)
         self.b_msave = ttk.Button(crow, text="まとめて保存…", command=lambda: self.batch_compare("save"))
         self.b_msave.pack(side="left")
+        self.cmp_real = tk.BooleanVar(value=False)      # まとめた比較画像に、実際の AviSynth の結果も並べるか（保存しない。毎回オフから）
+        rrow = ttk.Frame(f); rrow.pack(fill="x", padx=8, pady=(0, 8))
+        self.c_cmp_real = ttk.Checkbutton(rrow, text="実際の AviSynth の結果も並べる（時間がかかります）", variable=self.cmp_real)
+        self.c_cmp_real.pack(side="left", padx=(4, 0))
+        ToolTip(self.c_cmp_real, "「まとめてコピー」「まとめて保存…」の比較画像に、3列目として、今の設定の avs を実際に AviSynth で\n"
+                                 "動かした結果を並べます（補正前｜補正後の見本｜実際）。見本との差（明るさ・色の濃さ・色相）も書き込みます。\n"
+                                 "1場面につき数秒〜数十秒かかります。設定・avs・エンコードには影響しません。")
+        if not HAS_PREVIEW:
+            self.c_cmp_real.config(state="disabled")
         if not HAS_PREVIEW:
             for b in (self.b_mark, self.b_mcopy, self.b_msave):
                 b.config(state="disabled")
@@ -5335,6 +5368,14 @@ class App:
                 filetypes=[("PNG画像", "*.png"), ("JPEG画像", "*.jpg")])
             if not save_to:
                 return
+        with_real = bool(self.cmp_real.get()) and bool(info)
+        if with_real and self.running and not messagebox.askyesno(
+                APP_TITLE, "エンコード中です。実際の AviSynth の結果も並べると、遅くなったり、メモリが足りなくなったりすることがあります。続けますか？"):
+            return
+        cuts = self.cuts.get(path)
+        known = {}                               # 補正アシスタントで、もう確かめてある結果は使い回す
+        if with_real and self.assistant is not None and self.assistant.path() == path:
+            known = dict(self.assistant.real)
         self._batch_running = True
         for b in (self.b_mcopy, self.b_msave):
             b.config(state="disabled")
@@ -5352,19 +5393,39 @@ class App:
                         t = max(0.0, (n - 0.3) / info["fps"]) if info else 0.0
                         raw = grab_frame(ffmpeg, path, t, o["deint"], o["field"])
                     title = f"{name}   フレーム {n}" + (f"（{fmt_tc(n, info['fps'])}）" if info else "")
-                    imgs.append(make_compare_image(raw, o, title, show_settings=False))
+                    real = None
+                    if with_real:
+                        plan = plan_real(path, o, cuts, info["nframes"], n)
+                        if isinstance(plan, str):
+                            real = plan
+                        else:
+                            ff, text, s, e, _ = plan
+                            res = known.get(n)
+                            try:
+                                real = res["img"] if (res and res["key"] == text) else real_frame(ff, text, o, n, s, e, {})[0]
+                                title += "　" + real_summary(compare_real(raw, real, o))
+                            except Exception as ex:
+                                real = str(ex)
+                        if isinstance(real, str):
+                            prog["fail"] = prog.get("fail", 0) + 1
+                            prog.setdefault("why", real)
+                    imgs.append(make_compare_image(raw, o, title, show_settings=False, real=real))
                 prog["result"] = ("ok", stack_compare_images(imgs, o))
             except Exception as e:
                 prog["result"] = ("err", e)
 
         def poll():
             if prog["result"] is None:
-                self.status.config(text=f"比較画像を作っています…（{prog['i']}/{len(frames)} 場面）")
+                self.status.config(text=f"比較画像を作っています…（{prog['i']}/{len(frames)} 場面）"
+                                        + ("　実際の AviSynth で動かしています" if with_real else ""))
                 self.root.after(150, poll)
                 return
             kind, val = prog["result"]
             if kind == "ok":
                 self._batch_done(val, mode, save_to, len(frames))
+                if prog.get("fail"):       # 画像はできているが、実際の結果を取れなかった場面がある
+                    messagebox.showwarning(APP_TITLE, f"{prog['fail']} 場面で、実際の AviSynth の結果を取り出せませんでした"
+                                                      f"（比較画像のその欄に、理由を書いてあります）。\n\n{prog['why']}")
             else:
                 self._batch_done(None, mode, save_to, 0, val)
 

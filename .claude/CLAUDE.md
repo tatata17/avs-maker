@@ -81,3 +81,4 @@ ffmpeg -hide_banner -y -nostdin -loglevel error -progress pipe:1 -nostats -i x.a
 - 一時フォルダに avs を書き、エンコードと同じ ffmpeg(24p化する区間なら 24p用)で動かして、まん中の1コマを取り出す。RGB に直すときは、「色空間変換」がオンなら BT.709、オフなら BT.601 と明示する。
 - 比べ方(`compare_real`)は、小さくならしてから、明るさの差・色の濃さの比・色相のずれを出す。「ほぼ同じ」は目安(`real_verdict`)。
 - Linux の AviSynth+ 3.7.5 で照合済み(インターレース解除なし・CCD なし)。Neo の書き方(`ConvertToRGB48` → `ConvertToYV12`)は 3.7.5 では動かないので、テストでは 3.7.5 の書き方に置きかえた。実機(Neo・KFMDeint・CCD・24p化)では未確認。
+- v1.9.0 から、メイン画面の「まとめてコピー」「まとめて保存…」にも並べられる(「実際の AviSynth の結果も並べる」。初期はオフで、設定には保存しない)。オフのときの比較画像は、v1.8.1 と1バイトも変わらない。
