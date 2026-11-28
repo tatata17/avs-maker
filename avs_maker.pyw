@@ -52,7 +52,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.4.9"
+APP_VERSION = "1.5.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -103,6 +103,11 @@ DEFAULTS = {
 FILE_KEYS = ["source", "deint", "field", "anime24", "levels", "in_low", "gamma", "in_high",
              "out_low", "out_high", "tweak", "hue", "sat", "ccd", "ccd_th",
              "resize", "width", "height", "color"]
+
+# 動画を追加したとき、色相・彩度が前の動画から引き継いだまま（この動画では決めていない）という印
+INHERIT_KEY = "tweak_inherited"
+TWEAK_KEYS = ("tweak", "hue", "sat")
+WARN_COLOR = "#b25e00"
 
 # 動画ごとの設定とプリセットをまとめて保存するファイル（ツールと同じフォルダに1つだけ）
 RECORD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -1089,41 +1094,124 @@ def write_avs(out_path, text):
 
 
 # ---------------------------------------------------------------- プレビュー用の計算
-def simulate(rgb, o):
-    """RGB画像(uint8)に、avsのLevels / Tweak と同じ補正をかけた見本を返す。
-    （インターレース解除・リサイズ・色空間変換・CCDは再現しません）"""
-    c = parse_color(o)
-    if not c:
-        return rgb
-    a = rgb.astype(np.float32)
-    R, G, B = a[..., 0], a[..., 1], a[..., 2]
-    Yf = 0.299 * R + 0.587 * G + 0.114 * B
-    Y = 16 + Yf * (219 / 255)                      # 放送レンジ(16-235)の輝度
-    U = (B - Yf) / 1.772 * (224 / 255)             # 中心0の色差
-    V = (R - Yf) / 1.402 * (224 / 255)
+def levels_chroma_scale(c):
+    """明るさ補正（Levels）が、色の濃さを何倍にするか。
+    AviSynth の Levels は、明るさを引き伸ばした分だけ色（U・V）も同じ倍率で引き伸ばす"""
+    if "levels" not in c:
+        return 1.0
+    il, g, ih, ol, oh = c["levels"]
+    return (oh - ol) / (ih - il)
 
+
+def apply_yuv(Y, U, V, c):
+    """映像の値（Y は 0〜255、U・V は中心 0）に、avs の Levels → Tweak と同じ計算をする。
+    AviSynth と同じ所で値を切り捨てる（coring=false なので 0〜255 の範囲）"""
     if "levels" in c:
         il, g, ih, ol, oh = c["levels"]
         t = np.clip((Y - il) / (ih - il), 0, 1) ** (1.0 / g)
         Y = np.clip(t * (oh - ol) + ol, 0, 255)
-
+        k = levels_chroma_scale(c)
+        U = np.clip(U * k, -128, 127)
+        V = np.clip(V * k, -128, 127)
     if "tweak" in c:
         hue, sat = c["tweak"]
         th = math.radians(hue)
         cs, sn = math.cos(th), math.sin(th)
         # AviSynthのTweakと同じ回転（hue>0で赤寄り）
         U, V = (U * cs + V * sn) * sat, (V * cs - U * sn) * sat
-        U = np.clip(U, -127, 127)
-        V = np.clip(V, -127, 127)
+        U = np.clip(U, -128, 127)
+        V = np.clip(V, -128, 127)
+    return Y, U, V
 
+
+def simulate_float(rgb, o):
+    """simulate の中身。(切り捨てる前の RGB（小数。0〜255 をはみ出すことがある）, 補正後の映像の明るさ Y)"""
+    c = parse_color(o)
+    a = rgb.astype(np.float32)
+    R, G, B = a[..., 0], a[..., 1], a[..., 2]
+    Yf = 0.299 * R + 0.587 * G + 0.114 * B
+    Y = 16 + Yf * (219 / 255)                      # 放送レンジ(16-235)の輝度
+    U = (B - Yf) / 1.772 * (224 / 255)             # 中心0の色差
+    V = (R - Yf) / 1.402 * (224 / 255)
+    Y, U, V = apply_yuv(Y, U, V, c)
     Yf = (Y - 16) * (255 / 219)
     Cb = U * (255 / 224)
     Cr = V * (255 / 224)
     R = Yf + 1.402 * Cr
     B = Yf + 1.772 * Cb
     G = (Yf - 0.299 * R - 0.114 * B) / 0.587
-    out = np.stack([R, G, B], axis=-1)
+    return np.stack([R, G, B], axis=-1), Y
+
+
+def simulate(rgb, o):
+    """RGB画像(uint8)に、avsのLevels / Tweak と同じ補正をかけた見本を返す。
+    （インターレース解除・リサイズ・色空間変換・CCDは再現しません）"""
+    if not parse_color(o):
+        return rgb
+    out, _ = simulate_float(rgb, o)
     return np.clip(out + 0.5, 0, 255).astype(np.uint8)
+
+
+COLOR_CLIP_TOL = 4.0       # 赤・緑・青がこれだけ範囲（0〜255）をはみ出したら「張り付き」と数える（わずかなはみ出しは見えない）
+COLOR_CLIP_DARK = 32.0     # これより暗い所（映像の明るさ Y）の下限はみ出しは数えない（黒に近い所の色ノイズなので）
+COLOR_CLIP_WARN = 1.0      # 色の張り付きがこの割合（%）以上の場面は、多めとして知らせる
+
+
+def color_clip_mask(rgb, o):
+    """色の張り付き：補正のあと、明るさは範囲内なのに、色が濃すぎて赤・緑・青のどれかが
+    範囲をはみ出す画素（そこは切り捨てられて、濃淡が平らになる）。白飛び・黒潰れの所は数えない"""
+    out, Y = simulate_float(rgb, o)
+    upper = (out.max(axis=-1) > 255 + COLOR_CLIP_TOL) & (Y < 234)
+    lower = (out.min(axis=-1) < -COLOR_CLIP_TOL) & (Y > COLOR_CLIP_DARK)
+    return upper | lower
+
+
+def color_clip_pct(raw, o, step=2):
+    """1場面の色の張り付きの割合（%）。判定する範囲の中で数える（速くするため step おきの画素で）"""
+    a = np.asarray(raw)
+    y0, y1, x0, x1 = judge_area(*a.shape[:2])
+    return float(color_clip_mask(a[y0:y1:step, x0:x1:step], o).mean() * 100)
+
+
+def tweak_active(s):
+    """色相・彩度の補正が、実際に何かを変える設定になっているか"""
+    try:
+        return bool(s.get("tweak")) and (float(s.get("hue", 0)) != 0 or float(s.get("sat", 1)) != 1)
+    except (TypeError, ValueError):
+        return bool(s.get("tweak"))
+
+
+def nb(text):
+    """ラベル用：空白の所で早めに改行されて読みにくくなるのを防ぐ（改行されない空白に置きかえる）"""
+    return text.replace(" ", "\u00a0")
+
+
+def fmt_sat(v):
+    """彩度の表示（1.0 / 1.05 / 1.1 のように）"""
+    t = f"{v:.2f}".rstrip("0")
+    return t + "0" if t.endswith(".") else t
+
+
+def suggest_sat(raws, o, margin=0.3):
+    """彩度を上げたせいで色の張り付きが増えない、いちばん大きい彩度（今の値より上げない。1.0 が下限）。
+    彩度 1.0 のとき（色相は今のまま）の各場面の張り付きを基準にして、そこから margin（%）以内に収まる値を探す"""
+    try:
+        cur = float(o.get("sat", 1))
+    except (TypeError, ValueError):
+        return None
+    if not raws or cur <= 1.0:
+        return None
+    clip = lambda r, sat: color_clip_pct(r, dict(o, tweak=True, sat=f"{sat:.3f}"), step=3)
+    limits = [max(clip(r, 1.0) + margin, COLOR_CLIP_WARN * 0.5) for r in raws]
+    ok = lambda sat: all(clip(r, sat) <= lim for r, lim in zip(raws, limits))
+    lo, hi = 1.0, cur
+    for _ in range(7):                    # 彩度を上げるほど張り付きは増えるので、半分ずつ探す
+        mid = (lo + hi) / 2
+        if ok(mid):
+            lo = mid
+        else:
+            hi = mid
+    return math.floor(lo * 20 + 1e-6) / 20     # 0.05 きざみに切り下げ
 
 
 # ---------------------------------------------------------------- 比較画像（補正前｜補正後）
@@ -1634,6 +1722,8 @@ TIPS_BY_TEXT = {
         "Tweak で色の向きと濃さを変えます。\n"
         "色相：－で緑寄り／＋で赤寄りに全体の色を回します（肌がピンクっぽいテープは －10 くらい）。\n"
         "彩度：1.0 がそのまま。上げると色が濃くなります（1.1〜1.15 くらいまでが目安）。\n"
+        "　　　明るさ補正で「入力 白」を下げていると、それだけで色も濃くなります。上げすぎは補正アシスタントが知らせます。\n"
+        "動画を追加すると、前の動画の値を引き継ぎます。引き継いだままのときは、右にオレンジの字で出ます。\n"
         "※白やグレーの色かぶりは、色相では直りません。",
     "色ノイズ除去（CCD）":
         "VirtualDub の Color Camcorder Denoise（CCD）で、色のザラつき・色ノイズを取ります。\n"
@@ -1771,6 +1861,8 @@ def analyze_scene(raw, o):
         "darkest": float(np.percentile(out_disp, 0.5)),
         "src_lo": float(np.percentile(yv, 0.5)),
         "src_hi": float(np.percentile(yv, 99.9)),
+        "cclip": color_clip_pct(raw, o),                                  # 色の張り付き（今の設定）
+        "cclip_base": color_clip_pct(raw, dict(o, tweak=False)),          # 色相・彩度の補正なしのとき
     }
 
 
@@ -1830,7 +1922,8 @@ class AssistWindow:
     def __init__(self, app):
         self.app = app
         self.win = tk.Toplevel(app.root)
-        self.win.geometry("1240x800")
+        sw, sh = app.root.winfo_screenwidth(), app.root.winfo_screenheight()
+        self.win.geometry(f"{min(1340, sw - 40)}x{min(900, sh - 110)}")
         self.win.minsize(900, 600)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.raws = {}            # フレーム → 1コマ
@@ -1864,7 +1957,7 @@ class AssistWindow:
         for val, text in (("after", "補正後"), ("before", "補正前"), ("split", "左右で比べる")):
             ttk.Radiobutton(right, text=text, value=val, variable=self.mode,
                             command=self.schedule_render).pack(side="left", padx=3)
-        ttk.Checkbutton(right, text="白飛び・黒潰れを色で表示", variable=self.zebra,
+        ttk.Checkbutton(right, text="白飛び・黒潰れ・色の張り付きを色で表示", variable=self.zebra,
                         command=self.schedule_render).pack(side="left", padx=(10, 0))
 
         body = ttk.PanedWindow(w, orient="horizontal")
@@ -1885,19 +1978,29 @@ class AssistWindow:
                                      command=lambda e: self.schedule_render())
         self.split_scale.pack(side="left", fill="x", expand=True, padx=6)
         self.legend = ttk.Label(left, foreground="#666", text=(
-            "赤の斜線＝白飛び ／ 青の斜線＝黒潰れ ／ 黄色の点線の外＝判定しない所（VHSの端の縁など）\n"
+            "赤の斜線＝白飛び ／ 青の斜線＝黒潰れ ／ オレンジの横線＝色の張り付き ／ 黄色の点線の外＝判定しない所（VHSの端の縁など）\n"
             "肌の部分をクリック＝肌の見本に登録 ／ 右クリック＝近くの見本を消す"))
         self.legend.pack(anchor="w", pady=(2, 0))
 
-        side = ttk.Frame(body, width=400)
-        body.add(side, weight=1)
+        # 右の列は項目が多いので、画面が低いときは縦にスクロールできるようにする
+        try:
+            bg = ttk.Style().lookup("TFrame", "background") or "#f0f0f0"
+        except Exception:
+            bg = "#f0f0f0"
+        self.scol = ScrollColumn(body, bg, fill_width=True)
+        self.scol.canvas.configure(width=470)
+        body.add(self.scol.outer, weight=1)
+        side = self.scol.inner
+        self.body = body
+        self.win.after(200, self.fit_side)
 
         f1 = ttk.LabelFrame(side, text="覚えた場面と判定")
         f1.pack(fill="both", expand=True, pady=(0, 6))
-        cols = ("t", "white", "black", "dark", "b", "w")
-        self.tree = ttk.Treeview(f1, columns=cols, show="headings", height=8, selectmode="browse")
-        for c, text, wid in (("t", "場面", 78), ("white", "白飛び", 54), ("black", "黒潰れ", 54),
-                             ("dark", "最暗部", 48), ("b", "黒は演出", 58), ("w", "白は演出", 58)):
+        cols = ("t", "white", "black", "dark", "cc", "b", "w")
+        self.tree = ttk.Treeview(f1, columns=cols, show="headings", height=6, selectmode="browse")
+        for c, text, wid in (("t", "場面", 72), ("white", "白飛び", 52), ("black", "黒潰れ", 52),
+                             ("dark", "最暗部", 48), ("cc", "色の張り付き", 86),
+                             ("b", "黒は演出", 60), ("w", "白は演出", 60)):
             self.tree.heading(c, text=text)
             self.tree.column(c, width=wid, minwidth=40, anchor="center", stretch=(c == "t"))
         self.tree.tag_configure("warn", foreground="#b00020")
@@ -1909,19 +2012,32 @@ class AssistWindow:
         brow.pack(fill="x", padx=6, pady=(0, 4))
         ttk.Button(brow, text="メイン画面の今の場面を追加", command=self.add_current).pack(side="left")
         ttk.Button(brow, text="選んだ場面を忘れる", command=self.forget_scene).pack(side="left", padx=4)
-        self.summary = ttk.Label(f1, text="", wraplength=380, justify="left")
-        self.summary.pack(anchor="w", padx=6, pady=(0, 6))
+        self.summary_box = ttk.Frame(f1)        # まとめ（1行ずつ色を変えられるように、行ごとのラベルにする）
+        self.summary_box.pack(fill="x", padx=6, pady=(0, 6))
 
         f2 = ttk.LabelFrame(side, text="おすすめの明るさ（Levels）")
         f2.pack(fill="x", pady=(0, 6))
-        self.rec_label = ttk.Label(f2, text="", wraplength=380, justify="left")
+        self.rec_label = ttk.Label(f2, text="", wraplength=430, justify="left")
         self.rec_label.pack(anchor="w", padx=6, pady=(6, 2))
         self.b_rec = ttk.Button(f2, text="この値を使う", command=self.apply_rec, state="disabled")
         self.b_rec.pack(anchor="w", padx=6, pady=(0, 6))
 
+        f4 = ttk.LabelFrame(side, text="色の濃さ（色相・彩度）")
+        f4.pack(fill="x", pady=(0, 6))
+        self.inherit_label = ttk.Label(f4, text="", wraplength=430, justify="left", foreground=WARN_COLOR)
+        self.color_label = ttk.Label(f4, text="", wraplength=430, justify="left")
+        self.color_label.pack(anchor="w", padx=6, pady=(6, 2))
+        r4 = ttk.Frame(f4)
+        r4.pack(fill="x", padx=6, pady=(0, 6))
+        self.b_sat = ttk.Button(r4, text="おすすめの彩度にする", command=self.apply_sat, state="disabled")
+        self.b_sat.pack(side="left")
+        self.b_notweak = ttk.Button(r4, text="色の補正をなしに戻す", command=self.reset_tweak, state="disabled")
+        self.b_notweak.pack(side="left", padx=4)
+        self.sat_rec = None
+
         f3 = ttk.LabelFrame(side, text="肌の色")
         f3.pack(fill="x")
-        self.skin_label = ttk.Label(f3, text="", wraplength=380, justify="left")
+        self.skin_label = ttk.Label(f3, text="", wraplength=430, justify="left")
         self.skin_label.pack(anchor="w", padx=6, pady=(6, 2))
         r3 = ttk.Frame(f3)
         r3.pack(fill="x", padx=6, pady=(0, 6))
@@ -1933,12 +2049,26 @@ class AssistWindow:
             (self.tree, "覚えた場面ごとの判定です。行を選ぶと左に大きく表示します。\n"
                         "白飛び・黒潰れ：模様が消えている部分の割合（判定する範囲の中で）。赤字は多めです。\n"
                         "最暗部：補正後の一番暗い所の明るさ（0＝真っ黒）。大きいと黒が浮いています。\n"
+                        "色の張り付き：色が濃すぎて、赤・緑・青のどれかが上限・下限に張り付く部分の割合。\n"
+                        "　　　　　　　そこは濃淡が平らになります（明るさ補正と彩度で増えます）。赤字は多めです。\n"
                         "「黒は演出」「白は演出」の欄を押すと ☑ になり、その場面のその判定を、おすすめ値の計算から外します\n"
                         "（夜の場面の真っ黒な空、光っている物など、潰れていて正しい場面に使います）。"),
             (self.b_rec, "おすすめの値を、メイン画面の「明るさ補正」に入れます（選んでいる動画に反映）。"),
             (self.b_hue, "肌の見本が自然な肌色の範囲に入る色相を、メイン画面の「色相・彩度の補正」に入れます。"),
+            (self.b_sat, "色の張り付きが増えない範囲で、いちばん大きい彩度を、メイン画面の「色相・彩度の補正」に入れます。\n"
+                         "覚えた場面の映像を実際に計算して決めています。"),
+            (self.b_notweak, "「色相・彩度の補正」のチェックを外して、色相 0・彩度 1.0 に戻します（選んでいる動画に反映）。"),
         ):
             ToolTip(wdg, tip)
+
+    def fit_side(self):
+        """右の列（判定・おすすめ）が狭くなりすぎないように、仕切りの位置を決める"""
+        try:
+            total = self.body.winfo_width()
+            if total > 900:
+                self.body.sashpos(0, total - 480)
+        except tk.TclError:
+            pass
 
     # ----- 状態
     def path(self):
@@ -2044,13 +2174,22 @@ class AssistWindow:
         try:
             parse_color(o)
         except ValueError as e:
-            self.summary.config(text=f"設定にまちがいがあります：{e}", foreground="#b00020")
+            self.set_summary([(f"設定にまちがいがあります：{e}", True)])
             return
         self.stats = {n: analyze_scene(img, o) for n, img in self.raws.items() if n in self.frames()}
         self.update_tree()
         self.update_recommend(o)
+        self.update_color(o)
         self.update_skin(o)
         self.schedule_render()
+
+    def set_summary(self, lines):
+        """まとめを表示する。lines = [(文, 問題あり？)]。問題のある行だけ赤くする"""
+        for w in self.summary_box.winfo_children():
+            w.destroy()
+        for text, bad in lines:
+            ttk.Label(self.summary_box, text=nb(text), wraplength=430, justify="left",
+                      foreground="#b00020" if bad else "").pack(anchor="w")
 
     def update_tree(self):
         info = self.app.cur_info()
@@ -2062,7 +2201,7 @@ class AssistWindow:
             s = self.stats.get(n)
             t = fmt_tc(n, info["fps"]) if info else str(n)
             if s is None:
-                vals = (t, "…", "…", "…", "☑" if f.get("b") else "☐", "☑" if f.get("w") else "☐")
+                vals = (t, "…", "…", "…", "…", "☑" if f.get("b") else "☐", "☑" if f.get("w") else "☐")
                 tags = ("muted",)
             else:
                 w_txt = "なし" if s["white"] < 0.1 else f"{s['white']:.1f}%"
@@ -2071,9 +2210,11 @@ class AssistWindow:
                     w_txt = "（演出）"
                 if f.get("b"):
                     b_txt = "（演出）"
-                vals = (t, w_txt, b_txt, f"{s['darkest']:.0f}",
+                c_txt = "なし" if s["cclip"] < 0.3 else f"{s['cclip']:.1f}%"
+                vals = (t, w_txt, b_txt, f"{s['darkest']:.0f}", c_txt,
                         "☑" if f.get("b") else "☐", "☑" if f.get("w") else "☐")
-                bad = ((not f.get("w") and s["white"] >= 0.5) or (not f.get("b") and s["black"] >= 2.0))
+                bad = ((not f.get("w") and s["white"] >= 0.5) or (not f.get("b") and s["black"] >= 2.0)
+                       or s["cclip"] >= COLOR_CLIP_WARN)
                 tags = ("warn",) if bad else ()
             self.tree.insert("", "end", iid=str(n), values=vals, tags=tags)
         if sel is not None and self.tree.exists(str(sel)):
@@ -2081,26 +2222,29 @@ class AssistWindow:
             self.tree.see(str(sel))
 
         if not self.frames():
-            self.summary.config(foreground="#b00020", text=(
+            self.set_summary([(
                 "覚えた場面がありません。メイン画面で見比べたい場面を表示して「この場面を覚える」"
                 "（またはここの「メイン画面の今の場面を追加」）を押してください。\n"
-                "一番明るい場面・一番暗い場面・顔のアップを入れると、判定が正確になります。"))
+                "一番明るい場面・一番暗い場面・顔のアップを入れると、判定が正確になります。", True)])
             return
         if self.loading:
-            self.summary.config(foreground="", text=f"場面を読み込んでいます…（残り {len(self.loading)}）")
+            self.set_summary([(f"場面を読み込んでいます…（残り {len(self.loading)}）", False)])
             return
         flags = self.flags()
         nw = sum(1 for n, s in self.stats.items() if not flags.get(n, {}).get("w") and s["white"] >= 0.5)
         nb = sum(1 for n, s in self.stats.items() if not flags.get(n, {}).get("b") and s["black"] >= 2.0)
         darks = [s["darkest"] for n, s in self.stats.items() if not flags.get(n, {}).get("b")]
-        lines = [f"白飛び：{'多めの場面が ' + str(nw) + ' つ' if nw else '問題なし'}",
-                 f"黒潰れ：{'多めの場面が ' + str(nb) + ' つ' if nb else '問題なし'}"]
+        nc = sum(1 for s in self.stats.values() if s["cclip"] >= COLOR_CLIP_WARN)
+        lines = [(f"白飛び：{'多めの場面が ' + str(nw) + ' つ' if nw else '問題なし'}", bool(nw)),
+                 (f"黒潰れ：{'多めの場面が ' + str(nb) + ' つ' if nb else '問題なし'}", bool(nb))]
         if darks and min(darks) > 30:
-            lines.append(f"黒の浮き：どの場面も一番暗い所が {min(darks):.0f} 以上です。黒が浮いています"
-                         "（「入力 黒」を上げる余地があります）")
+            lines.append((f"黒の浮き：どの場面も一番暗い所が {min(darks):.0f} 以上です。黒が浮いています"
+                          "（「入力 黒」を上げる余地があります）", True))
         else:
-            lines.append("黒の浮き：問題なし")
-        self.summary.config(foreground="#b00020" if (nw or nb) else "", text="\n".join(lines))
+            lines.append(("黒の浮き：問題なし", False))
+        lines.append((f"色の張り付き：{'多めの場面が ' + str(nc) + ' つ（下の「色の濃さ」を見てください）' if nc else '問題なし'}",
+                      bool(nc)))
+        self.set_summary(lines)
 
     def update_recommend(self, o):
         if not self.stats or self.loading:
@@ -2123,8 +2267,91 @@ class AssistWindow:
             text += "\n※演出のチェックで、計算に使える場面がなくなっています。"
         if len(self.stats) < 3:
             text += "\n※場面が少ないと当てにならないので、明るい場面と暗い場面を足してください。"
-        self.rec_label.config(text=text)
+        self.rec_label.config(text=nb(text))
         self.b_rec.config(state="normal")
+
+    def update_color(self, o):
+        """色の濃さ：引き継いだ値の注意と、色の張り付きの判定（覚えた場面の映像を実際に計算して判断する）"""
+        path = self.path()
+        fs = self.app.fsets.get(path, {}) if path else {}
+        active = tweak_active(o)
+        self.sat_rec = None
+        self.b_sat.config(state="disabled", text="おすすめの彩度にする")
+        self.b_notweak.config(state="normal" if active else "disabled")
+        if fs.get(INHERIT_KEY) and active:
+            self.inherit_label.config(text=nb(
+                f"色相 {o.get('hue')}・彩度 {o.get('sat')} は、前の動画（前回の設定）から引き継いだ値です。"
+                "この動画に合わせて決めた値ではありません。合わないときは「色の補正をなしに戻す」を押してください。"))
+            self.inherit_label.pack(anchor="w", padx=6, pady=(6, 0), before=self.color_label)
+        else:
+            self.inherit_label.pack_forget()
+        if not self.stats or self.loading:
+            self.color_label.config(foreground="", text="（場面を読み込むと表示されます）")
+            return
+        try:
+            c = parse_color(o)
+        except ValueError:
+            return
+        info = self.app.cur_info()
+        tc = (lambda n: fmt_tc(n, info["fps"])) if info else str
+        k = levels_chroma_scale(c)
+        sat = c["tweak"][1] if "tweak" in c else 1.0
+        lines = []
+        if abs(k * sat - 1) >= 0.02:
+            parts = []
+            if abs(k - 1) >= 0.005:
+                parts.append(f"明るさ補正で {k:.2f} 倍")
+            if abs(sat - 1) >= 0.005:
+                parts.append(f"彩度 {fmt_sat(sat)}")
+            lines.append(f"実際の色の濃さ：元の約 {k * sat:.2f} 倍（{' × '.join(parts)}）")
+        worst = max(self.stats, key=lambda n: self.stats[n]["cclip"])
+        now = self.stats[worst]["cclip"]
+        # 色相・彩度の補正で、いちばん増えた場面
+        grown = max(self.stats, key=lambda n: self.stats[n]["cclip"] - self.stats[n]["cclip_base"])
+        g_now, g_base = self.stats[grown]["cclip"], self.stats[grown]["cclip_base"]
+        bad = now >= COLOR_CLIP_WARN
+        if not bad:
+            lines.append("色の張り付き：問題なし" + (f"（多い場面でも {now:.1f}%）" if now >= 0.3 else ""))
+        else:
+            lines.append(f"色の張り付き：{tc(worst)} の場面で {now:.1f}%（色が濃すぎて、濃淡が平らになる部分）。")
+            by_tweak = active and g_now - g_base >= 0.5 and g_now >= COLOR_CLIP_WARN
+            if by_tweak:
+                lines.append(f"色相・彩度の補正で増えています（{tc(grown)} の場面：補正なしなら {g_base:.1f}% → 今 {g_now:.1f}%）。")
+                rec = suggest_sat([self.raws[n] for n in self.stats if n in self.raws], o)
+                if rec is not None and rec < sat - 0.001:
+                    self.sat_rec = rec
+                    self.b_sat.config(state="normal", text=f"彩度を {fmt_sat(rec)} にする")
+                    lines.append(f"彩度を {fmt_sat(rec)} まで下げると、彩度のせいでは増えません。" if rec > 1.0 else
+                                 "彩度は 1.0（そのまま）がおすすめです。")
+                elif sat <= 1.0:
+                    lines.append("色相を回した分で増えています（元から上限いっぱいの色がある場面です）。"
+                                 "気になるときは、色相を 0 に近づけてください。")
+            if now - (g_now - g_base if by_tweak else 0) >= COLOR_CLIP_WARN and abs(k - 1) >= 0.02:
+                lines.append("明るさ補正でも色が濃くなっています（「入力 白」を下げた分・「入力 黒」を上げた分だけ濃くなります）。")
+            elif not by_tweak:
+                lines.append("元から色が上限に近い場面です。気になるときは、彩度を 1.0 より少し下げると減ります。")
+        self.color_label.config(foreground="#b00020" if bad else "", text=nb("\n".join(lines)))
+
+    def apply_sat(self):
+        if self.sat_rec is None:
+            return
+        v = self.app.vars
+        kept = [fs for fs in (self.app.fsets.get(p, {}) for p in self.app.sel_paths()) if fs.get(INHERIT_KEY)]
+        v["tweak"].set(True)
+        v["sat"].set(fmt_sat(self.sat_rec))
+        for fs in kept:                  # 彩度だけ直した。色相は引き継いだままなので、印は残す
+            if tweak_active(fs):
+                fs[INHERIT_KEY] = True
+        self.app.update_inherit_note()
+        self.app.notify_assistant()
+        self.app.status.config(text=f"彩度を {fmt_sat(self.sat_rec)} にしました")
+
+    def reset_tweak(self):
+        v = self.app.vars
+        v["tweak"].set(False)
+        v["hue"].set("0")
+        v["sat"].set("1.0")
+        self.app.status.config(text="色相・彩度の補正をなしに戻しました")
 
     def update_skin(self, o):
         means = []
@@ -2174,11 +2401,11 @@ class AssistWindow:
             return
         col = self.tree.identify_column(event.x)
         row = self.tree.identify_row(event.y)
-        if not row or col not in ("#5", "#6"):
+        if not row or col not in ("#6", "#7"):
             return
         n = int(row)
         f = self.flags().setdefault(n, {})
-        k = "b" if col == "#5" else "w"
+        k = "b" if col == "#6" else "w"
         f[k] = not f.get(k)
         self.app.schedule_save()
         self.analyze_all()
@@ -2299,6 +2526,10 @@ class AssistWindow:
             stripe = ((xx + yy) // 4) % 2 == 0
             a[(yv >= ih - 0.5) & stripe] = (235, 40, 40)
             a[(yv <= il + 0.5) & stripe] = (40, 120, 255)
+            try:
+                a[color_clip_mask(b, o) & ((yy // 3) % 2 == 0)] = (255, 150, 0)
+            except ValueError:
+                pass
         mode = self.mode.get()
         if mode == "before":
             out = b
@@ -2565,7 +2796,10 @@ class App:
             if cls in ("Spinbox", "TSpinbox", "Entry", "TEntry", "TCombobox", "Text",
                        "Treeview", "Listbox", "TScale", "Scale"):
                 return
-            for col in (self.lcol, self.rcol):
+            cols = [self.lcol, self.rcol]
+            if self.assistant is not None:          # 補正アシスタントの右の列
+                cols.append(self.assistant.scol)
+            for col in cols:
                 if col.owns(event.widget):
                     col.scroll(event.delta)
                     return
@@ -2740,6 +2974,8 @@ class App:
         self.e_sat = make_spin(row, v["sat"], 0.05, 0, 5, 2, width=6)
         self.e_sat.pack(side="left", padx=(2, 0))
         ttk.Label(row, text="（1.0＝そのまま）", foreground="#666").pack(side="left", padx=2)
+        self.inherit_note = ttk.Label(row, text="", foreground=WARN_COLOR)
+        self.inherit_note.pack(side="left", padx=(8, 0))
 
         r += 1
         ttk.Checkbutton(f2, text="色ノイズ除去（CCD）",
@@ -3065,13 +3301,18 @@ class App:
             self._restored += 1
             s = dict(base)
             s.update({k: v for k, v in settings.items() if k in FILE_KEYS})
+            if settings.get(INHERIT_KEY) and tweak_active(s):
+                s[INHERIT_KEY] = True
             self.fsets[path] = s
             self.cuts[path] = cuts
             self.marks[path] = marks
             self.mflags[path] = mflags
             self.skins[path] = skins
         else:
-            self.fsets[path] = dict(base)
+            s = dict(base)
+            if tweak_active(s):         # 色相・彩度は引き継いだだけ、という印（自分で変えると消える）
+                s[INHERIT_KEY] = True
+            self.fsets[path] = s
         self.files.append(path)
         self.listbox.insert("", "end", iid=path, values=(os.path.basename(path),) + self.row_of(path))
         return 1
@@ -3128,6 +3369,16 @@ class App:
             self.b_paste.config(state="normal" if (self.clip and sel) else "disabled")
         except AttributeError:
             pass
+        self.update_inherit_note()
+
+    def update_inherit_note(self):
+        """色相・彩度の横に、「前の動画から引き継いだ値」の注意を出す"""
+        try:
+            sel = self.sel_paths() or self.files[:1]
+            on = any(self.fsets.get(p, {}).get(INHERIT_KEY) and tweak_active(self.fsets.get(p, {})) for p in sel)
+            self.inherit_note.config(text="← 前の動画から引き継いだ値です（補正アシスタントで確認できます）" if on else "")
+        except AttributeError:
+            pass
 
     def on_var(self, key):
         """設定欄が変わったとき：動画ごとの項目なら、選んでいる動画（全部）に書き込む"""
@@ -3137,10 +3388,14 @@ class App:
             targets = self.sel_paths() or [self.files[0]]
             val = self.vars[key].get()
             for p in targets:
-                self.fsets.setdefault(p, {})[key] = val
+                fs = self.fsets.setdefault(p, {})
+                if key in TWEAK_KEYS and str(fs.get(key)) != str(val):
+                    fs.pop(INHERIT_KEY, None)       # 色相・彩度を自分で変えたら、「引き継いだ値」ではなくなる
+                fs[key] = val
                 self.update_row(p)
             if len(targets) > 1:
                 self.update_edit_label()
+            self.update_inherit_note()
         self.schedule_save()          # ffmpegの場所などの共通の設定も、変えたらすぐ覚える
         self.on_change()
 
@@ -3151,7 +3406,9 @@ class App:
 
     def _apply_settings(self, targets, s):
         for p in targets:
-            self.fsets.setdefault(p, {}).update({k: v for k, v in s.items() if k in FILE_KEYS})
+            fs = self.fsets.setdefault(p, {})
+            fs.update({k: v for k, v in s.items() if k in FILE_KEYS})
+            fs.pop(INHERIT_KEY, None)               # 貼り付け・プリセットは、自分で選んだ値
             self.update_row(p)
         self.on_select()            # 設定欄を選んでいる動画の値に戻す
         self.schedule_save()
