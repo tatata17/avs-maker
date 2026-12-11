@@ -53,7 +53,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.9.1"
+APP_VERSION = "1.9.2"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1525,19 +1525,33 @@ def make_compare_image(raw, o, title="", show_settings=True, real=None):
     return img
 
 
+COMPARE_MAX_SIDE = 7000    # まとめた比較画像の、縦・横の上限の目安。これより長い画像は、チャットに貼ると縮められて文字がつぶれる
+                           # （8000 画素を超えた画像が、8000 に縮められて JPEG になったのを確認）
+
+
 def stack_compare_images(imgs, o):
-    """複数の比較画像を縦に並べ、いちばん下に設定の要約を1回だけ書く"""
+    """複数の比較画像を縦に並べ、いちばん下に設定の要約を1回だけ書く。
+    場面が多くて縦に長くなりすぎるときは、何列かに折り返す（上から下、左の列から右の列の順）"""
     from PIL import ImageDraw
-    gap = 6
+    gap, colgap = 6, 24
     font, jp = _load_font(15)
     foot = 34 if jp else 0
     W = max(i.width for i in imgs)
-    H = sum(i.height for i in imgs) + gap * (len(imgs) - 1) + foot
-    out = Image.new("RGB", (W, H), (32, 32, 32))
-    y = 0
-    for i in imgs:
-        out.paste(i, (0, y))
-        y += i.height + gap
+    tall = sum(i.height for i in imgs) + gap * (len(imgs) - 1)
+    cols = 1
+    if tall + foot > COMPARE_MAX_SIDE:
+        cols = min(len(imgs), -(-(tall + foot) // COMPARE_MAX_SIDE))
+        cols = max(1, min(cols, (COMPARE_MAX_SIDE + colgap) // (W + colgap)))      # 横も長くなりすぎないように
+    per = -(-len(imgs) // cols)
+    groups = [imgs[k:k + per] for k in range(0, len(imgs), per)]
+    body = max(sum(i.height for i in g) + gap * (len(g) - 1) for g in groups)
+    H = body + foot
+    out = Image.new("RGB", (W * len(groups) + colgap * (len(groups) - 1), H), (32, 32, 32))
+    for c, g in enumerate(groups):
+        y = 0
+        for i in g:
+            out.paste(i, (c * (W + colgap), y))
+            y += i.height + gap
     if jp:
         ImageDraw.Draw(out).text((8, H - foot + 6), settings_summary(o), fill=(200, 200, 200), font=font)
     return out
