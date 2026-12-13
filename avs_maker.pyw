@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.12.0"
+APP_VERSION = "1.12.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2728,8 +2728,7 @@ REC_SIZE = "720x480"
 REC_FPS = "30000/1001"
 REC_RTBUF = "1024M"          # ffmpeg が機器から受け取ったコマをためておく量（アマレコの「書込みバッファ」にあたる）
 REC_PV_W, REC_PV_H = 480, 360    # プレビューの大きさ（4:3）
-REC_PV_FPS = 10                  # プレビューのコマ数（録画そのものは 29.97fps のまま）
-REC_METER_RATE = 8000            # 音量メーター用に送ってもらう音声の周波数（録画の音声は 48000Hz のまま）
+REC_METER_RATE = 48000           # 音量メーターと、音を出すために送ってもらう音声の周波数（2ch・16bit）
 # プレビューと音量メーターは、fifo という仕組みを通して出す：受け取る側（このソフト）が遅れたり止まったりしても、
 # あふれた分を捨てるだけで、録画そのものは止まらない
 REC_FIFO = ["-drop_pkts_on_overflow", "1", "-attempt_recovery", "1", "-recover_any_error", "1"]
@@ -2750,13 +2749,21 @@ def record_input_args(video, audio, video_pin=None, audio_pin=None, limit_sec=0)
 
 def preview_output_args(audio, meter_port=None):
     """プレビュー（小さくした映像を標準出力へ）と、音量メーター（小さくした音声をこのソフトへ）の出力"""
-    args = ["-map", "0:v", "-vf", f"fps={REC_PV_FPS},scale={REC_PV_W}:{REC_PV_H}", "-pix_fmt", "rgb24",
-            "-c:v", "rawvideo", "-f", "fifo", "-fifo_format", "rawvideo"] + REC_FIFO + ["-queue_size", "20", "pipe:1"]
+    # コマ数は機器のまま（29.97fps）。v1.12.0 は毎秒10コマに間引いていたので、動きがガクガクして見えた
+    args = ["-map", "0:v", "-vf", f"scale={REC_PV_W}:{REC_PV_H}:flags=fast_bilinear", "-pix_fmt", "rgb24",
+            "-c:v", "rawvideo", "-f", "fifo", "-fifo_format", "rawvideo"] + REC_FIFO + ["-queue_size", "30", "pipe:1"]
     if audio and meter_port:
-        args += ["-map", "0:a", "-ar", str(REC_METER_RATE), "-c:a", "pcm_s16le",
-                 "-f", "fifo", "-fifo_format", "s16le"] + REC_FIFO + ["-queue_size", "50",
+        args += ["-map", "0:a", "-ar", str(REC_METER_RATE), "-ac", "2", "-c:a", "pcm_s16le",
+                 "-f", "fifo", "-fifo_format", "s16le"] + REC_FIFO + ["-queue_size", "100",
                  f"tcp://127.0.0.1:{meter_port}"]
     return args
+
+
+def build_ffplay_cmd(ffplay):
+    """受け取った音声を、そのままスピーカーから出すための ffplay コマンド（標準入力から読む。窓は出さない。遅れを小さくする指定つき）"""
+    return [ffplay, "-hide_banner", "-loglevel", "error", "-nodisp", "-autoexit",
+            "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0",
+            "-f", "s16le", "-ar", str(REC_METER_RATE), "-ch_layout", "stereo", "-i", "pipe:0"]
 
 
 def build_preview_cmd(ffmpeg, video, audio, video_pin=None, audio_pin=None, meter_port=None):
@@ -2850,6 +2857,8 @@ class RecordWindow:
         self.level = [0.0, 0.0]      # 音量（左・右。0〜1）
         self.level_time = 0.0
         self.tkimg = None
+        self.v_sound_on = True
+        self.sound_note = ""
         self.build()
         self.win.after(200, self.poll)
         self.win.after(100, self.load_devices)
@@ -2874,6 +2883,9 @@ class RecordWindow:
         self.v_dir = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Videos"))
         self.v_limit = tk.StringVar(value="2")
         self.v_preview = tk.BooleanVar(value=HAS_PREVIEW)
+        self.v_sound = tk.BooleanVar(value=True)
+        self.player = None           # 音を出している ffplay
+        self.tick = 0
         rows = [("映像の機器", "video"), ("音声の機器", "audio"), ("入力端子", "pin"), ("録画の形式", "codec")]
         self.combos = {}
         for i, (label, key) in enumerate(rows):
@@ -2930,6 +2942,8 @@ class RecordWindow:
         prow.pack(fill="x", padx=8, pady=(0, 8))
         self.c_preview = ttk.Checkbutton(prow, text="録画中もプレビューを出す", variable=self.v_preview)
         self.c_preview.pack(side="left")
+        self.c_sound = ttk.Checkbutton(prow, text="音を出す", variable=self.v_sound)
+        self.c_sound.pack(side="left", padx=(10, 0))
         self.b_idle = ttk.Button(prow, text="映像を確認する（録画しない）", command=self.toggle_idle)
         self.b_idle.pack(side="right")
         self.pv_note = ttk.Label(f3, text="", foreground="#666", wraplength=REC_PV_W, justify="left")
@@ -2943,7 +2957,11 @@ class RecordWindow:
         ToolTip(self.b_copy, "録画の結果（コマ数・足したコマ・捨てたコマ・映像と音声の長さなど）を、貼り付けられる文字にしてコピーします。")
         ToolTip(self.b_idle, "録画せずに、機器から来ている映像と音量だけを表示します。テープの頭出しや、入力端子の確認に使います。\n"
                              "録画を始めると、確認は自動で止まります（1つの機器を、同時に2つは開けないため）。")
-        ToolTip(self.c_preview, f"録画しながら、小さくした映像（毎秒 {REC_PV_FPS} コマ）と音量メーターを表示します。\n"
+        ToolTip(self.c_sound, "機器から来ている音を、パソコンのスピーカーから出します（プレビューを出しているときだけ）。\n"
+                              "ffmpeg と同じフォルダにある ffplay.exe を使います。無いときは、音量メーターだけになります。\n"
+                              "映像より少し遅れて聞こえることがあります（録画するファイルの音は、ずれません）。\n"
+                              "途中でチェックを外すと、すぐに音が止まります。")
+        ToolTip(self.c_preview, "録画しながら、小さくした映像と音量メーターを表示します。\n"
                                 "録画するファイルの中身は、プレビューを出しても出さなくても同じです。\n"
                                 "プレビューが遅れても、録画は止まらないようにしてあります。\n"
                                 "コマ落ちが気になるときは、外して試してください。")
@@ -3032,6 +3050,32 @@ class RecordWindow:
         except OSError:
             return None
 
+    def start_player(self):
+        """音を出すための ffplay を動かす。ffplay.exe が無い・動かせないときは None（音量メーターだけになる）"""
+        self.stop_player()
+        if not self.v_sound.get():
+            return None
+        fp = find_tool("ffplay", self.app.vars["ffmpeg"].get()) or find_tool("ffplay", self.app.vars["ffmpeg24"].get())
+        if not fp:
+            self.sound_note = "音を出すには、ffmpeg.exe と同じフォルダに ffplay.exe が必要です（今は音量メーターだけ）。"
+            return None
+        try:
+            self.player = subprocess.Popen(build_ffplay_cmd(fp), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, creationflags=NOCONSOLE)
+            self.sound_note = ""
+        except OSError as e:
+            self.player = None
+            self.sound_note = f"ffplay を動かせませんでした：{e}"
+        return self.player
+
+    def stop_player(self):
+        pl, self.player = self.player, None
+        if pl is not None:
+            try:
+                pl.kill()
+            except OSError:
+                pass
+
     def start_readers(self, proc, srv, owner):
         """ffmpeg から来るプレビューの映像と音量を、別スレッドで受け取り続ける。
         受け取る側が止まると ffmpeg の出力が詰まるので、画面の都合に関係なく、来た分はすぐ読み捨てる"""
@@ -3064,24 +3108,33 @@ class RecordWindow:
                     srv.close()
                 except OSError:
                     pass
+            player = self.player
             try:
                 conn.settimeout(None)
                 rest = b""
                 while True:
-                    data = conn.recv(4096)
+                    data = conn.recv(8192)
                     if not data:
                         break
                     data = rest + data
                     n = len(data) // 4 * 4
                     rest = data[n:]
                     if n:
+                        chunk = data[:n]
+                        # 音を出す（ffplay へそのまま流す）。ffplay が止まっても、録画には関係しない
+                        if player is not None and player is self.player and self.v_sound_on:
+                            try:
+                                player.stdin.write(chunk)
+                                player.stdin.flush()
+                            except (OSError, ValueError):
+                                player = None
                         a = array.array("h")
-                        a.frombytes(data[:n])
+                        a.frombytes(chunk)
                         if sys.byteorder == "big":
                             a.byteswap()
-                        left = max(abs(x) for x in a[0::2]) / 32768.0
-                        right = max(abs(x) for x in a[1::2]) / 32768.0
-                        self.level = [max(left, self.level[0] * 0.85), max(right, self.level[1] * 0.85)]
+                        left = max(abs(x) for x in a[0::8]) / 32768.0       # 4サンプルおき（メーターには十分）
+                        right = max(abs(x) for x in a[1::8]) / 32768.0
+                        self.level = [max(left, self.level[0] * 0.93), max(right, self.level[1] * 0.93)]
                         self.level_time = time.time()
             except (OSError, ValueError):
                 pass
@@ -3129,23 +3182,27 @@ class RecordWindow:
         active = bool(self.idle) or bool(self.job and self.job.get("preview"))
         try:
             if active and self.pv_frame is not None and self.pv_frame is not self.pv_shown and HAS_PREVIEW:
+                first = self.pv_shown is None or self.tkimg is None
                 self.pv_shown = self.pv_frame
                 img = Image.frombytes("RGB", (REC_PV_W, REC_PV_H), self.pv_shown)
-                self.tkimg = ImageTk.PhotoImage(img)
-                self.canvas.delete("all")
-                self.canvas.create_image(0, 0, anchor="nw", image=self.tkimg)
+                if first:
+                    self.tkimg = ImageTk.PhotoImage(img)
+                    self.canvas.delete("all")
+                    self.canvas.create_image(0, 0, anchor="nw", image=self.tkimg, tags="pv")
+                else:
+                    self.tkimg.paste(img)             # 画像を作り直さず、中身だけ入れ替える（毎秒30回でも軽い）
+                    self.canvas.delete("note")
             elif not active and self.pv_shown is not None:
                 self.pv_shown = self.pv_frame = None
                 self.canvas.delete("all")
             if active and self.pv_frame is None:
                 self.canvas.delete("all")
                 self.canvas.create_text(REC_PV_W // 2, REC_PV_H // 2, fill="#cccccc", text="映像を待っています…")
-            elif active and time.time() - self.pv_time > 3:
-                self.canvas.create_text(REC_PV_W // 2, REC_PV_H - 14, fill="#ffd24d",
+            elif active and time.time() - self.pv_time > 3 and not self.canvas.find_withtag("note"):
+                self.canvas.create_text(REC_PV_W // 2, REC_PV_H - 14, fill="#ffd24d", tags="note",
                                         text="プレビューが止まっています（録画は続いています）" if self.job else "映像が来ていません")
         except tk.TclError:
             pass
-        self.draw_meter()
 
     # ----- 映像の確認（録画しない）
     def toggle_idle(self):
@@ -3169,6 +3226,8 @@ class RecordWindow:
             return
         self.idle = {"proc": proc, "err": [], "kind": "idle"}
         self.pv_frame = self.pv_shown = None
+        if srv is not None:
+            self.start_player()
         self.start_readers(proc, srv, self.idle)
         self.b_idle.config(text="確認をやめる")
         self.pv_note.config(text="録画はしていません。機器から来ている映像と音量を表示しています。")
@@ -3178,6 +3237,7 @@ class RecordWindow:
         if not idle:
             return
         self.idle = None
+        self.stop_player()
         proc = idle["proc"]
         try:
             proc.kill()                      # ファイルを書いていないので、そのまま止めてよい
@@ -3248,6 +3308,8 @@ class RecordWindow:
         self.job = job
         self.pv_frame = self.pv_shown = None
         if preview:
+            if srv is not None:
+                self.start_player()
             self.start_readers(proc, srv, job)
         else:
             q = self.q
@@ -3372,6 +3434,7 @@ class RecordWindow:
                         owner["err"].append(data)
                     elif kind == "end":             # 確認が自分で終わった（機器を開けなかった、など）
                         self.idle = None
+                        self.stop_player()
                         try:
                             self.b_idle.config(text="映像を確認する（録画しない）")
                             self.pv_note.config(text="映像を確認できませんでした：" + " / ".join(owner["err"][-2:]))
@@ -3390,16 +3453,25 @@ class RecordWindow:
         except queue.Empty:
             pass
         try:
-            if self.job:
-                self.update_stat()
+            self.tick += 1
+            self.v_sound_on = bool(self.v_sound.get())      # 別スレッドから tkinter の変数を読まないように、ここで写しておく
+            if self.tick % 20 == 0:
+                if self.job:
+                    self.update_stat()
+                note = getattr(self, "sound_note", "")
+                if note and (self.job or self.idle) and note not in self.pv_note.cget("text"):
+                    self.pv_note.config(text=(self.pv_note.cget("text") + "\n" + note).strip())
+            if self.tick % 4 == 0:
+                self.draw_meter()
             self.show_preview()
-            self.win.after(100, self.poll)
+            self.win.after(15, self.poll)                   # プレビューを滑らかにするため、細かく見に行く
         except tk.TclError:
             pass
 
     def finish(self, job, code):
         self.update_stat()
         self.job = None
+        self.stop_player()
         try:
             os.remove(job["prog_path"])
         except OSError:
@@ -3489,6 +3561,7 @@ class RecordWindow:
                 except subprocess.TimeoutExpired:
                     proc.kill()
         self.stop_idle()
+        self.stop_player()
         self.app.recorder = None
         self.win.destroy()
 
@@ -6658,6 +6731,7 @@ class App:
                     proc.kill()
         if rec is not None:
             rec.stop_idle()
+            rec.stop_player()
         self.save_settings()
         self.root.destroy()
 
