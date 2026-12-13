@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.16.0"
+APP_VERSION = "1.16.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3114,6 +3114,7 @@ class RecordWindow:
         self.v_sound_on = True
         self.sound_note = ""
         self.rate_seen = {}          # 形式 → この PC で実際に録ったときの、1秒あたりの大きさ（MB）
+        self.want_idle = True        # 録画していない間も、機器の映像を出しておくか（窓を開いたら自動で出す。ボタンで止めたら False）
         self.build()
         self.win.after(200, self.poll)
         self.win.after(100, self.load_devices)
@@ -3161,7 +3162,9 @@ class RecordWindow:
             cb.grid(row=i, column=1, sticky="ew", padx=(0, 8), pady=3)
             self.combos[key] = cb
         self.combos["codec"]["values"] = [c[0] for c in REC_CODECS]
-        self.combos["video"].bind("<<ComboboxSelected>>", lambda e: self.on_video())
+        self.combos["video"].bind("<<ComboboxSelected>>", lambda e: (self.on_video(), self.restart_idle()))
+        self.combos["audio"].bind("<<ComboboxSelected>>", lambda e: self.restart_idle())
+        self.combos["pin"].bind("<<ComboboxSelected>>", lambda e: self.restart_idle())
         self.combos["codec"].bind("<<ComboboxSelected>>", lambda e: self.on_codec())
         self.codec_note = ttk.Label(f, text=REC_CODECS[0][2], foreground="#666", wraplength=440, justify="left")
         self.codec_note.grid(row=4, column=1, sticky="w", padx=(0, 8))
@@ -3195,7 +3198,7 @@ class RecordWindow:
         brow.grid(row=9, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 8))
         self.b_load = ttk.Button(brow, text="機器を読み込み直す", command=self.load_devices)
         self.b_load.pack(side="left")
-        ttk.Button(brow, text="機器をくわしく調べる…", command=self.app.check_capture_devices).pack(side="left", padx=6)
+        ttk.Button(brow, text="機器をくわしく調べる…", command=self.check_devices).pack(side="left", padx=6)
         self.c_detail = ttk.Checkbutton(brow, text="くわしい記録も残す", variable=self.v_detail)
         self.c_detail.pack(side="left", padx=(6, 0))
         ToolTip(self.c_detail, "録画ファイルの横に、機器から届いた音声の「時刻」と「サンプルの数」の一覧（.音声の時刻.csv）も残します。\n"
@@ -3231,7 +3234,7 @@ class RecordWindow:
         self.c_preview.pack(side="left")
         self.c_sound = ttk.Checkbutton(prow, text="音を出す", variable=self.v_sound)
         self.c_sound.pack(side="left", padx=(10, 0))
-        self.b_idle = ttk.Button(prow, text="映像を確認する（録画しない）", command=self.toggle_idle)
+        self.b_idle = ttk.Button(prow, text="映像を出す（録画しない）", command=self.toggle_idle)
         self.b_idle.pack(side="right")
         self.pv_note = ttk.Label(f3, text="", foreground="#666", wraplength=REC_PV_W, justify="left")
         self.pv_note.pack(anchor="w", padx=8, pady=(0, 8))
@@ -3242,8 +3245,10 @@ class RecordWindow:
         ToolTip(self.b_start, "選んだ機器から録画を始めます。録画中は、設定を変えられません。")
         ToolTip(self.b_stop, "録画を止めて、ファイルを閉じます（数秒かかることがあります）。")
         ToolTip(self.b_copy, "録画の結果（コマ数・足したコマ・捨てたコマ・映像と音声の長さなど）を、貼り付けられる文字にしてコピーします。")
-        ToolTip(self.b_idle, "録画せずに、機器から来ている映像と音量だけを表示します。テープの頭出しや、入力端子の確認に使います。\n"
-                             "録画を始めると、確認は自動で止まります（1つの機器を、同時に2つは開けないため）。")
+        ToolTip(self.b_idle, "録画していない間の映像と音量の表示を、止める／出し直すボタンです。\n"
+                             "この窓を開くと、何もしなくても機器の映像が出ます（テープの頭出しや、入力端子の確認に使えます）。\n"
+                             "録画を始めると録画中のプレビューに切り替わり、録画が終わると、また自動で映像が出ます。\n"
+                             "ここで止めたときは、もう一度押すまで出しません。")
         ToolTip(self.c_sound, "機器から来ている音を、パソコンのスピーカーから出します（プレビューを出しているときだけ）。\n"
                               "ffmpeg と同じフォルダにある ffplay.exe を使います。無いときは、音量メーターだけになります。\n"
                               "映像より少し遅れて聞こえることがあります（録画するファイルの音は、ずれません）。\n"
@@ -3257,8 +3262,10 @@ class RecordWindow:
 
     # ----- 機器
     def load_devices(self):
-        if self.job or self.idle:
+        if self.job:
             return
+        if self.idle:                        # 映像を出している間は機器を調べられないので、いったん止める（読めたら、また自動で出す）
+            self.stop_idle(wait=True)
         ff = self.app.tool("ffmpeg")
         if os.name != "nt" or not ff:
             self.msg.config(text="録画できるのは Windows だけです。" if os.name != "nt"
@@ -3291,6 +3298,7 @@ class RecordWindow:
                 self.v_video.set(best)
             self.on_video()
             self.msg.config(text="" if videos else "映像の機器が見つかりません。キャプチャー機器をつないで、「機器を読み込み直す」を押してください。")
+            self.auto_idle()
         except tk.TclError:
             pass
 
@@ -3538,15 +3546,44 @@ class RecordWindow:
 
     # ----- 映像の確認（録画しない）
     def toggle_idle(self):
+        """ボタン：映像を出す／止める。止めたら、自動では出し直さない（もう一度押すまで）"""
         if self.idle:
+            self.want_idle = False
             self.stop_idle()
             return
-        if self.job:
+        self.want_idle = True
+        self.start_idle()
+
+    def auto_idle(self):
+        """録画していない間は、何もしなくても機器の映像を出しておく（窓を開いたとき・録画が終わったとき・機器を選び直したとき）"""
+        try:
+            if self.want_idle and HAS_PREVIEW and not self.job and not self.idle and os.name == "nt":
+                self.start_idle(quiet=True)
+        except tk.TclError:
+            pass
+
+    def restart_idle(self):
+        """機器・入力端子を選び直したら、その設定で映像を出し直す"""
+        if self.job or not self.idle:
+            return
+        self.stop_idle(wait=True)
+        self.win.after(400, self.auto_idle)
+
+    def check_devices(self):
+        """機器をくわしく調べる。調べる間は機器を開けないので、出している映像は止める"""
+        if self.idle:
+            self.stop_idle(wait=True)
+            self.pv_note.config(text="機器を調べるため、映像を止めました。調べ終わったら、「映像を出す」で出し直せます。")
+        self.app.check_capture_devices()
+
+    def start_idle(self, quiet=False):
+        if self.job or self.idle:
             return
         ff = self.app.tool("ffmpeg")
         video, audio, vpin, apin = self.selection()
         if not ff or not video:
-            messagebox.showwarning(APP_TITLE, "映像の機器が選ばれていません。", parent=self.win)
+            if not quiet:
+                messagebox.showwarning(APP_TITLE, "映像の機器が選ばれていません。", parent=self.win)
             return
         srv = self.open_meter() if audio else None
         cmd = build_preview_cmd(ff, video, audio, vpin, apin, srv.getsockname()[1] if srv else None)
@@ -3554,14 +3591,15 @@ class RecordWindow:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     creationflags=NOCONSOLE)
         except OSError as e:
-            messagebox.showwarning(APP_TITLE, f"ffmpeg を動かせませんでした。\n\n{e}", parent=self.win)
+            if not quiet:
+                messagebox.showwarning(APP_TITLE, f"ffmpeg を動かせませんでした。\n\n{e}", parent=self.win)
             return
         self.idle = {"proc": proc, "err": [], "kind": "idle"}
         self.pv_frame = self.pv_shown = None
         if srv is not None:
             self.start_player()
         self.start_readers(proc, srv, self.idle)
-        self.b_idle.config(text="確認をやめる")
+        self.b_idle.config(text="映像を止める")
         self.pv_note.config(text="録画はしていません。機器から来ている映像と音量を表示しています。")
 
     def stop_idle(self, wait=False):
@@ -3581,7 +3619,7 @@ class RecordWindow:
             except subprocess.TimeoutExpired:
                 pass
         try:
-            self.b_idle.config(text="映像を確認する（録画しない）")
+            self.b_idle.config(text="映像を出す（録画しない）")
             self.pv_note.config(text="")
         except tk.TclError:
             pass
@@ -3859,7 +3897,7 @@ class RecordWindow:
                         self.idle = None
                         self.stop_player()
                         try:
-                            self.b_idle.config(text="映像を確認する（録画しない）")
+                            self.b_idle.config(text="映像を出す（録画しない）")
                             self.pv_note.config(text="映像を確認できませんでした：" + " / ".join(owner["err"][-2:]))
                         except tk.TclError:
                             pass
@@ -3978,6 +4016,10 @@ class RecordWindow:
         if job["retried"] and getattr(self, "first_err", None):
             lines += ["", "プレビュー付きで始まらなかったときの知らせ:"] + self.first_err[-15:]
         self.report = "\n".join(lines) + "\n"
+        try:
+            self.win.after(800, self.auto_idle)      # 録画が終わったら、また機器の映像を出しておく（機器が閉じるのを少し待つ）
+        except tk.TclError:
+            pass
         try:
             self.b_copy.config(state="normal")
             self.b_add.config(state="normal" if ok else "disabled")
