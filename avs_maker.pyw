@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.12.2"
+APP_VERSION = "1.13.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2793,14 +2793,18 @@ def crossbar_label(name):
 
 
 def build_record_cmd(ffmpeg, video, audio, out_path, codec_args, video_pin=None, audio_pin=None, limit_sec=0,
-                     progress="pipe:1", preview=False, meter_port=None):
+                     progress="pipe:1", preview=False, meter_port=None, measure=False):
     """録画の ffmpeg コマンド。
     ・機器からは 720x480・29.97fps・YUY2 で受け取る（指定しないと、GV-USB2 は 59.94fps で出してくる）
     ・-fps_mode cfr：機器の時刻どおりにコマを並べ、足りない所は同じコマを足し（dup）、多い所は捨てる（drop）。
       アマレコTV の Drop(+) / Drop(-) にあたる
     ・aresample=async=1：音声の出だしを、映像の時刻に合わせる（機器は音声を少し遅れて出し始める）
-    ・preview が True なら、録画のファイルとは別に、プレビューと音量メーター用の出力を足す（録画のファイルの中身は同じ）"""
-    cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "warning", "-progress", progress, "-nostats"]
+    ・preview が True なら、録画のファイルとは別に、プレビューと音量メーター用の出力を足す（録画のファイルの中身は同じ）
+    ・measure が True なら、機器から来た音声の「時刻」と「サンプルの数」を1かたまりごとに知らせてもらう（ashowinfo）。
+      どこにも書き出さない出力（null）を1つ足すだけで、録画のファイルの中身は同じ。
+      これで、音声の出だしの遅れ・音声の時計のずれ・時刻の飛び（途切れ）を、録画しながら測れる"""
+    cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "info" if (measure and audio) else "warning",
+           "-progress", progress, "-nostats"]
     cmd += record_input_args(video, audio, video_pin, audio_pin, limit_sec)
     cmd += ["-map", "0:v"] + (["-map", "0:a"] if audio else [])
     cmd += list(codec_args) + ["-fps_mode", "cfr", "-r", REC_FPS]
@@ -2809,7 +2813,54 @@ def build_record_cmd(ffmpeg, video, audio, out_path, codec_args, video_pin=None,
     cmd += [out_path]
     if preview:
         cmd += preview_output_args(audio, meter_port)
+    if measure and audio:
+        cmd += ["-map", "0:a", "-af", "ashowinfo", "-c:a", "pcm_s16le", "-f", "null", "-"]
     return cmd
+
+
+class AudioClock:
+    """ashowinfo の知らせ（音声のかたまりごとの「時刻」と「サンプルの数」）から、音声の様子を測る。
+    ・start：最初のかたまりの時刻（映像の始まりを 0 として、音声が何秒遅れて始まったか）
+    ・drift：時刻の進み −（受け取ったサンプルの数 ÷ 周波数）。プラスなら、時刻のわりに音が足りない
+            （機器の音声の時計が遅い、または途中で抜けた）。マイナスなら、音が多い
+    ・gaps：前のかたまりの終わりと、次のかたまりの時刻が 10 ミリ秒以上ずれた回数（途切れ・重なり）"""
+    LINE = re.compile(r"pts_time:\s*(-?[0-9.]+).*?rate:\s*(\d+).*?nb_samples:\s*(\d+)")
+
+    def __init__(self):
+        self.start = None
+        self.end = None          # 最後のかたまりの終わりの時刻
+        self.samples = 0
+        self.rate = 48000
+        self.gaps = 0
+        self.gap_total = 0.0
+        self.count = 0
+
+    def feed(self, line):
+        """ffmpeg の1行を見る。ashowinfo の行なら True（測るのに使ったので、ほかの知らせには混ぜない）"""
+        if "ashowinfo" not in line:
+            return False
+        m = self.LINE.search(line)
+        if not m:
+            return True
+        t, rate, n = float(m.group(1)), int(m.group(2)), int(m.group(3))
+        if rate <= 0 or n <= 0:
+            return True
+        self.rate = rate
+        if self.start is None:
+            self.start = t
+        elif self.end is not None and abs(t - self.end) >= 0.010:
+            self.gaps += 1
+            self.gap_total += t - self.end
+        self.end = t + n / rate
+        self.samples += n
+        self.count += 1
+        return True
+
+    @property
+    def drift(self):
+        if self.start is None or self.end is None:
+            return None
+        return (self.end - self.start) - self.samples / self.rate
 
 
 def probe_recording(ffprobe, path):
@@ -3078,7 +3129,7 @@ class RecordWindow:
             except OSError:
                 pass
 
-    def start_readers(self, proc, srv, owner):
+    def start_readers(self, proc, srv, owner, read_stderr=True):
         """ffmpeg から来るプレビューの映像と音量を、別スレッドで受け取り続ける。
         受け取る側が止まると ffmpeg の出力が詰まるので、画面の都合に関係なく、来た分はすぐ読み捨てる"""
         size = REC_PV_W * REC_PV_H * 3
@@ -3166,7 +3217,8 @@ class RecordWindow:
             except (OSError, ValueError):
                 pass
         threading.Thread(target=read_video, daemon=True).start()
-        threading.Thread(target=read_err, daemon=True).start()
+        if read_stderr:
+            threading.Thread(target=read_err, daemon=True).start()
         if srv is not None:
             threading.Thread(target=read_audio, daemon=True).start()
 
@@ -3304,34 +3356,39 @@ class RecordWindow:
         out = os.path.join(folder, time.strftime("録画_%Y%m%d_%H%M%S.avi"))
         fd, prog_path = tempfile.mkstemp(prefix="avs_maker_rec_", suffix=".txt")
         os.close(fd)
+        # ffmpeg の知らせ（エラー出力）も一時ファイルに書かせて、続きから読む。
+        # 音声の時刻を知らせてもらうので量が多い。パイプで受けると、こちらが読むのを止めたときに ffmpeg まで止まってしまう
+        fd, log_path = tempfile.mkstemp(prefix="avs_maker_rec_", suffix=".log")
+        logf = os.fdopen(fd, "wb")
         srv = self.open_meter() if (preview and audio) else None
         cmd = build_record_cmd(ff, video, audio, out, codec[1], vpin, apin, minutes * 60, progress=prog_path,
-                               preview=preview, meter_port=srv.getsockname()[1] if srv else None)
+                               preview=preview, meter_port=srv.getsockname()[1] if srv else None, measure=True)
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE if preview else subprocess.DEVNULL,
-                                    stderr=subprocess.PIPE, creationflags=NOCONSOLE)
+                                    stderr=logf, creationflags=NOCONSOLE)
         except OSError as e:
+            logf.close()
             messagebox.showwarning(APP_TITLE, f"ffmpeg を動かせませんでした。\n\n{e}", parent=self.win)
             return
+        finally:
+            if not logf.closed:
+                logf.close()                 # ffmpeg が自分で開いているので、こちらの分は閉じてよい
         job = {"proc": proc, "out": out, "cmd": cmd, "t0": time.time(), "prog": {}, "err": [], "overflow": 0,
                "stopping": False, "codec": codec[0], "video": video, "audio": audio, "pin": self.v_pin.get(),
                "limit": minutes, "folder": folder, "preview": preview, "retried": retried,
-               "prog_path": prog_path, "prog_pos": 0, "prog_cur": {}, "kind": "rec"}
+               "prog_path": prog_path, "prog_pos": 0, "prog_cur": {}, "kind": "rec",
+               "log_path": log_path, "log_pos": 0, "clock": AudioClock(), "started": time.strftime("%Y-%m-%d %H:%M:%S")}
         self.job = job
         self.pv_frame = self.pv_shown = None
         if preview:
             if srv is not None:
                 self.start_player()
-            self.start_readers(proc, srv, job)
+            self.start_readers(proc, srv, job, read_stderr=False)
         else:
             q = self.q
 
             def wait_end():
-                for raw in proc.stderr:
-                    line = raw.decode("utf-8", errors="replace").rstrip()
-                    if line:
-                        q.put(("err", job, line))
                 proc.wait()
                 q.put(("end", job, proc.returncode))
             threading.Thread(target=wait_end, daemon=True).start()
@@ -3341,6 +3398,27 @@ class RecordWindow:
                         + ("\n（プレビューなしで録画し直しています）" if retried else ""))
         self.pv_note.config(text="録画中です。" + ("" if preview else "プレビューは出していません。"))
         self.update_stat()
+
+    def read_log(self, job):
+        """ffmpeg の知らせのファイルを、前に読んだ所の続きから読む。音声の時刻の行は測るのに使い、それ以外を知らせとして残す"""
+        try:
+            with open(job["log_path"], "rb") as f:
+                f.seek(job["log_pos"])
+                data = f.read()
+        except OSError:
+            return
+        cut = data.rfind(b"\n")
+        if cut < 0:
+            return
+        job["log_pos"] += cut + 1
+        for line in data[:cut].decode("utf-8", errors="replace").replace("\r", "\n").splitlines():
+            line = line.rstrip()
+            if not line or job["clock"].feed(line):
+                continue
+            job["err"].append(line)
+            if "real-time buffer" in line:
+                job["overflow"] += 1
+        del job["err"][:-300]
 
     def read_progress(self, job):
         """ffmpeg が書き出している進み具合のファイルを、前に読んだ所の続きから読む"""
@@ -3408,7 +3486,15 @@ class RecordWindow:
         if not job:
             return
         self.read_progress(job)
+        self.read_log(job)
         p = job["prog"]
+        ck = job["clock"]
+        if not job["audio"]:
+            sync = "（音声なし）"
+        elif ck.start is None:
+            sync = "（測っています…）"
+        else:
+            sync = f"出だし {ck.start:+.3f} 秒・時計のずれ {ck.drift:+.3f} 秒・時刻の飛び {ck.gaps} 回"
         el = time.time() - job["t0"]
         try:
             size = os.path.getsize(job["out"])
@@ -3431,6 +3517,7 @@ class RecordWindow:
             f"捨てたコマ    {num('drop_frames', '0')}  ← アマレコの Drop (-)",
             f"バッファ警告  {job['overflow']} 回" + ("  ※機器から来るコマを受け止めきれていません" if job["overflow"] else ""),
             f"処理の速さ    {num('speed')}",
+            f"音声          {sync}",
             "ディスクの空き " + (f"{free / 1024 ** 3:,.1f} GB {left}" if free is not None else "-"),
         ]
         try:
@@ -3483,12 +3570,14 @@ class RecordWindow:
 
     def finish(self, job, code):
         self.update_stat()
+        self.read_log(job)
         self.job = None
         self.stop_player()
-        try:
-            os.remove(job["prog_path"])
-        except OSError:
-            pass
+        for path in (job["prog_path"], job["log_path"]):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
         el = time.time() - job["t0"]
         ok = os.path.isfile(job["out"]) and os.path.getsize(job["out"]) > 100_000
         # プレビュー付きで、始まってすぐ失敗したとき：この ffmpeg がプレビューの出し方に対応していないのかもしれないので、
@@ -3523,6 +3612,15 @@ class RecordWindow:
                     lines.append(f"映像: {info['frames']:,} コマ（29.97fps なら {info['frames'] * 1001 / 30000:.3f} 秒）・形式 {info['codec']}")
                 if info["vdur"] is not None and info["adur"] is not None:
                     lines.append(f"長さ: 映像 {info['vdur']:.3f} 秒 ／ 音声 {info['adur']:.3f} 秒 ／ 差（音声 − 映像） {info['adur'] - info['vdur']:+.3f} 秒")
+            ck = job["clock"]
+            if job["audio"] and ck.start is not None:
+                lines.append(f"音声の出だし: 映像より {ck.start:+.3f} 秒（遅れた分は、無音を入れて合わせてある）")
+                lines.append(f"音声の時計のずれ（終わりの時点）: {ck.drift:+.3f} 秒"
+                             f"（プラス＝時刻のわりに音が足りない。{el / 60:.0f} 分で）／ 1時間あたり {ck.drift / max(el, 1) * 3600:+.3f} 秒")
+                lines.append(f"音声の時刻の飛び: {ck.gaps} 回（合計 {ck.gap_total:+.3f} 秒）／ 音声のかたまり {ck.count:,} 個")
+            elif job["audio"]:
+                lines.append("音声の時刻は測れませんでした（ffmpeg から知らせが来ませんでした）。")
+            self.write_sidecar(job, code, el, info if fp else None)
         else:
             lines.append("ファイルができませんでした（または、小さすぎます）。")
         lines.append("")
@@ -3541,6 +3639,34 @@ class RecordWindow:
                 + ("\n※プレビュー付きでは始まらなかったので、プレビューなしで録画しました。" if job["retried"] else "") if ok else
                 "録画できませんでした。「結果をコピー」を押して、内容を貼り付けてください。\n" + "\n".join(job["err"][-3:])))
         except tk.TclError:
+            pass
+
+    def write_sidecar(self, job, code, el, info):
+        """録画ファイルの横に、小さな記録（.json）を残す。あとで音ずれやコマ落ちを調べるときの手がかりにする"""
+        ck, p = job["clock"], job["prog"]
+
+        def to_int(v):
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return None
+        data = {
+            "avs_maker": APP_VERSION, "started": job["started"], "seconds": round(el, 1),
+            "video_device": job["video"], "audio_device": job["audio"], "input_pin": job["pin"],
+            "codec": job["codec"], "size": REC_SIZE, "fps": REC_FPS, "field_order": "TFF（機器のまま。解除していない）",
+            "preview": job["preview"], "stopped_by_button": job["stopping"], "ffmpeg_exit": code,
+            "frames": to_int(p.get("frame")), "dup_frames": to_int(p.get("dup_frames")) or 0,
+            "drop_frames": to_int(p.get("drop_frames")) or 0, "buffer_warnings": job["overflow"],
+            "file_frames": info["frames"] if info else None,
+            "video_seconds": info["vdur"] if info else None, "audio_seconds": info["adur"] if info else None,
+            "audio_start": ck.start, "audio_clock_drift": ck.drift, "audio_time_jumps": ck.gaps,
+            "audio_time_jump_total": round(ck.gap_total, 4), "command": job["cmd"],
+        }
+        try:
+            path = os.path.splitext(job["out"])[0] + ".録画の記録.json"
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
             pass
 
     def copy_report(self):
