@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.17.1"
+APP_VERSION = "1.17.2"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2968,6 +2968,7 @@ class LiveFeed:
         self.ring = []               # [(始まりのサンプル番号, bytes)…]
         self.rec = None              # 録画中の受け渡し先
         self.alive = True
+        self.error = ""              # 受け取りが止まった理由（調べるため）
         self.vsrv = self._server()
         self.asrv = self._server()
 
@@ -3036,8 +3037,10 @@ class LiveFeed:
                             r["M"] = idx + 1
                             r["auto"] = True
                             r["vq"].put(None)
-        except (OSError, EOFError):
-            pass
+        except (OSError, EOFError) as e:
+            self.error = self.error or f"映像の受け取り: {e!r}"
+        except Exception as e:                       # 思わぬ失敗も、理由を残して止める
+            self.error = self.error or f"映像の受け取り（想定外）: {e!r}"
         finally:
             self.alive = False
             with self.vlock:                         # 機器との接続が切れた：録画中なら、そこまでのファイルを閉じさせる
@@ -3102,8 +3105,8 @@ class LiveFeed:
                         keep = self.asamples - self.RING_SEC * self.RATE
                     while self.ring and self.ring[0][0] + len(self.ring[0][1]) // 4 < keep:
                         self.ring.pop(0)
-        except OSError:
-            pass
+        except Exception as e:
+            self.error = self.error or f"音声の受け取り: {e!r}"
         finally:
             with self.alock:
                 r = self.rec
@@ -3451,6 +3454,7 @@ class RecordWindow:
         self.v_sound_on = True
         self.sound_note = ""
         self.rate_seen = {}          # 形式 → この PC で実際に録ったときの、1秒あたりの大きさ（MB）
+        self.live_err = []           # つなぎっぱなしで映像が出なかったときの、ffmpeg からの知らせ
         self.live_broken = False     # つなぎっぱなしでは始まらなかった（この窓を開いている間は、今までの方式を使う）
         self.want_idle = True        # 録画していない間も、機器の映像を出しておくか（窓を開いたら自動で出す。ボタンで止めたら False）
         self.build()
@@ -4076,6 +4080,20 @@ class RecordWindow:
                 and (idle["audio"] or None) == (audio or None):
             self.start_live(ff, idle, folder, minutes, codec, delay)
             return
+        # 「つなぎっぱなしで録る」に印があるのに、今までの方式で録ることになった理由（結果に出す。調べるため）
+        why = ""
+        if self.v_live.get() and not retried:
+            if self.live_broken:
+                why = "つなぎっぱなしでは映像が出なかった：" + " / ".join(self.live_err[-6:])
+            elif not idle:
+                why = "録画を始めたとき、機器の映像を出していなかった（止めていた）"
+            elif not idle.get("live"):
+                why = "機器の映像を、今までの方式で出していた"
+            elif not idle["feed"].alive:
+                why = "受け取りが止まっていた：" + (idle["feed"].error or "理由は分からない")
+            else:
+                why = "機器の選択が、映像を出したときと変わっていた"
+        self.why_not_live = why
         if self.idle:                        # 1つの機器を同時に2つは開けないので、確認を止めてから録画を始める
             self.stop_idle(wait=True)
             time.sleep(0.5)
@@ -4109,7 +4127,7 @@ class RecordWindow:
                "prog_path": prog_path, "prog_pos": 0, "prog_cur": {}, "kind": "rec",
                "log_path": log_path, "log_pos": 0, "clock": AudioClock(), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
                "detail": bool(self.v_detail.get()), "delay": delay,
-               "dup_log": [], "dup_last": (0, 0)}
+               "dup_log": [], "dup_last": (0, 0), "why_not_live": getattr(self, "why_not_live", "")}
         self.job = job
         self.pv_frame = self.pv_shown = None
         if preview:
@@ -4421,6 +4439,9 @@ class RecordWindow:
                                 # つなぎっぱなしでは始まらなかった：この窓を開いている間は、今までの方式に切り替える
                                 self.live_broken = True
                                 self.live_err = list(owner["err"][-15:])
+                                self.live_err = self.live_err or [f"ffmpeg が {time.time() - owner['t0']:.1f} 秒で終わった（知らせなし）"]
+                                if owner["feed"].error:
+                                    self.live_err.append(owner["feed"].error)
                                 self.pv_note.config(text="つなぎっぱなしでは映像が出なかったので、今までの方式で出し直します。")
                                 self.win.after(600, self.auto_idle)
                             else:
@@ -4510,6 +4531,7 @@ class RecordWindow:
                  f"録画した時間（時計）: {el:.1f} 秒 ／ ffmpeg の終わり方: {code}"
                  + ((f"（{job['stop_reason']}）" if job.get("stop_reason") else "（止めるボタン）") if job["stopping"] else ""),
                  f"音声を遅らせる: {job.get('delay', 0):+d} ミリ秒",
+                 *([f"つなぎっぱなしで録らなかった理由: {job['why_not_live']}"] if job.get("why_not_live") else []),
                  f"ffmpeg の数え方: コマ {p.get('frame', '-')}・足したコマ {p.get('dup_frames', '0')}・"
                  f"捨てたコマ {p.get('drop_frames', '0')}・バッファ警告 {job['overflow']} 回"]
         if job.get("dup_log"):
@@ -4634,7 +4656,7 @@ class RecordWindow:
             "audio_delay_ms": job.get("delay", 0), "audio_untouched": True,
             "audio_samples_received": ck.samples, "audio_sample_rate": ck.rate, "audio_sync_curve": ck.curve,
             "dup_drop_log": job.get("dup_log", []), "command": job["cmd"],
-            "live": bool(job.get("live")),
+            "live": bool(job.get("live")), "why_not_live": job.get("why_not_live", ""),
         }
         if job.get("live"):
             r = job["r"]
