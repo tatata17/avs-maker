@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.15.1"
+APP_VERSION = "1.15.2"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2864,6 +2864,7 @@ class AudioClock:
         self.nominal = None      # いつものサンプルの数（最初のかたまりの数）
         self.short = 0
         self.short_samples = 0
+        self.curve = []          # (時刻, そのときのずれ)。ずれが 0.002 秒変わるごとに1点。あとで映像を音声に合わせるときの元になる
         self.count = 0
         # 傾き（1秒あたり、どれだけずれていくか）を、全部のかたまりから最小二乗で出すための合計
         self.sx = self.sy = self.sxx = self.sxy = self.syy = 0.0
@@ -2895,6 +2896,8 @@ class AudioClock:
         self.rows.append((t, n))
         x = self.samples / rate                  # サンプルの数から数えた時間
         y = (t - self.start) - x                 # 機器の時刻との差
+        if (not self.curve or abs(y - self.curve[-1][1]) >= 0.002) and len(self.curve) < 20000:
+            self.curve.append((round(t, 3), round(y, 4)))
         self.sx += x
         self.sy += y
         self.sxx += x * x
@@ -2933,6 +2936,17 @@ class AudioClock:
     @property
     def short_total(self):
         return self.short_samples / self.rate
+
+
+def audio_untouched_check(ck, delay_ms, file_audio_sec):
+    """録れたファイルの音声の長さが、「頭の無音 ＋ 機器から届いた音声」と合っているか。
+    (頭の無音の秒数, 届いた音声の秒数, ファイルの音声 − その合計)。測れないときは None。
+    差が 0 なら、途中には何も足されていない・削られていない（頭がマイナスのときは、その分だけ頭を切ってある）"""
+    if file_audio_sec is None or ck.start is None or not ck.samples:
+        return None
+    head = ck.start + (delay_ms or 0) / 1000
+    got = ck.samples / ck.rate
+    return head, got, file_audio_sec - (head + got)
 
 
 def fmt_clock(sec):
@@ -3846,6 +3860,12 @@ class RecordWindow:
                                  "（ずれは一定の速さで進むとは限らないので、目安）")
                 lines.append("音声の保存のしかた: 機器から届いたまま（伸び縮みなし・途中の無音の追加なし。頭の無音で出だしだけ合わせた）。"
                              "上のずれは、映像と音声のずれとして、ファイルの中にそのまま残る")
+                chk = audio_untouched_check(ck, job.get("delay", 0), info["adur"] if fp else None)
+                if chk is not None:
+                    head, got, extra = chk
+                    lines.append(f"無加工の確かめ算: ファイルの音声 {info['adur']:.3f} 秒 ＝ 頭の無音 {head:.3f} 秒 ＋ 届いた音声 {got:.3f} 秒"
+                                 f"（差 {extra:+.3f} 秒）" + ("" if abs(extra) < 0.003 else
+                                 "  ※差があります。途中で何かが足されたか、終わりの切れ目の違いです。この結果を貼って知らせてください"))
             elif job["audio"]:
                 lines.append("音声の時刻は測れませんでした（ffmpeg から知らせが来ませんでした）。")
             self.write_sidecar(job, code, el, info if fp else None)
@@ -3895,6 +3915,7 @@ class RecordWindow:
             "audio_time_jump_list": ck.gap_list, "audio_short_packets": ck.short,
             "audio_short_seconds": round(ck.short_total, 4), "audio_packet_samples": ck.nominal,
             "audio_delay_ms": job.get("delay", 0), "audio_untouched": True,
+            "audio_samples_received": ck.samples, "audio_sample_rate": ck.rate, "audio_sync_curve": ck.curve,
             "dup_drop_log": job.get("dup_log", []), "command": job["cmd"],
         }
         try:
