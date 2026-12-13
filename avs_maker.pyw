@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.15.0"
+APP_VERSION = "1.15.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2740,25 +2740,23 @@ REC_SOUND_LEAD = 0.25            # 音を出し始める前に、これだけ（
 # プレビューと音量メーターは、fifo という仕組みを通して出す：受け取る側（このソフト）が遅れたり止まったりしても、
 # あふれた分を捨てるだけで、録画そのものは止まらない
 REC_FIFO = ["-drop_pkts_on_overflow", "1", "-attempt_recovery", "1", "-recover_any_error", "1"]
-REC_FOLLOW_RATE = 48             # 「音声を時刻に合わせ続ける」で、1秒あたり最大いくつのサンプルを伸び縮みさせるか。
-                                 # 48 なら速さの変化は 0.1% まで（音の高さの変化は聞いて分からない大きさ）。1秒に 0.001 秒ずつ追いつく
+REC_NO_FILL = 86400              # 途中で無音を足して合わせ直すのは、ずれがこの秒数を超えたときだけ（＝実際には、しない）
 REC_DELAY_MAX = 500              # 音声をずらせる幅（±ミリ秒）
 # 録画の窓の設定（音声の遅れ・保存先など）は、本体の設定ファイルとは別のファイルに残す
 REC_SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "avs_maker_録画の設定.json")
 
 
-def record_audio_filter(delay_ms=0, follow=False):
+def record_audio_filter(delay_ms=0):
     """録画するファイルに入れる音声のフィルタ。
-    ・どちらも使わないとき（初期の状態）は、v1.14.1 までと同じ「aresample=async=1」のまま
-    ・delay_ms：音声をずらす（プラスで遅らせる、マイナスで進める）。時刻をずらしてから、頭を 0 秒にそろえる
-      （first_pts=0。足りない分は無音を入れ、はみ出した分は切る）
-    ・follow：機器の時刻に合わせ続ける。ずれた分を、少しずつ伸び縮みさせて追いつく（1秒あたり REC_FOLLOW_RATE サンプルまで）。
-      flags=res は外さないこと：付けないと、途中で初めて伸び縮みが始まった所で、音声が約 10 秒ずれる（ffmpeg 6.1.1 で確認）"""
+    音声は、機器から届いたサンプルを1つも変えずに並べる（伸び縮みさせない。途中に無音を足したり、削ったりもしない）。
+    やるのは頭をそろえることだけ：映像の始まりを 0 秒として、音声が遅れて始まった分だけ、頭に無音を入れる（first_pts=0）。
+    ・delay_ms：音声を全体にずらす（プラスで遅らせる = 頭の無音が増える。マイナスで進める = 頭の無音が減り、足りなければ頭を切る）
+    ・min_hard_comp を大きくしてあるのは、途中で合わせ直させないため。v1.15.0 までの「aresample=async=1」は、
+      時刻とのずれが 0.1 秒たまると、そこに無音を足していた（実機の 24 分録画の動きをまねたテストで確認）
+    ・伸び縮みさせて時刻に合わせ続ける方法（async を 1 より大きくする）は、音声の値が変わるので使わない（v1.15.0 だけにあった）"""
     delay_ms = int(delay_ms or 0)
-    if not delay_ms and not follow:
-        return "aresample=async=1"
     parts = [f"asetpts=PTS{delay_ms / 1000:+.3f}/TB"] if delay_ms else []
-    parts.append(f"aresample=async={REC_FOLLOW_RATE}:first_pts=0:flags=res" if follow else "aresample=async=1:first_pts=0")
+    parts.append(f"aresample=async=1:min_hard_comp={REC_NO_FILL}:first_pts=0")
     return ",".join(parts)
 
 
@@ -2819,24 +2817,24 @@ def crossbar_label(name):
 
 
 def build_record_cmd(ffmpeg, video, audio, out_path, codec_args, video_pin=None, audio_pin=None, limit_sec=0,
-                     progress="pipe:1", preview=False, meter_port=None, measure=False, delay_ms=0, follow=False):
+                     progress="pipe:1", preview=False, meter_port=None, measure=False, delay_ms=0):
     """録画の ffmpeg コマンド。
     ・機器からは 720x480・29.97fps・YUY2 で受け取る（指定しないと、GV-USB2 は 59.94fps で出してくる）
     ・-fps_mode cfr：機器の時刻どおりにコマを並べ、足りない所は同じコマを足し（dup）、多い所は捨てる（drop）。
       アマレコTV の Drop(+) / Drop(-) にあたる
-    ・aresample=async=1：音声の出だしを、映像の時刻に合わせる（機器は音声を少し遅れて出し始める）
+    ・音声：出だしだけを映像の時刻に合わせ（機器は音声を少し遅れて出し始める）、あとは届いたまま並べる（record_audio_filter）
     ・preview が True なら、録画のファイルとは別に、プレビューと音量メーター用の出力を足す（録画のファイルの中身は同じ）
     ・measure が True なら、機器から来た音声の「時刻」と「サンプルの数」を1かたまりごとに知らせてもらう（ashowinfo）。
       どこにも書き出さない出力（null）を1つ足すだけで、録画のファイルの中身は同じ。
       これで、音声の出だしの遅れ・音声の時計のずれ・時刻の飛び（途切れ）を、録画しながら測れる
-    ・delay_ms / follow：音声をずらす・時刻に合わせ続ける（record_audio_filter）。どちらも使わなければ、コマンドは今までと同じ"""
+    ・delay_ms：音声を全体にずらす（record_audio_filter）"""
     cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "info" if (measure and audio) else "warning",
            "-progress", progress, "-nostats"]
     cmd += record_input_args(video, audio, video_pin, audio_pin, limit_sec)
     cmd += ["-map", "0:v"] + (["-map", "0:a"] if audio else [])
     cmd += list(codec_args) + ["-fps_mode", "cfr", "-r", REC_FPS]
     if audio:
-        cmd += ["-af", record_audio_filter(delay_ms, follow), "-c:a", "pcm_s16le"]
+        cmd += ["-af", record_audio_filter(delay_ms), "-c:a", "pcm_s16le"]
     cmd += [out_path]
     if preview:
         cmd += preview_output_args(audio, meter_port)
@@ -3029,13 +3027,11 @@ class RecordWindow:
         self.v_sound = tk.BooleanVar(value=True)
         self.v_detail = tk.BooleanVar(value=False)
         self.v_delay = tk.StringVar(value="0")
-        self.v_follow = tk.BooleanVar(value=False)
         saved = load_rec_settings()
         try:
             self.v_delay.set(str(max(-REC_DELAY_MAX, min(REC_DELAY_MAX, int(saved.get("audio_delay_ms", 0))))))
         except (TypeError, ValueError):
             pass
-        self.v_follow.set(bool(saved.get("audio_follow", False)))
         if isinstance(saved.get("folder"), str) and os.path.isdir(saved["folder"]):
             self.v_dir.set(saved["folder"])
         if saved.get("codec") in [c[0] for c in REC_CODECS]:
@@ -3072,19 +3068,15 @@ class RecordWindow:
         arow.grid(row=8, column=1, sticky="w", pady=3)
         self.s_delay = ttk.Spinbox(arow, from_=-REC_DELAY_MAX, to=REC_DELAY_MAX, increment=1, textvariable=self.v_delay, width=6)
         self.s_delay.pack(side="left")
-        ttk.Label(arow, text="ミリ秒 遅らせる").pack(side="left", padx=(6, 14))
-        self.c_follow = ttk.Checkbutton(arow, text="時刻に合わせ続ける（試験）", variable=self.v_follow)
-        self.c_follow.pack(side="left")
+        ttk.Label(arow, text="ミリ秒 遅らせる（音声は、機器から届いたまま保存します。伸び縮みや、途中の無音の追加はしません）",
+                  foreground="#666").pack(side="left", padx=(6, 0))
         ToolTip(self.s_delay, "録画するファイルの音声を、映像に対してずらします（アマレコTV の「音声遅延」と同じ向き）。\n"
                               "プラスにすると音声が遅れ、マイナスにすると音声が進みます。0 なら、ずらしません。\n"
                               "機器との間に画像安定装置などを挟んでいて、映像のほうが遅れて届くときに使います"
                               "（1コマ遅れるなら 33）。\n"
+                              "やるのは、頭の無音の長さを変えることだけです（音声そのものは変えません）。\n"
                               f"−{REC_DELAY_MAX}〜{REC_DELAY_MAX} の範囲で指定できます。プレビューの音には関係しません。")
-        ToolTip(self.c_follow, "機器が付けた時刻に、音声を合わせ続けます（試験中の機能）。\n"
-                               "外すと、音声は出だしだけ合わせて、あとは届いた順に並べます。この場合、長いテープでは少しずつずれて、"
-                               "ずれが 0.1 秒たまった所で、短い無音が入ることがあります。\n"
-                               "入れると、ずれた分を少しずつ（速さにして 0.1% まで）伸び縮みさせて追いつきます。\n"
-                               "音声は機器から来たままの値ではなくなります（聞いて分かる差ではない見込みです）。")
+
         brow = ttk.Frame(f)
         brow.grid(row=9, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 8))
         self.b_load = ttk.Button(brow, text="機器を読み込み直す", command=self.load_devices)
@@ -3506,7 +3498,6 @@ class RecordWindow:
         if abs(delay) > REC_DELAY_MAX:
             messagebox.showwarning(APP_TITLE, f"音声を遅らせる量は、−{REC_DELAY_MAX}〜{REC_DELAY_MAX} ミリ秒の範囲で入れてください。", parent=self.win)
             return
-        follow = bool(self.v_follow.get())
         if not retried:
             self.save_settings()
             est = self.space_estimate()
@@ -3542,7 +3533,7 @@ class RecordWindow:
         srv = self.open_meter() if (preview and audio) else None
         cmd = build_record_cmd(ff, video, audio, out, codec[1], vpin, apin, minutes * 60, progress=prog_path,
                                preview=preview, meter_port=srv.getsockname()[1] if srv else None, measure=True,
-                               delay_ms=delay, follow=follow)
+                               delay_ms=delay)
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE if preview else subprocess.DEVNULL,
@@ -3559,7 +3550,7 @@ class RecordWindow:
                "limit": minutes, "folder": folder, "preview": preview, "retried": retried,
                "prog_path": prog_path, "prog_pos": 0, "prog_cur": {}, "kind": "rec",
                "log_path": log_path, "log_pos": 0, "clock": AudioClock(), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
-               "detail": bool(self.v_detail.get()), "delay": delay, "follow": follow,
+               "detail": bool(self.v_detail.get()), "delay": delay,
                "dup_log": [], "dup_last": (0, 0)}
         self.job = job
         self.pv_frame = self.pv_shown = None
@@ -3587,8 +3578,7 @@ class RecordWindow:
             delay = max(-REC_DELAY_MAX, min(REC_DELAY_MAX, int(float(self.v_delay.get() or 0))))
         except (ValueError, tk.TclError):
             delay = 0
-        data = {"audio_delay_ms": delay, "audio_follow": bool(self.v_follow.get()),
-                "folder": self.v_dir.get().strip(), "codec": self.v_codec.get()}
+        data = {"audio_delay_ms": delay, "folder": self.v_dir.get().strip(), "codec": self.v_codec.get()}
         try:
             with open(REC_SETTINGS_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -3658,7 +3648,6 @@ class RecordWindow:
         self.b_idle.config(state="disabled" if (busy or not HAS_PREVIEW) else "normal")
         self.c_preview.config(state="disabled" if (busy or not HAS_PREVIEW) else "normal")
         self.c_detail.config(state="disabled" if busy else "normal")
-        self.c_follow.config(state="disabled" if busy else "normal")
         self.s_delay.config(state="disabled" if busy else "normal")
         for cb in self.combos.values():
             cb.config(state="disabled" if busy else "readonly")
@@ -3711,8 +3700,6 @@ class RecordWindow:
         else:
             sync = (f"出だし {ck.start:+.3f} 秒・時刻とのずれ {ck.drift:+.3f} 秒"
                     f"（飛び {ck.gaps} 回・短いかたまり {ck.short} 個）")
-            if job.get("follow"):
-                sync += "・時刻に合わせています"
         el = time.time() - job["t0"]
         try:
             size = os.path.getsize(job["out"])
@@ -3824,7 +3811,7 @@ class RecordWindow:
                  + ("（プレビュー付きでは始まらなかったので、なしでやり直した）" if job["retried"] else ""),
                  f"録画した時間（時計）: {el:.1f} 秒 ／ ffmpeg の終わり方: {code}"
                  + ((f"（{job['stop_reason']}）" if job.get("stop_reason") else "（止めるボタン）") if job["stopping"] else ""),
-                 f"音声を遅らせる: {job.get('delay', 0):+d} ミリ秒 ／ 音声を時刻に合わせ続ける: {'あり' if job.get('follow') else 'なし'}",
+                 f"音声を遅らせる: {job.get('delay', 0):+d} ミリ秒",
                  f"ffmpeg の数え方: コマ {p.get('frame', '-')}・足したコマ {p.get('dup_frames', '0')}・"
                  f"捨てたコマ {p.get('drop_frames', '0')}・バッファ警告 {job['overflow']} 回"]
         if job.get("dup_log"):
@@ -3857,8 +3844,8 @@ class RecordWindow:
                 if ck.slope is not None:
                     lines.append(f"  参考: 全体をならした傾き 1時間あたり {ck.slope * 3600:+.3f} 秒"
                                  "（ずれは一定の速さで進むとは限らないので、目安）")
-                lines.append("音声の合わせ方: " + ("機器の時刻に合わせ続けた（上のずれは、少しずつ伸び縮みさせて直してある）" if job.get("follow")
-                             else "出だしだけ合わせた（上のずれは、ファイルの中にそのまま残る。0.1 秒たまると、短い無音が入る）"))
+                lines.append("音声の保存のしかた: 機器から届いたまま（伸び縮みなし・途中の無音の追加なし。頭の無音で出だしだけ合わせた）。"
+                             "上のずれは、映像と音声のずれとして、ファイルの中にそのまま残る")
             elif job["audio"]:
                 lines.append("音声の時刻は測れませんでした（ffmpeg から知らせが来ませんでした）。")
             self.write_sidecar(job, code, el, info if fp else None)
@@ -3907,7 +3894,7 @@ class RecordWindow:
             "audio_time_jump_total": round(ck.gap_total, 4),
             "audio_time_jump_list": ck.gap_list, "audio_short_packets": ck.short,
             "audio_short_seconds": round(ck.short_total, 4), "audio_packet_samples": ck.nominal,
-            "audio_delay_ms": job.get("delay", 0), "audio_follow": bool(job.get("follow")),
+            "audio_delay_ms": job.get("delay", 0), "audio_untouched": True,
             "dup_drop_log": job.get("dup_log", []), "command": job["cmd"],
         }
         try:
