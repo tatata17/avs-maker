@@ -53,7 +53,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.10.0"
+APP_VERSION = "1.10.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2223,17 +2223,38 @@ def parse_dshow_devices(text):
             continue
         if body.startswith("Alternative name"):
             continue
-        m = re.match(r'^"(.+)"(?:\s*\((video|audio|none)\))?\s*$', body)
+        m = re.match(r'^"(.+)"(?:\s*\(([a-z, ]+)\))?\s*$', body)
         if not m:
             continue
-        kind = m.group(2) or section
-        if kind in ("video", "audio") and (m.group(1), kind) not in out:
+        # (audio, video) のように両方が付く機器がある（GV-USB2 など）。映像が含まれていれば、映像の機器として扱う
+        kinds = [k.strip() for k in m.group(2).split(",")] if m.group(2) else [section]
+        kind = "video" if "video" in kinds else ("audio" if "audio" in kinds else None)
+        if kind and (m.group(1), kind) not in out:
             out.append((m.group(1), kind))
     return out
 
 
-def dshow_report(ffmpeg):
-    """キャプチャー機器の一覧と、機器ごとの対応形式をまとめた文字（そのままチャットに貼れる形）"""
+def dshow_pair(name, devices):
+    """映像の機器と同じ製品の、音声の機器の名前（名前の「, 」より前が同じもの）。無ければ None"""
+    head = name.split(",")[0].strip()
+    for other, kind in devices:
+        if kind == "audio" and head and other.split(",")[0].strip().endswith(head) or (
+                kind == "audio" and head and head in other):
+            return other
+    return None
+
+
+def _trial_summary(text):
+    """試しに読んだときの出力から、要る行だけを残す（入力の形式・最後の進み具合・エラー）"""
+    lines = [l for l in text.replace("\r", "\n").splitlines() if l.strip()]
+    keep = [l for l in lines if re.search(r"Input #|Stream #|Duration:|real-time buffer|rror|arning|crossbar|Crossbar", l)]
+    last = [l for l in lines if l.lstrip().startswith(("frame=", "size="))][-1:]
+    return "\n".join((keep + last)[-30:]) or "（何も出ませんでした）"
+
+
+def dshow_report(ffmpeg, trial=False):
+    """キャプチャー機器の一覧と、機器ごとの対応形式をまとめた文字（そのままチャットに貼れる形）。
+    trial が True なら、映像の機器を5秒ずつ実際に開いて、読めるかどうかも試す（ファイルには何も書かない）"""
     lines = [f"avs-maker v{APP_VERSION} ／ キャプチャー機器の調査", f"ffmpeg: {ffmpeg}", ""]
     ver = _run_dshow(ffmpeg, ["-version"])
     try:
@@ -2253,6 +2274,20 @@ def dshow_report(ffmpeg):
         lines += ["", f"===== {'映像' if kind == 'video' else '音声'}：{name} ====="]
         lines.append(_run_dshow(ffmpeg, ["-list_options", "true", "-f", "dshow", "-i", f"{kind}={name}"]).strip()
                      or "（何も出ませんでした）")
+    if trial:
+        for name, kind in devices:
+            if kind != "video":
+                continue
+            lines += ["", f"===== 5秒の読み取り試験（映像だけ）：{name} ====="]
+            lines.append(_trial_summary(_run_dshow(
+                ffmpeg, ["-loglevel", "info", "-stats", "-f", "dshow", "-rtbufsize", "256M", "-i", f"video={name}",
+                         "-t", "5", "-f", "null", "-"], timeout=40)))
+            audio = dshow_pair(name, devices)
+            if audio:
+                lines += ["", f"===== 5秒の読み取り試験（映像＋音声）：{name} ＋ {audio} ====="]
+                lines.append(_trial_summary(_run_dshow(
+                    ffmpeg, ["-loglevel", "info", "-stats", "-f", "dshow", "-rtbufsize", "256M",
+                             "-i", f"video={name}:audio={audio}", "-t", "5", "-f", "null", "-"], timeout=40)))
     return "\n".join(lines) + "\n", devices
 
 
@@ -5842,6 +5877,12 @@ class App:
         if not ff:
             messagebox.showwarning(APP_TITLE, "ffmpeg が見つかりません。「④ エンコード」で ffmpeg.exe を選んでください。")
             return
+        trial = messagebox.askyesno(
+            APP_TITLE, "映像の機器を5秒ずつ実際に開いて、読めるかどうかも試しますか？\n\n"
+                       "・ファイルには何も書きません（読むだけ）\n"
+                       "・Web カメラがつながっていると、ランプが5秒ほど点くことがあります\n"
+                       "・アマレコTV など、機器を使っているソフトは閉じておいてください\n\n"
+                       "「いいえ」なら、一覧と対応形式だけを調べます。")
         self.b_dshow.config(state="disabled")
         self.status.config(text="キャプチャー機器を調べています…（機器が多いと、少し時間がかかります）")
 
@@ -5859,7 +5900,7 @@ class App:
             self.b_dshow.config(state="normal")
             self.status.config(text="")
             messagebox.showwarning(APP_TITLE, f"キャプチャー機器を調べられませんでした。\n\n{e}")
-        self.run_in_background(lambda: dshow_report(ff), done, failed)
+        self.run_in_background(lambda: dshow_report(ff, trial), done, failed)
 
     def show_text_window(self, title, head, text):
         """長い文字を、コピーできる形で別の窓に表示する"""
