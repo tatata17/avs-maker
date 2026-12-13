@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.14.0"
+APP_VERSION = "1.14.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2842,6 +2842,7 @@ class AudioClock:
         self.count = 0
         # 傾き（1秒あたり、どれだけずれていくか）を、全部のかたまりから最小二乗で出すための合計
         self.sx = self.sy = self.sxx = self.sxy = self.syy = 0.0
+        self.rows = []           # (時刻, サンプルの数) の一覧。「くわしい記録」を残すときに書き出す（1時間で約7万行）
 
     def feed(self, line):
         """ffmpeg の1行を見る。ashowinfo の行なら True（測るのに使ったので、ほかの知らせには混ぜない）"""
@@ -2859,6 +2860,7 @@ class AudioClock:
         elif self.end is not None and abs(t - self.end) >= 0.010:
             self.gaps += 1
             self.gap_total += t - self.end
+        self.rows.append((t, n))
         x = self.samples / rate                  # サンプルの数から数えた時間
         y = (t - self.start) - x                 # 機器の時刻との差
         self.sx += x
@@ -2972,6 +2974,7 @@ class RecordWindow:
         self.v_limit = tk.StringVar(value="2")
         self.v_preview = tk.BooleanVar(value=HAS_PREVIEW)
         self.v_sound = tk.BooleanVar(value=True)
+        self.v_detail = tk.BooleanVar(value=False)
         self.player = None           # 音を出している ffplay
         self.tick = 0
         rows = [("映像の機器", "video"), ("音声の機器", "audio"), ("入力端子", "pin"), ("録画の形式", "codec")]
@@ -3004,6 +3007,11 @@ class RecordWindow:
         self.b_load = ttk.Button(brow, text="機器を読み込み直す", command=self.load_devices)
         self.b_load.pack(side="left")
         ttk.Button(brow, text="機器をくわしく調べる…", command=self.app.check_capture_devices).pack(side="left", padx=6)
+        self.c_detail = ttk.Checkbutton(brow, text="くわしい記録も残す", variable=self.v_detail)
+        self.c_detail.pack(side="left", padx=(6, 0))
+        ToolTip(self.c_detail, "録画ファイルの横に、機器から届いた音声の「時刻」と「サンプルの数」の一覧（.音声の時刻.csv）も残します。\n"
+                               "機器の時刻の付け方や、音声のずれ方を、あとでくわしく調べるためのものです。\n"
+                               "1時間で 1〜2MB ほどです。録画するファイルの中身は変わりません。")
 
         f2 = ttk.LabelFrame(left, text="録画")
         f2.pack(fill="both", expand=True, padx=10, pady=4)
@@ -3456,7 +3464,8 @@ class RecordWindow:
                "stopping": False, "codec": codec[0], "video": video, "audio": audio, "pin": self.v_pin.get(),
                "limit": minutes, "folder": folder, "preview": preview, "retried": retried,
                "prog_path": prog_path, "prog_pos": 0, "prog_cur": {}, "kind": "rec",
-               "log_path": log_path, "log_pos": 0, "clock": AudioClock(), "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+               "log_path": log_path, "log_pos": 0, "clock": AudioClock(), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+               "detail": bool(self.v_detail.get())}
         self.job = job
         self.pv_frame = self.pv_shown = None
         if preview:
@@ -3523,6 +3532,7 @@ class RecordWindow:
         self.b_load.config(state="disabled" if busy else "normal")
         self.b_idle.config(state="disabled" if (busy or not HAS_PREVIEW) else "normal")
         self.c_preview.config(state="disabled" if (busy or not HAS_PREVIEW) else "normal")
+        self.c_detail.config(state="disabled" if busy else "normal")
         for cb in self.combos.values():
             cb.config(state="disabled" if busy else "readonly")
         if busy:
@@ -3762,6 +3772,10 @@ class RecordWindow:
             path = os.path.splitext(job["out"])[0] + ".録画の記録.json"
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
+            if job.get("detail") and ck.rows:
+                with open(os.path.splitext(job["out"])[0] + ".音声の時刻.csv", "w", encoding="utf-8", newline="\n") as f:
+                    f.write("pts_time,nb_samples\n")
+                    f.writelines(f"{t:.6f},{n}\n" for t, n in ck.rows)
         except OSError:
             pass
 
