@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.13.0"
+APP_VERSION = "1.14.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2724,6 +2724,12 @@ REC_CODECS = [      # (表示名, ffmpeg の引数, 説明)
     ("無圧縮 YUY2（とても大きい）", ["-c:v", "rawvideo", "-pix_fmt", "yuyv422", "-vtag", "YUY2"],
      "圧縮しません。どの環境でも読めますが、1時間で約 75GB になります。"),
 ]
+REC_RATE_MB = {     # 形式ごとの、1秒あたりの大きさの目安（MB）。空き容量から「あと何時間録れるか」を出すのに使う
+    "Ut Video（可逆・おすすめ）": 7.3,          # 実機（GV-USB2・VHS）で、毎秒 7.0〜7.5MB
+    "HuffYUV（可逆）": 9.5,                    # 実機では未計測（Ut Video より大きめ、という見込みの値）
+    "無圧縮 YUY2（とても大きい）": 20.9,        # 720×480×2 バイト×29.97 コマ ＋ 音声。計算どおりになる
+}
+REC_MIN_FREE_GB = 2.0      # 録画中に、保存先の空きがこれより少なくなったら、ファイルを閉じて止める
 REC_SIZE = "720x480"
 REC_FPS = "30000/1001"
 REC_RTBUF = "1024M"          # ffmpeg が機器から受け取ったコマをためておく量（アマレコの「書込みバッファ」にあたる）
@@ -2834,6 +2840,8 @@ class AudioClock:
         self.gaps = 0
         self.gap_total = 0.0
         self.count = 0
+        # 傾き（1秒あたり、どれだけずれていくか）を、全部のかたまりから最小二乗で出すための合計
+        self.sx = self.sy = self.sxx = self.sxy = self.syy = 0.0
 
     def feed(self, line):
         """ffmpeg の1行を見る。ashowinfo の行なら True（測るのに使ったので、ほかの知らせには混ぜない）"""
@@ -2851,10 +2859,36 @@ class AudioClock:
         elif self.end is not None and abs(t - self.end) >= 0.010:
             self.gaps += 1
             self.gap_total += t - self.end
+        x = self.samples / rate                  # サンプルの数から数えた時間
+        y = (t - self.start) - x                 # 機器の時刻との差
+        self.sx += x
+        self.sy += y
+        self.sxx += x * x
+        self.sxy += x * y
+        self.syy += y * y
         self.end = t + n / rate
         self.samples += n
         self.count += 1
         return True
+
+    @property
+    def slope(self):
+        """1秒あたりのずれ（全体の傾き）。かたまりが少ないうちは None"""
+        n = self.count
+        den = n * self.sxx - self.sx * self.sx
+        if n < 200 or den <= 0:
+            return None
+        return (n * self.sxy - self.sx * self.sy) / den
+
+    @property
+    def jitter(self):
+        """傾きを引いたあとに残る、時刻のばらつき（標準偏差・秒）。機器が付ける時刻そのものの粗さ"""
+        n, b = self.count, self.slope
+        if b is None:
+            return None
+        a = (self.sy - b * self.sx) / n
+        var = (self.syy - a * self.sy - b * self.sxy) / n
+        return math.sqrt(max(var, 0.0))
 
     @property
     def drift(self):
@@ -2912,6 +2946,7 @@ class RecordWindow:
         self.tkimg = None
         self.v_sound_on = True
         self.sound_note = ""
+        self.rate_seen = {}          # 形式 → この PC で実際に録ったときの、1秒あたりの大きさ（MB）
         self.build()
         self.win.after(200, self.poll)
         self.win.after(100, self.load_devices)
@@ -2957,13 +2992,15 @@ class RecordWindow:
         drow.grid(row=5, column=1, sticky="ew", padx=(0, 8), pady=3)
         ttk.Entry(drow, textvariable=self.v_dir).pack(side="left", fill="x", expand=True)
         ttk.Button(drow, text="選ぶ…", command=self.choose_dir).pack(side="left", padx=(4, 0))
-        ttk.Label(f, text="録画する長さ").grid(row=6, column=0, sticky="w", padx=8, pady=3)
+        self.space_note = ttk.Label(f, text="", foreground="#666", wraplength=440, justify="left")
+        self.space_note.grid(row=6, column=1, sticky="w", padx=(0, 8), pady=(0, 4))
+        ttk.Label(f, text="録画する長さ").grid(row=7, column=0, sticky="w", padx=8, pady=3)
         lrow = ttk.Frame(f)
-        lrow.grid(row=6, column=1, sticky="w", pady=3)
+        lrow.grid(row=7, column=1, sticky="w", pady=3)
         ttk.Spinbox(lrow, from_=0, to=600, textvariable=self.v_limit, width=6).pack(side="left")
         ttk.Label(lrow, text="分（0 なら、止めるまで録り続けます）").pack(side="left", padx=6)
         brow = ttk.Frame(f)
-        brow.grid(row=7, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 8))
+        brow.grid(row=8, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 8))
         self.b_load = ttk.Button(brow, text="機器を読み込み直す", command=self.load_devices)
         self.b_load.pack(side="left")
         ttk.Button(brow, text="機器をくわしく調べる…", command=self.app.check_capture_devices).pack(side="left", padx=6)
@@ -3019,6 +3056,7 @@ class RecordWindow:
                                 "プレビューが遅れても、録画は止まらないようにしてあります。\n"
                                 "コマ落ちが気になるときは、外して試してください。")
         self.draw_meter()
+        self.update_space()
 
     # ----- 機器
     def load_devices(self):
@@ -3075,11 +3113,43 @@ class RecordWindow:
         for name, _, note in REC_CODECS:
             if name == self.v_codec.get():
                 self.codec_note.config(text=note)
+        self.update_space()
+
+    def space_estimate(self):
+        """(保存先の空き GB, この形式で録れる時間 秒, 1秒あたり MB)。フォルダが無い・分からないときは None"""
+        folder = self.v_dir.get().strip()
+        try:
+            free = shutil.disk_usage(folder).free
+        except OSError:
+            return None
+        rate = self.rate_seen.get(self.v_codec.get()) or REC_RATE_MB.get(self.v_codec.get(), 10.0)
+        usable = max(0.0, free / 1024 ** 2 - REC_MIN_FREE_GB * 1024)
+        return free / 1024 ** 3, usable / rate, rate
+
+    def update_space(self):
+        """録画を始める前に、この形式であと何時間録れるかを表示する"""
+        if self.job:
+            return
+        est = self.space_estimate()
+        try:
+            if est is None:
+                self.space_note.config(foreground="#b00020", text="保存するフォルダが見つかりません。")
+                return
+            free, secs, rate = est
+            measured = self.v_codec.get() in self.rate_seen
+            low = secs < 3600
+            self.space_note.config(foreground="#b00020" if low else "#666", text=(
+                f"空き {free:,.1f} GB：この形式で あと 約 {fmt_dur(secs)} 録れます"
+                f"（毎秒 約 {rate:.1f} MB。{'この PC で録った実績' if measured else '目安'}。"
+                f"空きが {REC_MIN_FREE_GB:g} GB を切ると、ファイルを閉じて自動で止めます）"))
+        except tk.TclError:
+            pass
 
     def choose_dir(self):
         d = filedialog.askdirectory(parent=self.win, initialdir=self.v_dir.get() or None, title="保存するフォルダ")
         if d:
             self.v_dir.set(os.path.normpath(d))
+            self.update_space()
 
     def selection(self):
         """今選ばれている (映像の機器, 音声の機器か None, 映像の端子の番号, 音声の端子の番号)"""
@@ -3338,13 +3408,21 @@ class RecordWindow:
             minutes = 0
         codec = next(c for c in REC_CODECS if c[0] == self.v_codec.get())
         if not retried:
-            try:
-                free = shutil.disk_usage(folder).free
-            except OSError:
-                free = None
-            if free is not None and free < 5 * 1024 ** 3 and not messagebox.askyesno(
-                    APP_TITLE, f"保存先の空きが {free / 1024 ** 3:.1f}GB しかありません。録画を始めますか？", parent=self.win):
-                return
+            est = self.space_estimate()
+            if est is not None:
+                free_gb, secs, rate = est
+                want = minutes * 60
+                if want > 0 and secs < want:
+                    if not messagebox.askyesno(
+                            APP_TITLE, f"{minutes:g} 分の録画には 約 {want * rate / 1024:,.1f} GB 必要ですが、"
+                                       f"保存先の空きは {free_gb:,.1f} GB です（録れるのは 約 {fmt_dur(secs)}）。\n\n"
+                                       f"空きが {REC_MIN_FREE_GB:g} GB を切った所で、ファイルを閉じて自動で止まります。録画を始めますか？",
+                            icon="warning", default="no", parent=self.win):
+                        return
+                elif secs < 600 and not messagebox.askyesno(
+                        APP_TITLE, f"保存先の空きが {free_gb:,.1f} GB しかありません（録れるのは 約 {fmt_dur(secs)}）。録画を始めますか？",
+                        icon="warning", default="no", parent=self.win):
+                    return
             if self.app.running and not messagebox.askyesno(
                     APP_TITLE, "エンコード中です。同時に録画すると、コマ落ちしやすくなります。録画を始めますか？", parent=self.win):
                 return
@@ -3495,6 +3573,8 @@ class RecordWindow:
             sync = "（測っています…）"
         else:
             sync = f"出だし {ck.start:+.3f} 秒・時計のずれ {ck.drift:+.3f} 秒・時刻の飛び {ck.gaps} 回"
+            if ck.slope is not None:
+                sync += f"・傾き 1時間あたり {ck.slope * 3600:+.3f} 秒"
         el = time.time() - job["t0"]
         try:
             size = os.path.getsize(job["out"])
@@ -3506,6 +3586,10 @@ class RecordWindow:
             free = None
         rate = size / el / 1024 ** 2 if el > 1 else 0.0
         left = f"（この調子で あと 約 {fmt_dur(free / (size / el))}）" if free and size and el > 5 else ""
+        if free is not None and free < REC_MIN_FREE_GB * 1024 ** 3 and not job["stopping"]:
+            # 空きを使い切ると、ファイルを閉じられずに壊れる。余裕のあるうちに、きちんと閉じて止める
+            job["stop_reason"] = f"保存先の空きが {REC_MIN_FREE_GB:g} GB を切ったので、自動で止めました"
+            self.stop()
 
         def num(key, default="-"):
             return p.get(key, default)
@@ -3555,6 +3639,8 @@ class RecordWindow:
         try:
             self.tick += 1
             self.v_sound_on = bool(self.v_sound.get())      # 別スレッドから tkinter の変数を読まないように、ここで写しておく
+            if self.tick % 200 == 0 and not self.job:
+                self.update_space()
             if self.tick % 20 == 0:
                 if self.job:
                     self.update_stat()
@@ -3598,12 +3684,15 @@ class RecordWindow:
                  f"音声の機器: {job['audio'] or '（なし）'}",
                  f"形式: {job['codec']} ／ プレビュー: {'あり' if job['preview'] else 'なし'}"
                  + ("（プレビュー付きでは始まらなかったので、なしでやり直した）" if job["retried"] else ""),
-                 f"録画した時間（時計）: {el:.1f} 秒 ／ ffmpeg の終わり方: {code}" + ("（止めるボタン）" if job["stopping"] else ""),
+                 f"録画した時間（時計）: {el:.1f} 秒 ／ ffmpeg の終わり方: {code}"
+                 + ((f"（{job['stop_reason']}）" if job.get("stop_reason") else "（止めるボタン）") if job["stopping"] else ""),
                  f"ffmpeg の数え方: コマ {p.get('frame', '-')}・足したコマ {p.get('dup_frames', '0')}・"
                  f"捨てたコマ {p.get('drop_frames', '0')}・バッファ警告 {job['overflow']} 回"]
         if ok:
             self.last_file = job["out"]
             size = os.path.getsize(job["out"])
+            if el > 30:
+                self.rate_seen[job["codec"]] = size / el / 1024 ** 2
             lines.append(f"ファイル: {os.path.basename(job['out'])}（{size / 1024 ** 2:,.1f} MB・毎秒 {size / max(el, 1) / 1024 ** 2:.1f} MB）")
             fp = find_tool("ffprobe", self.app.vars["ffmpeg"].get()) or self.app.tool("ffprobe")
             if fp:
@@ -3615,8 +3704,12 @@ class RecordWindow:
             ck = job["clock"]
             if job["audio"] and ck.start is not None:
                 lines.append(f"音声の出だし: 映像より {ck.start:+.3f} 秒（遅れた分は、無音を入れて合わせてある）")
-                lines.append(f"音声の時計のずれ（終わりの時点）: {ck.drift:+.3f} 秒"
-                             f"（プラス＝時刻のわりに音が足りない。{el / 60:.0f} 分で）／ 1時間あたり {ck.drift / max(el, 1) * 3600:+.3f} 秒")
+                lines.append(f"音声の時計のずれ（始めと終わりの差）: {ck.drift:+.3f} 秒"
+                             f"（プラス＝時刻のわりに音が足りない。{el / 60:.0f} 分で）")
+                if ck.slope is not None:
+                    lines.append(f"音声の時計の傾き（全体から計算）: 1時間あたり {ck.slope * 3600:+.3f} 秒"
+                                 f" ／ 時刻のばらつき ±{ck.jitter * 1000:.1f} ミリ秒"
+                                 "（始めと終わりの差は、このばらつきの分だけ毎回変わる。傾きのほうが当てになる）")
                 lines.append(f"音声の時刻の飛び: {ck.gaps} 回（合計 {ck.gap_total:+.3f} 秒）／ 音声のかたまり {ck.count:,} 個")
             elif job["audio"]:
                 lines.append("音声の時刻は測れませんでした（ffmpeg から知らせが来ませんでした）。")
@@ -3635,7 +3728,8 @@ class RecordWindow:
             self.b_add.config(state="normal" if ok else "disabled")
             self.pv_note.config(text="")
             self.msg.config(foreground="" if ok else "#b00020", text=(
-                f"録画が終わりました：{job['out']}\n「結果をコピー」で、コマ数や音声との長さの差を貼り付けられます。"
+                (f"{job['stop_reason']}。\n" if job.get("stop_reason") else "")
+                + f"録画が終わりました：{job['out']}\n「結果をコピー」で、コマ数や音声との長さの差を貼り付けられます。"
                 + ("\n※プレビュー付きでは始まらなかったので、プレビューなしで録画しました。" if job["retried"] else "") if ok else
                 "録画できませんでした。「結果をコピー」を押して、内容を貼り付けてください。\n" + "\n".join(job["err"][-3:])))
         except tk.TclError:
@@ -3660,6 +3754,8 @@ class RecordWindow:
             "file_frames": info["frames"] if info else None,
             "video_seconds": info["vdur"] if info else None, "audio_seconds": info["adur"] if info else None,
             "audio_start": ck.start, "audio_clock_drift": ck.drift, "audio_time_jumps": ck.gaps,
+            "audio_clock_slope_per_hour": (ck.slope * 3600 if ck.slope is not None else None),
+            "audio_time_jitter": ck.jitter, "stop_reason": job.get("stop_reason", ""),
             "audio_time_jump_total": round(ck.gap_total, 4), "command": job["cmd"],
         }
         try:
