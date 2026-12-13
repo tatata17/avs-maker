@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.15.2"
+APP_VERSION = "1.16.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -88,6 +88,7 @@ DEFAULTS = {
     "cast_gm": "0",       # 緑 ↔ マゼンタ（−100 〜 +100。＋でマゼンタ寄り＝緑かぶりを取る）
     "anime24": False,     # アニメを24pにする（QTGMC+SRestore）。区間なし＝全体／区間あり＝新しい区間の初期値
     "plug24": r"C:\avs_srestore",   # 24p化に使うプラグインのフォルダ（空ならなし）
+    "av_sync": False,     # 映像を音声に合わせる（録画の記録を使って、コマを抜く・足す）。初期はオフ
     "ccd": False,         # 色ノイズ除去（CCD）も初期はオフ
     "ccd_th": "30",       # VirtualDubのCCDの初期値と同じ
     "resize": True,
@@ -107,7 +108,7 @@ DEFAULTS = {
 # 動画ごとに別々に持つ設定（それ以外の ffmpeg の場所・保存先・画質などは全部の動画で共通）
 FILE_KEYS = ["source", "deint", "field", "anime24", "levels", "in_low", "gamma", "in_high",
              "out_low", "out_high", "tweak", "hue", "sat", "ccd", "ccd_th",
-             "resize", "width", "height", "color", "cast", "cast_by", "cast_gm"]
+             "resize", "width", "height", "color", "cast", "cast_by", "cast_gm", "av_sync"]
 
 # 動画を追加したとき、色相・彩度が前の動画から引き継いだまま（この動画では決めていない）という印
 INHERIT_KEY = "tweak_inherited"
@@ -944,6 +945,85 @@ def cut_expression(cuts, nframes=0):
     return " ++ ".join(trim_expr(s, e, nframes) for s, e, _ in cuts)
 
 
+# ---------------------------------------------------------------- 映像を音声に合わせる（v1.16.0 から）
+# 録画（試験版）は、音声を機器から届いたまま保存する。機器の時刻と音声の量のずれは、映像と音声のずれとしてファイルに残る。
+# それを、avs の中で映像のコマを抜く・足すことで合わせる（音声は変えない。録ったファイルも変えない）。
+# 元になるのは、録画ファイルの横の「(名前).録画の記録.json」に入っている、ずれの変わり方（audio_sync_curve）。
+SYNC_STEP = 0.75        # ずれがこのコマ数を超えたら、1コマ調整する（行ったり来たりしないよう、半コマより大きくしてある）
+SYNC_SUFFIX = ".録画の記録.json"
+
+
+def sync_plan_from_curve(curve, fps, nframes=0):
+    """ずれの変わり方 [(時刻, ずれの秒数)…] から、調整の一覧 [(コマ番号, -1 か +1)…] を作る（コマ番号の小さい順）。
+    ずれがプラス（時刻のわりに音が足りない＝音声が先に進む）なら、映像のコマを抜く（-1）。マイナスなら足す（+1）。
+    コマ番号は、取り込んだままの番号"""
+    plan, used, cur = [], set(), 0
+    for item in curve or []:
+        try:
+            t, y = float(item[0]), float(item[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        v = y * fps
+        while v > cur + SYNC_STEP or v < cur - SYNC_STEP:
+            d = -1 if v > cur else 1
+            cur += 1 if d < 0 else -1
+            f = max(1, int(round(t * fps)))
+            while f in used:
+                f += 1
+            if nframes and f >= nframes - 1:
+                continue                       # 動画の終わりより後ろは、調整しない
+            used.add(f)
+            plan.append((f, d))
+    return sorted(plan)
+
+
+def load_sync_plan(path, nframes=0):
+    """動画の横の録画の記録から、調整の一覧を作る。戻り値：(一覧, fps, 使えない理由)。使えるときの理由は空文字"""
+    fps = 30000 / 1001
+    try:
+        with open(os.path.splitext(path)[0] + SYNC_SUFFIX, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return [], fps, "この動画の横に、録画の記録（.録画の記録.json）がありません"
+    curve = data.get("audio_sync_curve") if isinstance(data, dict) else None
+    if not isinstance(curve, list) or not data.get("audio_untouched"):
+        return [], fps, "この録画の記録には、ずれの変わり方が入っていません（v1.15.2 より前の録画）"
+    frames = data.get("file_frames")
+    if nframes and isinstance(frames, int) and frames != nframes:
+        return [], fps, f"録画の記録と、動画のコマ数が合いません（記録 {frames:,}・動画 {nframes:,}）。別の動画の記録かもしれません"
+    try:
+        fps = float(Fraction(str(data.get("fps") or "30000/1001")))
+    except (ValueError, ZeroDivisionError):
+        pass
+    return sync_plan_from_curve(curve, fps, nframes), fps, ""
+
+
+def sync_map(frame, plan):
+    """取り込んだままのコマ番号 → 調整したあとのコマ番号"""
+    return frame + sum(d for f, d in plan if f < frame)
+
+
+def sync_summary(plan, fps):
+    """調整の内容を、人が読める1行にする"""
+    if not plan:
+        return "調整なし（ずれは 1 コマ未満）"
+    cut, add = sum(1 for _, d in plan if d < 0), sum(1 for _, d in plan if d > 0)
+    head = "・".join(x for x in (f"{cut} コマ抜く" if cut else "", f"{add} コマ足す" if add else "") if x)
+    pos = "、".join(f"{fmt_clock(f / fps)}（{'抜く' if d < 0 else '足す'}）" for f, d in plan[:12])
+    return f"{head}：{pos}" + (f" ほか {len(plan) - 12} か所" if len(plan) > 12 else "")
+
+
+def sync_lines(plan, fps, prefix=""):
+    """avs に入れる行。コマ番号が変わらないように、後ろのコマから順に行う。prefix は「src = src.」のような前置き"""
+    cut, add = sum(1 for _, d in plan if d < 0), sum(1 for _, d in plan if d > 0)
+    L = ["", f"# 映像を音声に合わせる（録画の記録から。音声は変えない）：{cut} コマ抜く・{add} コマ足す",
+         "# コマ番号は、取り込んだままの番号（後ろのコマから順に行う）"]
+    for f, d in sorted(plan, reverse=True):
+        L.append(f"{prefix}{'DeleteFrame' if d < 0 else 'DuplicateFrame'}({f})".ljust(len(prefix) + 24)
+                 + f"# {fmt_clock(f / fps)}")
+    return L + [""]
+
+
 def kept_frames(cuts, nframes):
     cuts = normalize_cuts(cuts or [])
     if not cuts:
@@ -1161,6 +1241,11 @@ def build_script(path, o, cuts=None, nframes=0):
     if src.startswith("自動"):
         src = "AviSource" if os.path.splitext(path)[1].lower() == ".avi" else "LWLibavVideoSource"
 
+    # 映像を音声に合わせる（オンで、録画の記録があるときだけ。無ければ sync は空で、avs は今までと1文字も変わらない）
+    sync, sync_fps = [], 30000 / 1001
+    if o.get("av_sync"):
+        sync, sync_fps, _ = load_sync_plan(path, nframes)
+
     # SRestoreのあとに AssumeFPS で正確に 24000/1001 にそろえる（長い動画での音ズレ防止）
     qtgmc = ["QTGMC(Preset=\"Slower\", TR2=3)", "SRestore(frate=24000.0/1001)",
              "AssumeFPS(24000, 1001)"]
@@ -1174,24 +1259,39 @@ def build_script(path, o, cuts=None, nframes=0):
               "    return c.SRestore(frate=24000.0/1001).AssumeFPS(24000, 1001)"
               ".RequestLinear(rlim=100, clim=100).ChangeFPS(60000, 1001)",
               "}", "",
-              f"src = {src}(srcfile).ConvertToYV12(interlaced=true).Assume{o['field']}()",
-              'bob = src.QTGMC(Preset="Slower", TR2=3)       # 2倍のコマ数（59.94p）になる',
-              "", "# 残す区間（カット編集）。コマ番号は、取り込んだままのコマ数の2倍で切る",
+              f"src = {src}(srcfile).ConvertToYV12(interlaced=true).Assume{o['field']}()"]
+        if sync:
+            L += sync_lines(sync, sync_fps, "src = src.")[:-1]
+        L += ['bob = src.QTGMC(Preset="Slower", TR2=3)       # 2倍のコマ数（59.94p）になる',
+              "", "# 残す区間（カット編集）。コマ番号は、取り込んだままのコマ数の2倍で切る"
+              + ("（音声に合わせて抜いた・足した分は、読みかえてある）" if sync else ""),
               ]
         names = []
         for i, (s_, e_, f) in enumerate(segs, 1):
             if nframes and e_ >= nframes - 1:
-                t = f"bob.Trim({2 * s_}, 0)"
+                t = f"bob.Trim({2 * sync_map(s_, sync)}, 0)"
             else:
-                t = f"bob.Trim({2 * s_}, {2 * e_ + 1})"
+                t = f"bob.Trim({2 * sync_map(s_, sync)}, {2 * sync_map(e_, sync) + 1})"
             L.append(f"seg{i} = {t}" + (".Anime24()" if f else "") + ("      # 24p化" if f else ""))
             names.append(f"seg{i}")
         L += ["", " ++ ".join(names), ""]
     else:
         L.append(f"{src}(srcfile)")
-        expr = cut_expression(cuts, nframes)
-        if expr:   # 取り込んだままのフレーム番号で切る（インターレース解除の前）
-            L += ["", "# 残す区間（カット編集）", expr, ""]
+        if sync:
+            L += sync_lines(sync, sync_fps)[:-1]
+            # カットのコマ番号を、抜いた・足したあとの番号に読みかえる（指定した絵のままになるように）
+            expr = " ++ ".join(
+                f"Trim({sync_map(s_, sync)}, 0)" if (nframes and e_ >= nframes - 1)
+                else trim_expr(sync_map(s_, sync), sync_map(e_, sync))
+                for s_, e_, _ in normalize_cuts(cuts or []))
+            if expr:
+                L += ["", "# 残す区間（カット編集。コマ番号は、音声に合わせて抜いた・足した分を読みかえてある）", expr, ""]
+            else:
+                L.append("")
+        else:
+            expr = cut_expression(cuts, nframes)
+            if expr:   # 取り込んだままのフレーム番号で切る（インターレース解除の前）
+                L += ["", "# 残す区間（カット編集）", expr, ""]
         if all24:
             L += ["# アニメを24pにする（QTGMC + SRestore）", "ConvertToYV12(interlaced=true)",
                   f"Assume{o['field']}()"] + qtgmc
@@ -5612,6 +5712,18 @@ class App:
                   foreground="#666", justify="left").pack(side="left")
 
         r += 1
+        self.c_sync = ttk.Checkbutton(f2, text="映像を音声に合わせる（試験）", variable=v["av_sync"])
+        self.c_sync.grid(row=r, column=0, sticky="w", padx=8, pady=4)
+        self.sync_note = ttk.Label(f2, text="", foreground="#666", wraplength=390, justify="left")
+        self.sync_note.grid(row=r, column=1, columnspan=2, sticky="w")
+        ToolTip(self.c_sync, "「録画（試験版）」で録った動画用です。録画ファイルの横にある録画の記録（.録画の記録.json）を使って、\n"
+                             "映像と音声が少しずつずれていく分を、映像のコマを抜く・足すことで合わせます。\n"
+                             "音声は変えません。録ったファイルも変えません（avs の中だけで行うので、外せば元に戻ります）。\n"
+                             "コマを抜いた・足した所では、動きが一瞬カクッとすることがあります。\n"
+                             "どこで何コマ調整するかは、右の説明と、作った avs の中に書かれます。\n"
+                             "録画の記録がない動画（ほかのソフトで録ったものなど）では、何もしません。")
+
+        r += 1
         ttk.Checkbutton(f2, text="明るさ補正（Levels）",
                         variable=v["levels"]).grid(row=r, column=0, sticky="w", padx=8, pady=4)
         row = ttk.Frame(f2); row.grid(row=r, column=1, columnspan=2, sticky="w")
@@ -6394,11 +6506,30 @@ class App:
         for wdg in self.cast_widgets:
             wdg.config(state=st(v["cast"].get()))
         self.e_ccd.config(state=st(v["ccd"].get()))
+        self.update_sync_note()
         self.e_w.config(state=st(v["resize"].get()))
         self.e_h.config(state=st(v["resize"].get()))
         folder = v["out_mode"].get() == "folder"
         self.e_out.config(state=st(folder))
         self.b_out.config(state=st(folder))
+
+    def update_sync_note(self):
+        """「映像を音声に合わせる」の横に、選んでいる動画でどう調整するかを出す"""
+        try:
+            path = self.selected_path()
+        except (tk.TclError, AttributeError):
+            return
+        if not path:
+            self.sync_note.config(text="")
+            return
+        info = self.finfo.get(path)
+        plan, fps, why = load_sync_plan(path, info["nframes"] if info else 0)
+        on = bool(self.vars["av_sync"].get())
+        if why:
+            text = why + ("（チェックを入れても、何もしません）" if on else "")
+        else:
+            text = ("この動画では：" if on else "入れると：") + sync_summary(plan, fps)
+        self.sync_note.config(text=text, foreground=WARN_COLOR if (on and why) else "#666")
 
     def selected_path(self):
         sel = self.sel_paths()
