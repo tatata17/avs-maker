@@ -53,7 +53,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.10.1"
+APP_VERSION = "1.11.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2712,6 +2712,455 @@ def real_verdict(st):
     return ok
 
 
+# ---------------------------------------------------------------- 録画（試験版）
+# キャプチャー機器（DirectShow）から、ffmpeg で可逆圧縮の AVI に録る。
+# まだ試験版：アマレコTV で録ったものと、コマ数・音ずれを見比べるためのもの。設定・avs・エンコードには触らない。
+REC_CODECS = [      # (表示名, ffmpeg の引数, 説明)
+    ("Ut Video（可逆・おすすめ）", ["-c:v", "utvideo", "-pix_fmt", "yuv422p"],
+     "可逆圧縮。AviSynth で読むには、Ut Video Codec Suite が入っている必要があります。"),
+    ("HuffYUV（可逆）", ["-c:v", "huffyuv", "-pix_fmt", "yuv422p"],
+     "可逆圧縮。AviSynth で読むには、Huffyuv のコーデックが入っている必要があります。"),
+    ("無圧縮 YUY2（とても大きい）", ["-c:v", "rawvideo", "-pix_fmt", "yuyv422", "-vtag", "YUY2"],
+     "圧縮しません。どの環境でも読めますが、1時間で約 75GB になります。"),
+]
+REC_SIZE = "720x480"
+REC_FPS = "30000/1001"
+REC_RTBUF = "1024M"          # ffmpeg が機器から受け取ったコマをためておく量（アマレコの「書込みバッファ」にあたる）
+
+
+def parse_crossbar(text):
+    """ffmpeg -list_options の出力から、入力端子の一覧 {"video": [(番号, 名前)…], "audio": [(番号, 名前)…]} を取り出す"""
+    pins = {"video": [], "audio": []}
+    for num, name in re.findall(r'Crossbar Input pin (\d+) - "([^"]+)"', text):
+        pins["audio" if "audio" in name.lower() else "video"].append((int(num), name))
+    return pins
+
+
+def crossbar_label(name):
+    low = name.lower()
+    if "composite" in low:
+        return "コンポジット（黄色の端子）"
+    if "s-video" in low or "svideo" in low:
+        return "S端子"
+    return name
+
+
+def build_record_cmd(ffmpeg, video, audio, out_path, codec_args, video_pin=None, audio_pin=None, limit_sec=0):
+    """録画の ffmpeg コマンド。
+    ・機器からは 720x480・29.97fps・YUY2 で受け取る（指定しないと、GV-USB2 は 59.94fps で出してくる）
+    ・-fps_mode cfr：機器の時刻どおりにコマを並べ、足りない所は同じコマを足し（dup）、多い所は捨てる（drop）。
+      アマレコTV の Drop(+) / Drop(-) にあたる
+    ・aresample=async=1：音声の出だしを、映像の時刻に合わせる（機器は音声を少し遅れて出し始める）"""
+    cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "warning", "-progress", "pipe:1", "-nostats",
+           "-f", "dshow", "-rtbufsize", REC_RTBUF,
+           "-video_size", REC_SIZE, "-framerate", REC_FPS, "-pixel_format", "yuyv422"]
+    if video_pin is not None:
+        cmd += ["-crossbar_video_input_pin_number", str(video_pin)]
+    if audio and audio_pin is not None:
+        cmd += ["-crossbar_audio_input_pin_number", str(audio_pin)]
+    cmd += ["-i", f"video={video}" + (f":audio={audio}" if audio else "")]
+    if limit_sec and limit_sec > 0:
+        cmd += ["-t", str(int(limit_sec))]
+    cmd += list(codec_args) + ["-fps_mode", "cfr", "-r", REC_FPS]
+    if audio:
+        cmd += ["-af", "aresample=async=1", "-c:a", "pcm_s16le"]
+    else:
+        cmd += ["-an"]
+    return cmd + [out_path]
+
+
+def probe_recording(ffprobe, path):
+    """録れたファイルの、映像のコマ数・長さと、音声の長さ（ずれを見るため）。分からない所は None"""
+    out = {"frames": None, "vdur": None, "adur": None, "codec": None}
+    try:
+        r = subprocess.run([ffprobe, "-v", "error", "-count_packets", "-show_entries",
+                            "stream=codec_type,codec_name,nb_read_packets,nb_frames,sample_rate,duration",
+                            "-of", "json", path],
+                           capture_output=True, timeout=600, creationflags=NOCONSOLE)
+        for st in json.loads(r.stdout.decode("utf-8", errors="replace") or "{}").get("streams", []):
+            dur = float(st["duration"]) if st.get("duration") not in (None, "N/A") else None
+            if st.get("codec_type") == "video" and out["frames"] is None:
+                out["codec"] = st.get("codec_name")
+                out["vdur"] = dur
+                if str(st.get("nb_read_packets", "")).isdigit():
+                    out["frames"] = int(st["nb_read_packets"])
+            elif st.get("codec_type") == "audio" and out["adur"] is None:
+                # AVI の無圧縮音声は、長さが出ないことがある。そのときは、サンプルの数 ÷ 周波数で出す
+                if dur is None and str(st.get("nb_frames", "")).isdigit() and str(st.get("sample_rate", "")).isdigit():
+                    dur = int(st["nb_frames"]) / int(st["sample_rate"])
+                out["adur"] = dur
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        pass
+    return out
+
+
+class RecordWindow:
+    """録画（試験版）の窓"""
+
+    def __init__(self, app):
+        self.app = app
+        self.win = tk.Toplevel(app.root)
+        self.win.title("録画（試験版）")
+        self.win.geometry("760x640")
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.devices = []            # [(名前, "video" か "audio")]
+        self.pins = {}               # 映像の機器の名前 → 入力端子の一覧
+        self.job = None              # 録画中の情報
+        self.q = queue.Queue()
+        self.last_file = None
+        self.report = ""
+        self.build()
+        self.win.after(200, self.poll)
+        self.win.after(100, self.load_devices)
+
+    def build(self):
+        w = self.win
+        ttk.Label(w, wraplength=720, justify="left", foreground="#b00020", text=(
+            "試験版です。大事なテープを録る前に、短い時間で試して、アマレコTV で録ったものと見比べてください。"
+            "録画中の映像は、この窓には出ません（テレビなどで見てください）。")).pack(anchor="w", padx=10, pady=(10, 4))
+        f = ttk.LabelFrame(w, text="機器と形式")
+        f.pack(fill="x", padx=10, pady=4)
+        f.columnconfigure(1, weight=1)
+        self.v_video, self.v_audio, self.v_pin = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.v_codec = tk.StringVar(value=REC_CODECS[0][0])
+        self.v_dir = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Videos"))
+        self.v_limit = tk.StringVar(value="2")
+        rows = [("映像の機器", "video"), ("音声の機器", "audio"), ("入力端子", "pin"), ("録画の形式", "codec")]
+        self.combos = {}
+        for i, (label, key) in enumerate(rows):
+            ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", padx=8, pady=3)
+            var = {"video": self.v_video, "audio": self.v_audio, "pin": self.v_pin, "codec": self.v_codec}[key]
+            cb = ttk.Combobox(f, textvariable=var, state="readonly")
+            cb.grid(row=i, column=1, sticky="ew", padx=(0, 8), pady=3)
+            self.combos[key] = cb
+        self.combos["codec"]["values"] = [c[0] for c in REC_CODECS]
+        self.combos["video"].bind("<<ComboboxSelected>>", lambda e: self.on_video())
+        self.combos["codec"].bind("<<ComboboxSelected>>", lambda e: self.on_codec())
+        self.codec_note = ttk.Label(f, text=REC_CODECS[0][2], foreground="#666", wraplength=560, justify="left")
+        self.codec_note.grid(row=4, column=1, sticky="w", padx=(0, 8))
+        ttk.Label(f, text="保存するフォルダ").grid(row=5, column=0, sticky="w", padx=8, pady=3)
+        drow = ttk.Frame(f)
+        drow.grid(row=5, column=1, sticky="ew", padx=(0, 8), pady=3)
+        ttk.Entry(drow, textvariable=self.v_dir).pack(side="left", fill="x", expand=True)
+        ttk.Button(drow, text="選ぶ…", command=self.choose_dir).pack(side="left", padx=(4, 0))
+        ttk.Label(f, text="録画する長さ").grid(row=6, column=0, sticky="w", padx=8, pady=3)
+        lrow = ttk.Frame(f)
+        lrow.grid(row=6, column=1, sticky="w", pady=3)
+        ttk.Spinbox(lrow, from_=0, to=600, textvariable=self.v_limit, width=6).pack(side="left")
+        ttk.Label(lrow, text="分（0 なら、止めるまで録り続けます）").pack(side="left", padx=6)
+        brow = ttk.Frame(f)
+        brow.grid(row=7, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 8))
+        self.b_load = ttk.Button(brow, text="機器を読み込み直す", command=self.load_devices)
+        self.b_load.pack(side="left")
+        ttk.Button(brow, text="機器をくわしく調べる…", command=self.app.check_capture_devices).pack(side="left", padx=6)
+
+        f2 = ttk.LabelFrame(w, text="録画")
+        f2.pack(fill="both", expand=True, padx=10, pady=4)
+        r2 = ttk.Frame(f2)
+        r2.pack(fill="x", padx=8, pady=8)
+        self.b_start = ttk.Button(r2, text="● 録画を始める", command=self.start)
+        self.b_start.pack(side="left", ipadx=8, ipady=3)
+        self.b_stop = ttk.Button(r2, text="■ 止める", command=self.stop, state="disabled")
+        self.b_stop.pack(side="left", padx=6, ipadx=8, ipady=3)
+        self.b_add = ttk.Button(r2, text="録れた動画を一覧に追加", command=self.add_to_list, state="disabled")
+        self.b_add.pack(side="left", padx=(12, 0))
+        self.b_copy = ttk.Button(r2, text="結果をコピー", command=self.copy_report, state="disabled")
+        self.b_copy.pack(side="left", padx=6)
+        self.stat = ttk.Label(f2, text="", justify="left", font=("Consolas", 11) if os.name == "nt" else None)
+        self.stat.pack(anchor="w", padx=10)
+        self.msg = ttk.Label(f2, text="", wraplength=700, justify="left")
+        self.msg.pack(anchor="w", padx=10, pady=(6, 8))
+        ToolTip(self.b_start, "選んだ機器から録画を始めます。録画中は、設定を変えられません。")
+        ToolTip(self.b_stop, "録画を止めて、ファイルを閉じます（数秒かかることがあります）。")
+        ToolTip(self.b_copy, "録画の結果（コマ数・足したコマ・捨てたコマ・映像と音声の長さなど）を、貼り付けられる文字にしてコピーします。")
+
+    # ----- 機器
+    def load_devices(self):
+        if self.job:
+            return
+        ff = self.app.tool("ffmpeg")
+        if os.name != "nt" or not ff:
+            self.msg.config(text="録画できるのは Windows だけです。" if os.name != "nt"
+                            else "ffmpeg が見つかりません。メイン画面の「④ エンコード」で ffmpeg.exe を選んでください。")
+            return
+        self.b_load.config(state="disabled")
+        self.msg.config(text="機器を読み込んでいます…")
+
+        def work():
+            listing = _run_dshow(ff, ["-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+            devices = parse_dshow_devices(listing)
+            pins = {}
+            for name, kind in devices:
+                if kind == "video":
+                    pins[name] = parse_crossbar(_run_dshow(ff, ["-list_options", "true", "-f", "dshow", "-i", f"video={name}"]))
+            return devices, pins
+        self.app.run_in_background(work, self.devices_loaded, lambda e: self.msg.config(text=f"機器を読み込めませんでした：{e}"))
+
+    def devices_loaded(self, result):
+        try:
+            self.devices, self.pins = result
+            self.b_load.config(state="normal")
+            videos = [n for n, k in self.devices if k == "video"]
+            audios = [n for n, k in self.devices if k == "audio"]
+            self.combos["video"]["values"] = videos
+            self.combos["audio"]["values"] = ["（音声なし）"] + audios
+            # 入力端子を切り替えられる機器（ビデオキャプチャー）を優先して選ぶ
+            best = next((v for v in videos if self.pins.get(v, {}).get("video")), videos[0] if videos else "")
+            if self.v_video.get() not in videos:
+                self.v_video.set(best)
+            self.on_video()
+            self.msg.config(text="" if videos else "映像の機器が見つかりません。キャプチャー機器をつないで、「機器を読み込み直す」を押してください。")
+        except tk.TclError:
+            pass
+
+    def on_video(self):
+        name = self.v_video.get()
+        pins = self.pins.get(name, {}).get("video", [])
+        labels = ["（変えない）"] + [crossbar_label(n) for _, n in pins]
+        self.combos["pin"]["values"] = labels
+        if self.v_pin.get() not in labels:
+            self.v_pin.set(labels[0])
+        pair = dshow_pair(name, self.devices) if name else None
+        audios = [n for n, k in self.devices if k == "audio"]
+        if self.v_audio.get() not in audios and self.v_audio.get() != "（音声なし）":
+            self.v_audio.set(pair or "（音声なし）")
+
+    def on_codec(self):
+        for name, _, note in REC_CODECS:
+            if name == self.v_codec.get():
+                self.codec_note.config(text=note)
+
+    def choose_dir(self):
+        d = filedialog.askdirectory(parent=self.win, initialdir=self.v_dir.get() or None, title="保存するフォルダ")
+        if d:
+            self.v_dir.set(os.path.normpath(d))
+
+    # ----- 録画
+    def start(self):
+        if self.job:
+            return
+        ff = self.app.tool("ffmpeg")
+        video = self.v_video.get()
+        folder = self.v_dir.get().strip()
+        if not ff or not video:
+            messagebox.showwarning(APP_TITLE, "映像の機器が選ばれていません。", parent=self.win)
+            return
+        if not os.path.isdir(folder):
+            messagebox.showwarning(APP_TITLE, "保存するフォルダがありません。「選ぶ…」で選んでください。", parent=self.win)
+            return
+        try:
+            minutes = float(self.v_limit.get() or 0)
+        except ValueError:
+            minutes = 0
+        audio = self.v_audio.get()
+        audio = None if audio in ("", "（音声なし）") else audio
+        pins = self.pins.get(video, {})
+        vpin = next((num for num, n in pins.get("video", []) if crossbar_label(n) == self.v_pin.get()), None)
+        apin = pins.get("audio", [(None, "")])[0][0] if (vpin is not None and pins.get("audio")) else None
+        codec = next(c for c in REC_CODECS if c[0] == self.v_codec.get())
+        out = os.path.join(folder, time.strftime("録画_%Y%m%d_%H%M%S.avi"))
+        try:
+            free = shutil.disk_usage(folder).free
+        except OSError:
+            free = None
+        if free is not None and free < 5 * 1024 ** 3 and not messagebox.askyesno(
+                APP_TITLE, f"保存先の空きが {free / 1024 ** 3:.1f}GB しかありません。録画を始めますか？", parent=self.win):
+            return
+        if self.app.running and not messagebox.askyesno(
+                APP_TITLE, "エンコード中です。同時に録画すると、コマ落ちしやすくなります。録画を始めますか？", parent=self.win):
+            return
+        cmd = build_record_cmd(ff, video, audio, out, codec[1], vpin, apin, minutes * 60)
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    creationflags=NOCONSOLE)
+        except OSError as e:
+            messagebox.showwarning(APP_TITLE, f"ffmpeg を動かせませんでした。\n\n{e}", parent=self.win)
+            return
+        job = {"proc": proc, "out": out, "cmd": cmd, "t0": time.time(), "prog": {}, "err": [], "overflow": 0,
+               "stopping": False, "codec": codec[0], "video": video, "audio": audio, "pin": self.v_pin.get(),
+               "limit": minutes, "folder": folder}
+        self.job = job
+        q = self.q
+
+        def read_out():
+            cur = {}
+            for raw in proc.stdout:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    cur[k] = v
+                    if k == "progress":
+                        q.put(("prog", job, dict(cur)))
+            proc.wait()
+            q.put(("end", job, proc.returncode))
+
+        def read_err():
+            for raw in proc.stderr:
+                line = raw.decode("utf-8", errors="replace").rstrip()
+                if line:
+                    q.put(("err", job, line))
+        threading.Thread(target=read_out, daemon=True).start()
+        threading.Thread(target=read_err, daemon=True).start()
+        self.last_file, self.report = None, ""
+        self.set_busy(True)
+        self.msg.config(text=f"録画しています：{out}")
+        self.update_stat()
+
+    def set_busy(self, busy):
+        self.b_start.config(state="disabled" if busy else "normal")
+        self.b_stop.config(state="normal" if busy else "disabled")
+        self.b_load.config(state="disabled" if busy else "normal")
+        for cb in self.combos.values():
+            cb.config(state="disabled" if busy else "readonly")
+        if busy:
+            self.b_add.config(state="disabled")
+            self.b_copy.config(state="disabled")
+
+    def stop(self):
+        job = self.job
+        if not job or job["stopping"]:
+            return
+        job["stopping"] = True
+        self.b_stop.config(state="disabled")
+        self.msg.config(text="止めています…（ファイルを閉じています）")
+        try:                                  # q を送ると、ffmpeg がファイルをきちんと閉じてから終わる
+            job["proc"].stdin.write(b"q")
+            job["proc"].stdin.flush()
+        except (OSError, ValueError):
+            pass
+        proc = job["proc"]
+
+        def force():                          # 15 秒たっても終わらなければ、強制的に止める
+            if self.job is job and proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        self.win.after(15000, force)
+
+    def update_stat(self):
+        job = self.job
+        if not job:
+            return
+        p = job["prog"]
+        el = time.time() - job["t0"]
+        try:
+            size = os.path.getsize(job["out"])
+        except OSError:
+            size = 0
+        try:
+            free = shutil.disk_usage(job["folder"]).free
+        except OSError:
+            free = None
+        rate = size / el / 1024 ** 2 if el > 1 else 0.0
+        left = f"（この調子で あと 約 {fmt_dur(free / (size / el))}）" if free and size and el > 5 else ""
+        def num(key, default="-"):
+            return p.get(key, default)
+        lines = [
+            f"録画時間      {fmt_dur(el)}" + (f" ／ {job['limit']:g} 分で止まります" if job["limit"] else ""),
+            f"ファイル      {size / 1024 ** 2:,.1f} MB（毎秒 {rate:.1f} MB）",
+            f"コマ          {num('frame')}（毎秒 {num('fps')} コマ）",
+            f"足したコマ    {num('dup_frames', '0')}  ← アマレコの Drop (+)",
+            f"捨てたコマ    {num('drop_frames', '0')}  ← アマレコの Drop (-)",
+            f"バッファ警告  {job['overflow']} 回" + ("  ※機器から来るコマを受け止めきれていません" if job["overflow"] else ""),
+            f"処理の速さ    {num('speed')}",
+            "ディスクの空き " + (f"{free / 1024 ** 3:,.1f} GB {left}" if free is not None else "-"),
+        ]
+        try:
+            self.stat.config(text="\n".join(lines))
+        except tk.TclError:
+            pass
+
+    def poll(self):
+        try:
+            while True:
+                kind, job, data = self.q.get_nowait()
+                if job is not self.job:
+                    continue
+                if kind == "prog":
+                    job["prog"] = data
+                elif kind == "err":
+                    job["err"].append(data)
+                    del job["err"][:-200]
+                    if "real-time buffer" in data:
+                        job["overflow"] += 1
+                elif kind == "end":
+                    self.finish(job, data)
+        except queue.Empty:
+            pass
+        try:
+            if self.job:
+                self.update_stat()
+            self.win.after(300, self.poll)
+        except tk.TclError:
+            pass
+
+    def finish(self, job, code):
+        self.update_stat()
+        self.job = None
+        self.set_busy(False)
+        el = time.time() - job["t0"]
+        ok = os.path.isfile(job["out"]) and os.path.getsize(job["out"]) > 100_000
+        p = job["prog"]
+        lines = [f"avs-maker v{APP_VERSION} ／ 録画（試験版）の結果",
+                 f"映像の機器: {job['video']} ／ 入力端子: {job['pin']}",
+                 f"音声の機器: {job['audio'] or '（なし）'}",
+                 f"形式: {job['codec']}",
+                 f"録画した時間（時計）: {el:.1f} 秒 ／ ffmpeg の終わり方: {code}" + ("（止めるボタン）" if job["stopping"] else ""),
+                 f"ffmpeg の数え方: コマ {p.get('frame', '-')}・足したコマ {p.get('dup_frames', '0')}・"
+                 f"捨てたコマ {p.get('drop_frames', '0')}・バッファ警告 {job['overflow']} 回"]
+        if ok:
+            self.last_file = job["out"]
+            size = os.path.getsize(job["out"])
+            lines.append(f"ファイル: {os.path.basename(job['out'])}（{size / 1024 ** 2:,.1f} MB・毎秒 {size / max(el, 1) / 1024 ** 2:.1f} MB）")
+            fp = find_tool("ffprobe", self.app.vars["ffmpeg"].get()) or self.app.tool("ffprobe")
+            if fp:
+                info = probe_recording(fp, job["out"])
+                if info["frames"] is not None:
+                    lines.append(f"映像: {info['frames']:,} コマ（29.97fps なら {info['frames'] * 1001 / 30000:.3f} 秒）・形式 {info['codec']}")
+                if info["vdur"] is not None and info["adur"] is not None:
+                    lines.append(f"長さ: 映像 {info['vdur']:.3f} 秒 ／ 音声 {info['adur']:.3f} 秒 ／ 差（音声 − 映像） {info['adur'] - info['vdur']:+.3f} 秒")
+        else:
+            lines.append("ファイルができませんでした（または、小さすぎます）。")
+        lines.append("")
+        lines.append("ffmpeg のコマンド: " + " ".join(f'"{c}"' if (" " in c or "," in c) else c for c in job["cmd"]))
+        if job["err"]:
+            lines += ["", "ffmpeg からの知らせ（最後の 30 行）:"] + job["err"][-30:]
+        self.report = "\n".join(lines) + "\n"
+        try:
+            self.b_copy.config(state="normal")
+            self.b_add.config(state="normal" if ok else "disabled")
+            self.msg.config(foreground="" if ok else "#b00020", text=(
+                f"録画が終わりました：{job['out']}\n「結果をコピー」で、コマ数や音声との長さの差を貼り付けられます。" if ok else
+                "録画できませんでした。「結果をコピー」を押して、内容を貼り付けてください。\n" + "\n".join(job["err"][-3:])))
+        except tk.TclError:
+            pass
+
+    def copy_report(self):
+        if self.report:
+            self.app.root.clipboard_clear()
+            self.app.root.clipboard_append(self.report)
+            self.msg.config(text="結果をコピーしました。")
+
+    def add_to_list(self):
+        if self.last_file and os.path.isfile(self.last_file):
+            self.app.add_files([self.last_file])
+            self.msg.config(text=f"一覧に追加しました：{self.last_file}")
+
+    def close(self):
+        if self.job:
+            if not messagebox.askyesno(APP_TITLE, "録画中です。録画を止めて、この窓を閉じますか？", parent=self.win):
+                return
+            self.stop()
+            proc = self.job["proc"]
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        self.app.recorder = None
+        self.win.destroy()
+
+
 class AssistWindow:
     """別ウインドウ：覚えた場面を大きく表示して、白飛び・黒潰れの判定、おすすめの明るさ、肌の色を見る"""
 
@@ -4508,11 +4957,11 @@ class App:
         self.b_update = ttk.Button(brow, text="更新を確認", command=self.check_update)
         self.b_update.pack(side="left", padx=(8, 4))
         ttk.Button(brow, text="使い方", command=self.open_help).pack(side="left", padx=(0, 4))
-        self.b_dshow = ttk.Button(brow, text="キャプチャー機器を調べる", command=self.check_capture_devices)
+        self.b_dshow = ttk.Button(brow, text="録画（試験版）…", command=self.open_recorder)
         self.b_dshow.pack(side="left", padx=(0, 8))
-        ToolTip(self.b_dshow, "パソコンにつないだキャプチャー機器（ビデオデッキをつなぐ機器など）を、ffmpeg が読めるかどうか調べます。\n"
-                              "機器の一覧と、対応している大きさ・コマ数・形式を表示するだけで、録画はしません。\n"
-                              "設定・avs・エンコードには影響しません。機器をつないでから押してください。")
+        ToolTip(self.b_dshow, "キャプチャー機器（ビデオデッキをつなぐ機器など）から録画する窓を開きます。\n"
+                              "まだ試験版です。短い時間で試して、今お使いの録画ソフトの結果と見比べてください。\n"
+                              "設定・avs・エンコードには影響しません。")
         self.ver_label = ttk.Label(brow, text=f"v{APP_VERSION}", foreground="#888")
         self.ver_label.pack(side="left")
         self.b_enc = ttk.Button(brow, text="avsを作成してエンコード",
@@ -5857,6 +6306,15 @@ class App:
         if self.assistant is not None:
             self.assistant.stop_scan()
             self.assistant.stop_real()
+        rec = getattr(self, "recorder", None)
+        if rec is not None and rec.job:
+            if not messagebox.askyesno(APP_TITLE, "録画中です。録画を止めて終了しますか？"):
+                return
+            rec.stop()
+            try:
+                rec.job["proc"].wait(timeout=15)
+            except (subprocess.TimeoutExpired, TypeError, KeyError):
+                pass
         self.save_settings()
         self.root.destroy()
 
@@ -5867,6 +6325,15 @@ class App:
             webbrowser.open(HELP_PAGE)
         except Exception:
             messagebox.showinfo(APP_TITLE, f"ブラウザを開けませんでした。次のページを開いてください。\n{HELP_PAGE}")
+
+    def open_recorder(self):
+        if getattr(self, "recorder", None) is not None:
+            try:
+                self.recorder.win.lift()
+                return
+            except tk.TclError:
+                self.recorder = None
+        self.recorder = RecordWindow(self)
 
     def check_capture_devices(self):
         """キャプチャー機器を ffmpeg が読めるか調べて、結果を別の窓に表示する（調べるだけ。録画はしない）"""
