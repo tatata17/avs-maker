@@ -53,7 +53,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.9.2"
+APP_VERSION = "1.10.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2192,6 +2192,68 @@ def suggest_hue(means, o):
         if best is None or d < best[2] - 1e-6 or (abs(d - best[2]) < 1e-6 and abs(h) < abs(best[0])):
             best = (h, v, d)
     return best[0], best[1]
+
+
+# ---------------------------------------------------------------- キャプチャー機器を調べる（録画機能の下調べ）
+# ffmpeg が、パソコンにつないだキャプチャー機器（DirectShow）を読めるかどうかと、対応している形式を調べて文字にする。
+# 調べるだけで、録画はしない。設定・avs・エンコードには触らない。
+def _run_dshow(ffmpeg, args, timeout=25):
+    """ffmpeg を動かして、出てきた文字を返す（機器の一覧や形式は、エラー出力のほうに出る）"""
+    try:
+        r = subprocess.run([ffmpeg, "-hide_banner", "-nostdin"] + args, capture_output=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL, creationflags=NOCONSOLE)
+    except subprocess.TimeoutExpired:
+        return f"（{timeout} 秒たっても返事がなかったので、止めました）"
+    except OSError as e:
+        return f"（ffmpeg を動かせませんでした：{e}）"
+    return (r.stderr or b"").decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def parse_dshow_devices(text):
+    """ffmpeg -list_devices の出力から、[(機器の名前, "video" か "audio"), …] を取り出す。
+    ffmpeg の版によって書き方が2通りある（名前の後ろに (video) と付く／見出しの下に名前が並ぶ）"""
+    out, section = [], None
+    for line in text.splitlines():
+        body = re.sub(r"^\[[^\]]*\]\s*", "", line).strip()
+        if "DirectShow video devices" in body:
+            section = "video"
+            continue
+        if "DirectShow audio devices" in body:
+            section = "audio"
+            continue
+        if body.startswith("Alternative name"):
+            continue
+        m = re.match(r'^"(.+)"(?:\s*\((video|audio|none)\))?\s*$', body)
+        if not m:
+            continue
+        kind = m.group(2) or section
+        if kind in ("video", "audio") and (m.group(1), kind) not in out:
+            out.append((m.group(1), kind))
+    return out
+
+
+def dshow_report(ffmpeg):
+    """キャプチャー機器の一覧と、機器ごとの対応形式をまとめた文字（そのままチャットに貼れる形）"""
+    lines = [f"avs-maker v{APP_VERSION} ／ キャプチャー機器の調査", f"ffmpeg: {ffmpeg}", ""]
+    ver = _run_dshow(ffmpeg, ["-version"])
+    try:
+        r = subprocess.run([ffmpeg, "-hide_banner", "-version"], capture_output=True, timeout=15,
+                           stdin=subprocess.DEVNULL, creationflags=NOCONSOLE)
+        ver = (r.stdout or b"").decode("utf-8", errors="replace").splitlines()[0]
+    except (OSError, subprocess.TimeoutExpired, IndexError):
+        ver = ver.strip().splitlines()[0] if ver.strip() else "（版が分かりません）"
+    lines += [ver, "", "===== 機器の一覧 ====="]
+    listing = _run_dshow(ffmpeg, ["-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+    lines.append(listing.strip() or "（何も出ませんでした）")
+    devices = parse_dshow_devices(listing)
+    if not devices:
+        lines += ["", "機器が1つも見つかりませんでした。キャプチャー機器をつないでから、もう一度調べてください。",
+                  "（この ffmpeg が DirectShow に対応していない場合も、ここに何も出ません）"]
+    for name, kind in devices:
+        lines += ["", f"===== {'映像' if kind == 'video' else '音声'}：{name} ====="]
+        lines.append(_run_dshow(ffmpeg, ["-list_options", "true", "-f", "dshow", "-i", f"{kind}={name}"]).strip()
+                     or "（何も出ませんでした）")
+    return "\n".join(lines) + "\n", devices
 
 
 # ---------------------------------------------------------------- 動画全体を調べる（判定に向いた場面を自動で選ぶ）
@@ -4410,7 +4472,12 @@ class App:
         self.b_cancel.pack(side="left")
         self.b_update = ttk.Button(brow, text="更新を確認", command=self.check_update)
         self.b_update.pack(side="left", padx=(8, 4))
-        ttk.Button(brow, text="使い方", command=self.open_help).pack(side="left", padx=(0, 8))
+        ttk.Button(brow, text="使い方", command=self.open_help).pack(side="left", padx=(0, 4))
+        self.b_dshow = ttk.Button(brow, text="キャプチャー機器を調べる", command=self.check_capture_devices)
+        self.b_dshow.pack(side="left", padx=(0, 8))
+        ToolTip(self.b_dshow, "パソコンにつないだキャプチャー機器（ビデオデッキをつなぐ機器など）を、ffmpeg が読めるかどうか調べます。\n"
+                              "機器の一覧と、対応している大きさ・コマ数・形式を表示するだけで、録画はしません。\n"
+                              "設定・avs・エンコードには影響しません。機器をつないでから押してください。")
         self.ver_label = ttk.Label(brow, text=f"v{APP_VERSION}", foreground="#888")
         self.ver_label.pack(side="left")
         self.b_enc = ttk.Button(brow, text="avsを作成してエンコード",
@@ -5765,6 +5832,61 @@ class App:
             webbrowser.open(HELP_PAGE)
         except Exception:
             messagebox.showinfo(APP_TITLE, f"ブラウザを開けませんでした。次のページを開いてください。\n{HELP_PAGE}")
+
+    def check_capture_devices(self):
+        """キャプチャー機器を ffmpeg が読めるか調べて、結果を別の窓に表示する（調べるだけ。録画はしない）"""
+        if os.name != "nt":
+            messagebox.showinfo(APP_TITLE, "キャプチャー機器を調べられるのは、Windows だけです。")
+            return
+        ff = self.tool("ffmpeg")
+        if not ff:
+            messagebox.showwarning(APP_TITLE, "ffmpeg が見つかりません。「④ エンコード」で ffmpeg.exe を選んでください。")
+            return
+        self.b_dshow.config(state="disabled")
+        self.status.config(text="キャプチャー機器を調べています…（機器が多いと、少し時間がかかります）")
+
+        def done(result):
+            self.b_dshow.config(state="normal")
+            text, devices = result
+            nv = sum(1 for _, k in devices if k == "video")
+            na = sum(1 for _, k in devices if k == "audio")
+            self.status.config(text=f"キャプチャー機器を調べました（映像 {nv}・音声 {na}）")
+            self.show_text_window("キャプチャー機器の調査結果",
+                                  f"映像の機器が {nv}、音声の機器が {na} 見つかりました。"
+                                  "下の文字を「すべてコピー」して、そのまま貼り付けてください。", text)
+
+        def failed(e):
+            self.b_dshow.config(state="normal")
+            self.status.config(text="")
+            messagebox.showwarning(APP_TITLE, f"キャプチャー機器を調べられませんでした。\n\n{e}")
+        self.run_in_background(lambda: dshow_report(ff), done, failed)
+
+    def show_text_window(self, title, head, text):
+        """長い文字を、コピーできる形で別の窓に表示する"""
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.geometry("860x600")
+        ttk.Label(win, text=head, wraplength=820, justify="left").pack(anchor="w", padx=10, pady=(10, 6))
+        brow = ttk.Frame(win)
+        brow.pack(side="bottom", fill="x", padx=10, pady=10)
+        box = ttk.Frame(win)
+        box.pack(fill="both", expand=True, padx=10)
+        sb = ttk.Scrollbar(box, orient="vertical")
+        t = tk.Text(box, wrap="none", yscrollcommand=sb.set, font=("Consolas", 10))
+        sb.config(command=t.yview)
+        sb.pack(side="right", fill="y")
+        t.pack(side="left", fill="both", expand=True)
+        t.insert("1.0", text)
+        t.config(state="disabled")
+        note = ttk.Label(brow, text="", foreground="#666")
+
+        def copy_all():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            note.config(text="コピーしました")
+        ttk.Button(brow, text="すべてコピー", command=copy_all).pack(side="left")
+        note.pack(side="left", padx=8)
+        ttk.Button(brow, text="閉じる", command=win.destroy).pack(side="right")
 
     def run_in_background(self, work, on_ok, on_error):
         """時間のかかる work() を別スレッドで動かし、終わったら画面側のスレッドで on_ok(結果) か on_error(例外) を呼ぶ。
