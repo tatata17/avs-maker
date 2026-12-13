@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.17.0"
+APP_VERSION = "1.17.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3564,6 +3564,11 @@ class RecordWindow:
         self.b_add.pack(side="left", padx=(12, 0))
         self.b_copy = ttk.Button(r2, text="結果をコピー", command=self.copy_report, state="disabled")
         self.b_copy.pack(side="left", padx=6)
+        self.b_wav = ttk.Button(r2, text="音声だけ取り出す…", command=self.extract_wav)
+        self.b_wav.pack(side="left")
+        ToolTip(self.b_wav, "録画した動画から、音声だけを .wav に取り出します（値はそのまま。動画は変えません）。\n"
+                            "音のプツッという雑音が、録れたファイルに入っているのか、聞くときだけのものかを調べるのに使います。\n"
+                            "動画と同じフォルダに「(名前).音声.wav」ができます。")
         self.stat = ttk.Label(f2, text="", justify="left", font=("Consolas", 11) if os.name == "nt" else None)
         self.stat.pack(anchor="w", padx=10)
         self.msg = ttk.Label(f2, text="", wraplength=600, justify="left")
@@ -4648,6 +4653,35 @@ class RecordWindow:
                     f.writelines(f"{t:.6f},{n}\n" for t, n in ck.rows)
         except OSError:
             pass
+
+    def extract_wav(self):
+        """録画した動画から、音声だけを .wav に取り出す（調べるため。値はそのまま写す）"""
+        ff = self.app.tool("ffmpeg")
+        if not ff:
+            return
+        start = self.last_file if (self.last_file and os.path.isfile(self.last_file)) else None
+        path = filedialog.askopenfilename(parent=self.win, title="音声を取り出す動画を選ぶ",
+                                          initialdir=os.path.dirname(start) if start else self.v_dir.get(),
+                                          initialfile=os.path.basename(start) if start else "",
+                                          filetypes=[("録画した動画", "*.avi"), ("すべて", "*.*")])
+        if not path:
+            return
+        out = os.path.splitext(path)[0] + ".音声.wav"
+        self.msg.config(foreground="", text="音声を取り出しています…")
+
+        def work():
+            r = subprocess.run([ff, "-hide_banner", "-y", "-loglevel", "error", "-nostdin", "-i", path, "-vn", "-map", "0:a:0",
+                                "-c:a", "copy", out], capture_output=True, timeout=1800, creationflags=NOCONSOLE)
+            if r.returncode != 0 or not os.path.isfile(out):
+                raise RuntimeError(r.stderr.decode("utf-8", errors="replace")[-300:] or "取り出せませんでした")
+            return out
+
+        def done(o):
+            try:
+                self.msg.config(foreground="", text=f"音声を取り出しました：{o}（{os.path.getsize(o) / 1024 ** 2:,.0f} MB）")
+            except (tk.TclError, OSError):
+                pass
+        self.app.run_in_background(work, done, lambda e: self.msg.config(foreground="#b00020", text=f"音声を取り出せませんでした：{e}"))
 
     def copy_report(self):
         if self.report:
