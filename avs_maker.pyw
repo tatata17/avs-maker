@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.16.1"
+APP_VERSION = "1.17.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2943,6 +2943,314 @@ def build_record_cmd(ffmpeg, video, audio, out_path, codec_args, video_pin=None,
     return cmd
 
 
+# ----- つなぎっぱなしで録る（v1.17.0 から）
+# 今までは「映像だけ出す ffmpeg」と「録画する ffmpeg」が別で、切り替えのたびに機器を開き直していた（1〜2 秒の間があく）。
+# つなぎっぱなしでは、機器につなぐ ffmpeg を1本だけ動かし続け、録画中だけ、そこから受け取った映像と音声を、
+# ファイルに書く2本目の ffmpeg に渡す。録画ボタンを押したコマから録れて、プレビューも途切れない。
+class LiveFeed:
+    """機器につなぎっぱなしの ffmpeg から、無圧縮の映像と音声を受け取り続け、録画中だけ、ファイルに書く ffmpeg へ渡す。
+    ・映像：1コマ FRAME バイト。届いた順に 0, 1, 2… と番号を付ける（コマの足し引きは、つないでいる ffmpeg が済ませている）
+    ・音声：48000Hz・2ch・16bit。届いた順にサンプルの番号を付ける。頭の無音は、つないでいる ffmpeg が入れてあるので、
+      「サンプルの番号 ÷ 48000」が、映像の「コマ番号 ÷ コマ数」と同じ時刻になる
+    ・録画の開始と終了は、番号で切り出すだけ。音声の値は1つも変えない"""
+    FRAME = 720 * 480 * 2
+    RATE = 48000
+    FPS = 30000 / 1001
+    RING_SEC = 4                     # 音声は、少し前の分までとっておく（録画の始まりを、音声を遅らせる分だけ前から取るため）
+    VQ_MAX = 300                     # ファイルに書く側が遅れたとき、ためておけるコマ数（約 10 秒・約 200MB）。
+                                     # これを超えたら、機器側やプレビューを止めずに、録画のほうをそこで終える（はっきり知らせる）
+
+    def __init__(self):
+        self.vlock = threading.Lock()
+        self.alock = threading.Lock()
+        self.vframes = 0             # これまでに届いた映像のコマ数
+        self.asamples = 0            # これまでに届いた音声のサンプル数
+        self.ring = []               # [(始まりのサンプル番号, bytes)…]
+        self.rec = None              # 録画中の受け渡し先
+        self.alive = True
+        self.vsrv = self._server()
+        self.asrv = self._server()
+
+    @staticmethod
+    def _server():
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        srv.settimeout(30)
+        return srv
+
+    @property
+    def vport(self):
+        return self.vsrv.getsockname()[1]
+
+    @property
+    def aport(self):
+        return self.asrv.getsockname()[1]
+
+    def start(self, audio=True):
+        threading.Thread(target=self._read_video, daemon=True).start()
+        if audio:
+            threading.Thread(target=self._read_audio, daemon=True).start()
+        else:
+            self.asrv.close()
+
+    def close(self):
+        self.alive = False
+        for srv in (self.vsrv, self.asrv):
+            try:
+                srv.close()
+            except OSError:
+                pass
+
+    # ----- 受け取り
+    def _read_video(self):
+        conn = None
+        try:
+            conn, _ = self.vsrv.accept()
+            self.vsrv.close()
+            conn.settimeout(None)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * self.FRAME)
+            while True:
+                buf = bytearray(self.FRAME)
+                view, got = memoryview(buf), 0
+                while got < self.FRAME:
+                    n = conn.recv_into(view[got:], self.FRAME - got)
+                    if not n:
+                        raise EOFError
+                    got += n
+                with self.vlock:
+                    idx = self.vframes
+                    self.vframes += 1
+                    r = self.rec
+                    if r is not None and r["M"] is None and idx >= r["N"]:
+                        if r["vq"].qsize() >= self.VQ_MAX:
+                            # 書く側が追いつかない：ここで待つと、機器側とプレビューまで止まる。待たずに、録画をこのコマの手前で終える
+                            r["M"] = idx
+                            r["overflow"] = True
+                            r["vq"].put(None)
+                            continue
+                        r["vq"].put(buf)
+                        r["vsent"] += 1
+                        r["vmax"] = max(r["vmax"], r["vq"].qsize())
+                        if r["limit"] and r["vsent"] >= r["limit"]:      # 指定した長さになった：ちょうどそのコマで終える
+                            r["M"] = idx + 1
+                            r["auto"] = True
+                            r["vq"].put(None)
+        except (OSError, EOFError):
+            pass
+        finally:
+            self.alive = False
+            with self.vlock:                         # 機器との接続が切れた：録画中なら、そこまでのファイルを閉じさせる
+                r = self.rec
+                if r is not None and r["M"] is None:
+                    r["M"] = self.vframes
+                    r["lost"] = True
+                    r["vq"].put(None)
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _pump_audio(self, r):
+        """とってある音声のうち、録画に入れる分を渡す。alock を持った状態で呼ぶ。
+        映像が届いた所までしか渡さない（音声だけ先に進めない）ので、終わりは映像とぴったりそろう"""
+        if r["adone"]:
+            return
+        got = r["M"] if r["M"] is not None else self.vframes         # 録画に入った（入る）映像は、ここまで
+        limit = r["E"] if r["E"] is not None else r["S"] + int((got - r["N"]) / self.FPS * self.RATE)
+        if limit > r["apos"]:
+            for a0, data in self.ring:
+                a1 = a0 + len(data) // 4
+                if a1 <= r["apos"]:
+                    continue
+                if a0 >= limit:
+                    break
+                lo, hi = max(a0, r["apos"]), min(a1, limit)
+                r["aq"].put(bytes(data[(lo - a0) * 4:(hi - a0) * 4]))
+                r["asent"] += hi - lo
+                r["apos"] = hi
+        if r["E"] is not None and r["apos"] >= r["E"]:
+            r["adone"] = True
+            r["aq"].put(None)
+
+    def _read_audio(self):
+        conn = None
+        try:
+            conn, _ = self.asrv.accept()
+            self.asrv.close()
+            conn.settimeout(None)
+            rest = b""
+            while True:
+                data = conn.recv(65536)
+                if not data:
+                    break
+                data = rest + data
+                n = len(data) // 4 * 4
+                rest, data = data[n:], data[:n]
+                if not n:
+                    continue
+                with self.alock:
+                    a0 = self.asamples
+                    self.asamples += n // 4
+                    self.ring.append((a0, data))
+                    r = self.rec
+                    if r is not None and r["audio"] and not r["adone"]:
+                        self._pump_audio(r)
+                        keep = min(r["apos"], self.asamples - self.RING_SEC * self.RATE)   # まだ渡していない分は捨てない
+                    else:
+                        keep = self.asamples - self.RING_SEC * self.RATE
+                    while self.ring and self.ring[0][0] + len(self.ring[0][1]) // 4 < keep:
+                        self.ring.pop(0)
+        except OSError:
+            pass
+        finally:
+            with self.alock:
+                r = self.rec
+                if r is not None and r["audio"] and not r["adone"]:
+                    r["adone"] = True
+                    r["aq"].put(None)
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    # ----- 録画の開始と終了（番号で切り出すだけ）
+    def begin(self, audio=True, delay_ms=0, drift=0.0, limit_frames=0):
+        """今からのコマを、録画に入れ始める。戻り値は、受け渡しの情報。
+        delay_ms：音声を遅らせる量（プラスなら、その分だけ前の音声から入れる＝音声が遅れる）
+        drift：今の時点の、機器の時刻と音声の量のずれ（秒）。つないでからたまった分を、切り出す位置で合わせる"""
+        r = {"N": None, "M": None, "S": None, "E": None, "audio": bool(audio), "vq": queue.Queue(), "overflow": False,
+             "aq": queue.Queue(), "apos": 0, "vsent": 0, "asent": 0, "vmax": 0, "adone": not audio, "lost": False,
+             "delay": delay_ms, "drift": drift, "pad": 0, "limit": int(limit_frames or 0), "auto": False}
+        with self.vlock:
+            r["N"] = self.vframes
+            if audio:
+                with self.alock:
+                    s = int(round((r["N"] / self.FPS - delay_ms / 1000 - drift) * self.RATE))
+                    r["S"] = s
+                    first = self.ring[0][0] if self.ring else self.asamples
+                    start = max(s, first)                       # とってある分より前は、無音で埋める（つないだ直後だけ起きる）
+                    if start > s:
+                        r["pad"] = start - s
+                        r["aq"].put(bytes(4 * (start - s)))
+                        r["asent"] += start - s
+                    r["apos"] = start
+                    self.rec = r
+                    self._pump_audio(r)
+            else:
+                self.rec = r
+        return r
+
+    def end(self, r):
+        """ここまでのコマで、録画を終える。音声は、同じ時刻まで入れてから閉じる"""
+        with self.vlock:
+            if r["M"] is None:
+                r["M"] = self.vframes
+                r["vq"].put(None)
+        if r["audio"]:
+            with self.alock:
+                if r["E"] is None:
+                    e = r["S"] + int(round((r["M"] - r["N"]) / self.FPS * self.RATE))
+                    r["E"] = max(e, r["apos"])
+                    self._pump_audio(r)
+
+    def detach(self, r):
+        with self.vlock:
+            with self.alock:
+                if self.rec is r:
+                    self.rec = None
+
+
+def live_writers(r, proc, asrv):
+    """受け渡しの列から、ファイルに書く ffmpeg へ流す2本のスレッドを動かす（映像は標準入力、音声はこのパソコン内の通信）。
+    書く側が先に終わってしまったときも、列は空にし続ける（つないでいる ffmpeg を詰まらせないため）"""
+    def video():
+        ok = True
+        while True:
+            buf = r["vq"].get()
+            if buf is None:
+                break
+            if ok:
+                try:
+                    proc.stdin.write(buf)
+                except (OSError, ValueError):
+                    ok = False
+                    r["failed"] = True
+        try:
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    def audio():
+        conn = None
+        try:
+            conn, _ = asrv.accept()
+            conn.settimeout(None)
+        except OSError:
+            r["failed"] = True
+        finally:
+            try:
+                asrv.close()
+            except OSError:
+                pass
+        while True:
+            data = r["aq"].get()
+            if data is None:
+                break
+            if conn is not None:
+                try:
+                    conn.sendall(data)
+                except OSError:
+                    conn = None
+                    r["failed"] = True
+        if conn is not None:
+            try:
+                conn.shutdown(socket.SHUT_WR)
+                conn.close()
+            except OSError:
+                pass
+    threading.Thread(target=video, daemon=True).start()
+    if r["audio"]:
+        threading.Thread(target=audio, daemon=True).start()
+
+
+def build_live_capture_cmd(ffmpeg, video, audio, video_pin=None, audio_pin=None, vport=0, aport=0,
+                           meter_port=None, progress="pipe:2", preview=True):
+    """機器につなぎっぱなしにする ffmpeg のコマンド。
+    出力は順に：①無圧縮の映像（コマの足し引き済み）②音声（頭の無音だけ入れたもの。値は機器のまま）
+    ③プレビュー用の小さい映像 ④音量メーター・音出し用 ⑤音声の時刻を測るための、どこにも書かない出力"""
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "info" if audio else "warning", "-progress", progress, "-nostats"]
+    cmd += record_input_args(video, audio, video_pin, audio_pin)
+    cmd += ["-map", "0:v", "-c:v", "rawvideo", "-pix_fmt", "yuyv422", "-fps_mode", "cfr", "-r", REC_FPS,
+            "-flush_packets", "1", "-f", "rawvideo", f"tcp://127.0.0.1:{vport}"]
+    if audio:
+        cmd += ["-map", "0:a", "-af", record_audio_filter(0), "-c:a", "pcm_s16le",
+                "-flush_packets", "1", "-f", "s16le", f"tcp://127.0.0.1:{aport}"]
+    if preview:
+        cmd += preview_output_args(audio, meter_port)
+    if audio:
+        cmd += ["-map", "0:a", "-af", "ashowinfo", "-c:a", "pcm_s16le", "-f", "null", "-"]
+    return cmd
+
+
+def build_live_writer_cmd(ffmpeg, out_path, codec_args, audio_port=None, progress="pipe:2"):
+    """つなぎっぱなしの ffmpeg から受け取った映像と音声を、圧縮して AVI に書く ffmpeg のコマンド。
+    映像は標準入力から、音声はこのパソコン内の通信から読む。コマは来たまま（足し引きしない）、音声は値をそのまま書く"""
+    cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "warning", "-progress", progress, "-nostats",
+           "-thread_queue_size", "1024", "-f", "rawvideo", "-pixel_format", "yuyv422", "-video_size", REC_SIZE,
+           "-framerate", REC_FPS, "-i", "pipe:0"]
+    if audio_port:
+        cmd += ["-thread_queue_size", "1024", "-f", "s16le", "-ar", "48000", "-ac", "2",
+                "-i", f"tcp://127.0.0.1:{audio_port}"]
+    cmd += ["-map", "0:v"] + (["-map", "1:a"] if audio_port else [])
+    cmd += list(codec_args) + ["-fps_mode", "passthrough"]
+    if audio_port:
+        cmd += ["-c:a", "pcm_s16le"]
+    return cmd + [out_path]
+
+
 class AudioClock:
     """ashowinfo の知らせ（音声のかたまりごとの「時刻」と「サンプルの数」）から、音声の様子を測る。
     ・start：最初のかたまりの時刻（映像の始まりを 0 として、音声が何秒遅れて始まったか）
@@ -2969,6 +3277,9 @@ class AudioClock:
         # 傾き（1秒あたり、どれだけずれていくか）を、全部のかたまりから最小二乗で出すための合計
         self.sx = self.sy = self.sxx = self.sxy = self.syy = 0.0
         self.rows = []           # (時刻, サンプルの数) の一覧。「くわしい記録」を残すときに書き出す（1時間で約7万行）
+        self.keep_rows = True
+        self.tail = []           # いちばん新しいほうのかたまりの、サンプルの数（確かめ算で、届く途中の分を見分けるのに使う）
+        self.last = None         # いちばん新しいかたまり (時刻, 周波数, サンプルの数)
 
     def feed(self, line):
         """ffmpeg の1行を見る。ashowinfo の行なら True（測るのに使ったので、ほかの知らせには混ぜない）"""
@@ -2980,6 +3291,12 @@ class AudioClock:
         t, rate, n = float(m.group(1)), int(m.group(2)), int(m.group(3))
         if rate <= 0 or n <= 0:
             return True
+        self.last = (t, rate, n)
+        self.feed_values(t, rate, n)
+        return True
+
+    def feed_values(self, t, rate, n):
+        """音声のかたまり1つ（時刻・周波数・サンプルの数）を数える"""
         self.rate = rate
         if self.start is None:
             self.start = t
@@ -2993,7 +3310,8 @@ class AudioClock:
         elif n < self.nominal:
             self.short += 1
             self.short_samples += self.nominal - n
-        self.rows.append((t, n))
+        if self.keep_rows:
+            self.rows.append((t, n))
         x = self.samples / rate                  # サンプルの数から数えた時間
         y = (t - self.start) - x                 # 機器の時刻との差
         if (not self.curve or abs(y - self.curve[-1][1]) >= 0.002) and len(self.curve) < 20000:
@@ -3006,7 +3324,8 @@ class AudioClock:
         self.end = t + n / rate
         self.samples += n
         self.count += 1
-        return True
+        self.tail.append(n)
+        del self.tail[:-24]
 
     @property
     def slope(self):
@@ -3047,6 +3366,24 @@ def audio_untouched_check(ck, delay_ms, file_audio_sec):
     head = ck.start + (delay_ms or 0) / 1000
     got = ck.samples / ck.rate
     return head, got, file_audio_sec - (head + got)
+
+
+def live_untouched_check(received, ck):
+    """つなぎっぱなしのときの、無加工の確かめ算。
+    受け取った音声のサンプル数（received）が、「頭の無音 ＋ 機器から届いた分」と合っているか。
+    知らせ（ashowinfo）のほうが少し先に進んでいることがあるので、いちばん新しい何個かのかたまりは、届く途中として認める。
+    戻り値：(頭の無音のサンプル数, 機器から届いたサンプル数, 届く途中のかたまりの数, 合わない分のサンプル数)。合えば最後が 0"""
+    head = max(0, int(round((ck.start or 0.0) * ck.rate)))
+    diff = received - head - ck.samples
+    acc, best = 0, (0, diff)
+    for k in range(len(ck.tail) + 1):
+        if abs(diff + acc) <= 2:
+            return head, ck.samples, k, 0
+        if abs(diff + acc) < abs(best[1]):
+            best = (k, diff + acc)
+        if k < len(ck.tail):
+            acc += ck.tail[-1 - k]
+    return head, ck.samples, best[0], best[1]
 
 
 def fmt_clock(sec):
@@ -3114,6 +3451,7 @@ class RecordWindow:
         self.v_sound_on = True
         self.sound_note = ""
         self.rate_seen = {}          # 形式 → この PC で実際に録ったときの、1秒あたりの大きさ（MB）
+        self.live_broken = False     # つなぎっぱなしでは始まらなかった（この窓を開いている間は、今までの方式を使う）
         self.want_idle = True        # 録画していない間も、機器の映像を出しておくか（窓を開いたら自動で出す。ボタンで止めたら False）
         self.build()
         self.win.after(200, self.poll)
@@ -3142,11 +3480,13 @@ class RecordWindow:
         self.v_sound = tk.BooleanVar(value=True)
         self.v_detail = tk.BooleanVar(value=False)
         self.v_delay = tk.StringVar(value="0")
+        self.v_live = tk.BooleanVar(value=True)
         saved = load_rec_settings()
         try:
             self.v_delay.set(str(max(-REC_DELAY_MAX, min(REC_DELAY_MAX, int(saved.get("audio_delay_ms", 0))))))
         except (TypeError, ValueError):
             pass
+        self.v_live.set(bool(saved.get("live", True)))
         if isinstance(saved.get("folder"), str) and os.path.isdir(saved["folder"]):
             self.v_dir.set(saved["folder"])
         if saved.get("codec") in [c[0] for c in REC_CODECS]:
@@ -3201,6 +3541,13 @@ class RecordWindow:
         ttk.Button(brow, text="機器をくわしく調べる…", command=self.check_devices).pack(side="left", padx=6)
         self.c_detail = ttk.Checkbutton(brow, text="くわしい記録も残す", variable=self.v_detail)
         self.c_detail.pack(side="left", padx=(6, 0))
+        self.c_live = ttk.Checkbutton(brow, text="つなぎっぱなしで録る（試験）", variable=self.v_live, command=self.on_live)
+        self.c_live.pack(side="left", padx=(10, 0))
+        ToolTip(self.c_live, "機器につないだまま、録画を始めたり止めたりします（機器を開き直しません）。\n"
+                             "録画ボタンを押したコマから録れて、録画の前後でプレビューが途切れません。\n"
+                             "音声は、機器から届いたものを切り出すだけで、値は変えません。\n"
+                             "外すと、今までの方式（録画のたびに機器を開き直す。1〜2 秒の間があく）で録ります。\n"
+                             "試験中の機能です。コマ落ち（足したコマ・バッファ警告）が増えるようなら、外してください。")
         ToolTip(self.c_detail, "録画ファイルの横に、機器から届いた音声の「時刻」と「サンプルの数」の一覧（.音声の時刻.csv）も残します。\n"
                                "機器の時刻の付け方や、音声のずれ方を、あとでくわしく調べるためのものです。\n"
                                "1時間で 1〜2MB ほどです。録画するファイルの中身は変わりません。")
@@ -3586,21 +3933,69 @@ class RecordWindow:
                 messagebox.showwarning(APP_TITLE, "映像の機器が選ばれていません。", parent=self.win)
             return
         srv = self.open_meter() if audio else None
-        cmd = build_preview_cmd(ff, video, audio, vpin, apin, srv.getsockname()[1] if srv else None)
-        try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    creationflags=NOCONSOLE)
-        except OSError as e:
-            if not quiet:
-                messagebox.showwarning(APP_TITLE, f"ffmpeg を動かせませんでした。\n\n{e}", parent=self.win)
-            return
-        self.idle = {"proc": proc, "err": [], "kind": "idle"}
+        live = bool(self.v_live.get()) and not self.live_broken
+        if live:
+            # つなぎっぱなし：この ffmpeg が、窓を開いている間ずっと機器につながる。録画は、ここから受け取ったものを書くだけ
+            try:
+                feed = LiveFeed()
+            except OSError:
+                live = False
+        if live:
+            fd, prog_path = tempfile.mkstemp(prefix="avs_maker_live_", suffix=".txt")
+            os.close(fd)
+            fd, log_path = tempfile.mkstemp(prefix="avs_maker_live_", suffix=".log")
+            logf = os.fdopen(fd, "wb")
+            cmd = build_live_capture_cmd(ff, video, audio, vpin, apin, feed.vport, feed.aport,
+                                         srv.getsockname()[1] if srv else None, progress=prog_path)
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logf,
+                                        creationflags=NOCONSOLE)
+            except OSError as e:
+                feed.close()
+                if not quiet:
+                    messagebox.showwarning(APP_TITLE, f"ffmpeg を動かせませんでした。\n\n{e}", parent=self.win)
+                return
+            finally:
+                logf.close()
+            feed.start(audio=bool(audio))
+            clock = AudioClock()
+            clock.keep_rows = False
+            self.idle = {"proc": proc, "err": [], "kind": "idle", "live": True, "feed": feed, "cmd": cmd, "t0": time.time(),
+                         "prog_path": prog_path, "prog_pos": 0, "prog_cur": {}, "prog": {}, "log_path": log_path,
+                         "log_pos": 0, "clock": clock, "overflow": 0, "video": video, "audio": audio,
+                         "pin": self.v_pin.get(), "tap": None}
+        else:
+            cmd = build_preview_cmd(ff, video, audio, vpin, apin, srv.getsockname()[1] if srv else None)
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        creationflags=NOCONSOLE)
+            except OSError as e:
+                if not quiet:
+                    messagebox.showwarning(APP_TITLE, f"ffmpeg を動かせませんでした。\n\n{e}", parent=self.win)
+                return
+            self.idle = {"proc": proc, "err": [], "kind": "idle", "t0": time.time()}
         self.pv_frame = self.pv_shown = None
         if srv is not None:
             self.start_player()
-        self.start_readers(proc, srv, self.idle)
+        self.start_readers(proc, srv, self.idle, read_stderr=not live)
         self.b_idle.config(text="映像を止める")
         self.pv_note.config(text="録画はしていません。機器から来ている映像と音量を表示しています。")
+
+    def on_live(self):
+        """「つなぎっぱなしで録る」を切り替えたら、その方式で映像を出し直す"""
+        self.live_broken = False
+        self.restart_idle()
+
+    @staticmethod
+    def drop_idle_files(idle):
+        """つなぎっぱなしの ffmpeg の後片づけ（受け口を閉じ、一時ファイルを消す）"""
+        if idle.get("live"):
+            idle["feed"].close()
+            for path in (idle["prog_path"], idle["log_path"]):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
     def stop_idle(self, wait=False):
         idle = self.idle
@@ -3613,11 +4008,12 @@ class RecordWindow:
             proc.kill()                      # ファイルを書いていないので、そのまま止めてよい
         except OSError:
             pass
-        if wait:
+        if wait or idle.get("live"):
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 pass
+        self.drop_idle_files(idle)
         try:
             self.b_idle.config(text="映像を出す（録画しない）")
             self.pv_note.config(text="")
@@ -3670,6 +4066,11 @@ class RecordWindow:
             if self.app.running and not messagebox.askyesno(
                     APP_TITLE, "エンコード中です。同時に録画すると、コマ落ちしやすくなります。録画を始めますか？", parent=self.win):
                 return
+        idle = self.idle
+        if idle and idle.get("live") and idle["feed"].alive and not retried and idle["video"] == video \
+                and (idle["audio"] or None) == (audio or None):
+            self.start_live(ff, idle, folder, minutes, codec, delay)
+            return
         if self.idle:                        # 1つの機器を同時に2つは開けないので、確認を止めてから録画を始める
             self.stop_idle(wait=True)
             time.sleep(0.5)
@@ -3724,13 +4125,69 @@ class RecordWindow:
         self.pv_note.config(text="録画中です。" + ("" if preview else "プレビューは出していません。"))
         self.update_stat()
 
+    def start_live(self, ff, idle, folder, minutes, codec, delay):
+        """つなぎっぱなしで録画を始める：機器は開き直さず、今のコマから、ファイルに書く ffmpeg へ渡し始める"""
+        feed, audio = idle["feed"], idle["audio"]
+        self.read_progress(idle)
+        self.read_log(idle)
+        out = os.path.join(folder, time.strftime("録画_%Y%m%d_%H%M%S.avi"))
+        fd, prog_path = tempfile.mkstemp(prefix="avs_maker_rec_", suffix=".txt")
+        os.close(fd)
+        fd, log_path = tempfile.mkstemp(prefix="avs_maker_rec_", suffix=".log")
+        logf = os.fdopen(fd, "wb")
+        try:
+            asrv = LiveFeed._server() if audio else None
+        except OSError:
+            asrv = None
+        cmd = build_live_writer_cmd(ff, out, codec[1], asrv.getsockname()[1] if asrv else None, progress=prog_path)
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=logf,
+                                    creationflags=NOCONSOLE)
+        except OSError as e:
+            messagebox.showwarning(APP_TITLE, f"ffmpeg を動かせませんでした。\n\n{e}", parent=self.win)
+            return
+        finally:
+            logf.close()
+        ck = idle["clock"]
+        drift = (ck.drift or 0.0) if (audio and asrv) else 0.0
+        r = feed.begin(bool(audio and asrv), delay, drift, int(round(minutes * 60 * feed.FPS)) if minutes > 0 else 0)
+        live_writers(r, proc, asrv)
+        ip = idle["prog"]
+
+        def num(key):
+            try:
+                return int(ip.get(key, 0))
+            except ValueError:
+                return 0
+        job = {"proc": proc, "out": out, "cmd": cmd, "t0": time.time(), "prog": {}, "err": [], "overflow": 0,
+               "stopping": False, "codec": codec[0], "video": idle["video"], "audio": audio if asrv else None,
+               "pin": idle["pin"], "limit": minutes, "folder": folder, "preview": False, "retried": False,
+               "prog_path": prog_path, "prog_pos": 0, "prog_cur": {}, "kind": "rec",
+               "log_path": log_path, "log_pos": 0, "clock": AudioClock(), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+               "detail": bool(self.v_detail.get()), "delay": delay, "dup_log": [], "dup_last": (0, 0),
+               "live": True, "r": r, "idle": idle, "base": (num("dup_frames"), num("drop_frames")),
+               "head": ck.start, "drift0": drift, "capture_cmd": idle["cmd"]}
+        idle["tap"] = {"t0": r["N"] / feed.FPS, "clock": job["clock"], "err": job["err"], "job": job}
+        self.job = job
+        q = self.q
+
+        def wait_end():
+            proc.wait()
+            q.put(("end", job, proc.returncode))
+        threading.Thread(target=wait_end, daemon=True).start()
+        self.last_file, self.report = None, ""
+        self.set_busy(True)
+        self.msg.config(foreground="", text=f"録画しています：{out}")
+        self.pv_note.config(text="録画中です。")
+        self.update_stat()
+
     def save_settings(self):
         """録画の窓の設定を、録画用の設定ファイルに残す（本体の設定ファイルには触らない）"""
         try:
             delay = max(-REC_DELAY_MAX, min(REC_DELAY_MAX, int(float(self.v_delay.get() or 0))))
         except (ValueError, tk.TclError):
             delay = 0
-        data = {"audio_delay_ms": delay, "folder": self.v_dir.get().strip(), "codec": self.v_codec.get()}
+        data = {"audio_delay_ms": delay, "live": bool(self.v_live.get()), "folder": self.v_dir.get().strip(), "codec": self.v_codec.get()}
         try:
             with open(REC_SETTINGS_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -3751,11 +4208,21 @@ class RecordWindow:
         job["log_pos"] += cut + 1
         for line in data[:cut].decode("utf-8", errors="replace").replace("\r", "\n").splitlines():
             line = line.rstrip()
-            if not line or job["clock"].feed(line):
+            if not line:
+                continue
+            tap = job.get("tap")                 # つなぎっぱなしで録画中：その録画の分としても数える
+            if job["clock"].feed(line):
+                last = job["clock"].last
+                if tap and last and last[0] >= tap["t0"]:
+                    tap["clock"].feed_values(last[0] - tap["t0"], last[1], last[2])
                 continue
             job["err"].append(line)
+            if tap:
+                tap["err"].append(line)
             if "real-time buffer" in line:
                 job["overflow"] += 1
+                if tap:
+                    tap["job"]["overflow"] += 1
         del job["err"][:-300]
 
     def read_progress(self, job):
@@ -3800,6 +4267,7 @@ class RecordWindow:
         self.b_idle.config(state="disabled" if (busy or not HAS_PREVIEW) else "normal")
         self.c_preview.config(state="disabled" if (busy or not HAS_PREVIEW) else "normal")
         self.c_detail.config(state="disabled" if busy else "normal")
+        self.c_live.config(state="disabled" if busy else "normal")
         self.s_delay.config(state="disabled" if busy else "normal")
         for cb in self.combos.values():
             cb.config(state="disabled" if busy else "readonly")
@@ -3815,6 +4283,18 @@ class RecordWindow:
         self.b_stop.config(state="disabled")
         self.msg.config(text="止めています…（ファイルを閉じています）")
         proc = job["proc"]
+        if job.get("live"):
+            # つなぎっぱなし：ここまでのコマで渡すのをやめる。書く側の ffmpeg は、入力が終わるとファイルを閉じて終わる
+            job["idle"]["feed"].end(job["r"])
+
+            def force_live():
+                if self.job is job and proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            self.win.after(180000, force_live)      # ためてある分を書き終えるのを待つ（遅いディスクでも、数十秒で終わる）
+            return
         try:                                  # q を送ると、ffmpeg がファイルをきちんと閉じてから終わる
             proc.stdin.write(b"q")
             proc.stdin.flush()
@@ -3841,8 +4321,36 @@ class RecordWindow:
         job = self.job
         if not job:
             return
-        self.read_progress(job)
-        self.read_log(job)
+        live = job.get("live")
+        if live:
+            idle, r = job["idle"], job["r"]
+            self.read_progress(idle)
+            self.read_log(idle)
+            ip = idle["prog"]
+
+            def cnt(key, base):
+                try:
+                    return str(max(0, int(ip.get(key, 0)) - base))
+                except ValueError:
+                    return "0"
+            job["prog"] = {"frame": str(r["vsent"]), "fps": ip.get("fps", "-"), "speed": ip.get("speed", "-"),
+                           "dup_frames": cnt("dup_frames", job["base"][0]), "drop_frames": cnt("drop_frames", job["base"][1])}
+            self.note_dup(job)
+            if not job["stopping"]:
+                if r["lost"]:
+                    job["stop_reason"] = "機器との接続が切れたので、そこまでを保存しました"
+                    job["stopping"] = True
+                elif r["overflow"] or r.get("failed"):
+                    job["bad"] = True
+                    job["stop_reason"] = ("ファイルに書くのが追いつかなかったので、そこで録画を止めました" if r["overflow"] else
+                                          "ファイルに書く ffmpeg が途中で止まったので、録画を止めました")
+                    self.stop()
+                elif r["auto"]:
+                    job["stop_reason"] = f"指定した長さ（{job['limit']:g} 分）になったので、止めました"
+                    self.stop()
+        else:
+            self.read_progress(job)
+            self.read_log(job)
         p = job["prog"]
         ck = job["clock"]
         if not job["audio"]:
@@ -3850,7 +4358,7 @@ class RecordWindow:
         elif ck.start is None:
             sync = "（測っています…）"
         else:
-            sync = (f"出だし {ck.start:+.3f} 秒・時刻とのずれ {ck.drift:+.3f} 秒"
+            sync = (("" if live else f"出だし {ck.start:+.3f} 秒・") + f"時刻とのずれ {ck.drift:+.3f} 秒"
                     f"（飛び {ck.gaps} 回・短いかたまり {ck.short} 個）")
         el = time.time() - job["t0"]
         try:
@@ -3881,6 +4389,8 @@ class RecordWindow:
             f"音声          {sync}",
             "ディスクの空き " + (f"{free / 1024 ** 3:,.1f} GB {left}" if free is not None else "-"),
         ]
+        if live:
+            lines.insert(7, f"書き込み待ち  {job['r']['vq'].qsize()} コマ（最大 {job["r"]["vmax"]}。{LiveFeed.VQ_MAX} を超えると、録画を止めます）")
         try:
             self.stat.config(text="\n".join(lines))
         except tk.TclError:
@@ -3896,9 +4406,20 @@ class RecordWindow:
                     elif kind == "end":             # 確認が自分で終わった（機器を開けなかった、など）
                         self.idle = None
                         self.stop_player()
+                        if owner.get("live"):
+                            self.read_log(owner)
+                        self.drop_idle_files(owner)
+                        retry = owner.get("live") and not self.live_broken and time.time() - owner["t0"] < 8 and not self.job
                         try:
                             self.b_idle.config(text="映像を出す（録画しない）")
-                            self.pv_note.config(text="映像を確認できませんでした：" + " / ".join(owner["err"][-2:]))
+                            if retry:
+                                # つなぎっぱなしでは始まらなかった：この窓を開いている間は、今までの方式に切り替える
+                                self.live_broken = True
+                                self.live_err = list(owner["err"][-15:])
+                                self.pv_note.config(text="つなぎっぱなしでは映像が出なかったので、今までの方式で出し直します。")
+                                self.win.after(600, self.auto_idle)
+                            else:
+                                self.pv_note.config(text="映像を確認できませんでした：" + " / ".join(owner["err"][-2:]))
                         except tk.TclError:
                             pass
                     continue
@@ -3921,6 +4442,9 @@ class RecordWindow:
             if self.tick % 20 == 0:
                 if self.job:
                     self.update_stat()
+                elif self.idle and self.idle.get("live"):
+                    self.read_progress(self.idle)
+                    self.read_log(self.idle)
                 note = getattr(self, "sound_note", "")
                 if note and (self.job or self.idle) and note not in self.pv_note.cget("text"):
                     self.pv_note.config(text=(self.pv_note.cget("text") + "\n" + note).strip())
@@ -3935,7 +4459,23 @@ class RecordWindow:
         self.update_stat()
         self.read_log(job)
         self.job = None
-        self.stop_player()
+        live = job.get("live")
+        if live:
+            idle = job["idle"]
+            if job["audio"] and idle["feed"].alive:
+                # 無加工の確かめ算：受け取った数を先に控えてから、知らせを読む（知らせが少し遅れて届くことがあるので、数回見る）
+                with idle["feed"].alock:
+                    job["received"] = idle["feed"].asamples
+                for _ in range(5):
+                    self.read_log(idle)
+                    job["untouched"] = live_untouched_check(job["received"], idle["clock"])
+                    if job["untouched"][3] == 0:
+                        break
+                    time.sleep(0.08)
+            idle["feed"].detach(job["r"])
+            idle["tap"] = None
+        else:
+            self.stop_player()
         for path in (job["prog_path"], job["log_path"]):
             try:
                 os.remove(path)
@@ -3959,7 +4499,8 @@ class RecordWindow:
         lines = [f"avs-maker v{APP_VERSION} ／ 録画（試験版）の結果",
                  f"映像の機器: {job['video']} ／ 入力端子: {job['pin']}",
                  f"音声の機器: {job['audio'] or '（なし）'}",
-                 f"形式: {job['codec']} ／ プレビュー: {'あり' if job['preview'] else 'なし'}"
+                 f"形式: {job['codec']} ／ " + ("録り方: つなぎっぱなし（機器を開き直さずに、録画を始めて終えた）" if live else
+                                                f"プレビュー: {'あり' if job['preview'] else 'なし'}")
                  + ("（プレビュー付きでは始まらなかったので、なしでやり直した）" if job["retried"] else ""),
                  f"録画した時間（時計）: {el:.1f} 秒 ／ ffmpeg の終わり方: {code}"
                  + ((f"（{job['stop_reason']}）" if job.get("stop_reason") else "（止めるボタン）") if job["stopping"] else ""),
@@ -3985,7 +4526,12 @@ class RecordWindow:
                     lines.append(f"長さ: 映像 {info['vdur']:.3f} 秒 ／ 音声 {info['adur']:.3f} 秒 ／ 差（音声 − 映像） {info['adur'] - info['vdur']:+.3f} 秒")
             ck = job["clock"]
             if job["audio"] and ck.start is not None:
-                lines.append(f"音声の出だし: 映像より {ck.start:+.3f} 秒（遅れた分は、無音を入れて合わせてある）")
+                if live:
+                    r = job["r"]
+                    lines.append(f"つないだときの音声の出だし: 映像より {job['head'] or 0:+.3f} 秒 ／ 録画を始めた時点でたまっていたずれ: "
+                                 f"{job['drift0']:+.3f} 秒（その分は、切り出す位置で合わせてある）")
+                else:
+                    lines.append(f"音声の出だし: 映像より {ck.start:+.3f} 秒（遅れた分は、無音を入れて合わせてある）")
                 lines.append(f"機器の時刻と、届いた音声の量のずれ（始めと終わりの差）: {ck.drift:+.3f} 秒"
                              f"（プラス＝時刻のわりに音が足りない。{el / 60:.0f} 分で）")
                 lines.append(f"  内訳: 時刻の飛び {ck.gaps} 回（合計 {ck.gap_total:+.3f} 秒）／ "
@@ -3996,9 +4542,28 @@ class RecordWindow:
                 if ck.slope is not None:
                     lines.append(f"  参考: 全体をならした傾き 1時間あたり {ck.slope * 3600:+.3f} 秒"
                                  "（ずれは一定の速さで進むとは限らないので、目安）")
-                lines.append("音声の保存のしかた: 機器から届いたまま（伸び縮みなし・途中の無音の追加なし。頭の無音で出だしだけ合わせた）。"
-                             "上のずれは、映像と音声のずれとして、ファイルの中にそのまま残る")
-                chk = audio_untouched_check(ck, job.get("delay", 0), info["adur"] if fp else None)
+                lines.append("音声の保存のしかた: 機器から届いたまま（伸び縮みなし・途中の無音の追加なし。"
+                             + ("つないだままの音声から、録画の範囲を切り出しただけ）。" if live else "頭の無音で出だしだけ合わせた）。")
+                             + "上のずれは、映像と音声のずれとして、ファイルの中にそのまま残る")
+                chk = None if live else audio_untouched_check(ck, job.get("delay", 0), info["adur"] if fp else None)
+                if live:
+                    r = job["r"]
+                    vsec, asec = r["vsent"] / LiveFeed.FPS, r["asent"] / LiveFeed.RATE
+                    fa, ff_ = (info["adur"], info["frames"]) if fp else (None, None)
+                    bad = (fa is not None and abs(fa - asec) > 0.0005) or (ff_ is not None and ff_ != r["vsent"]) \
+                        or abs(asec - vsec) > 0.002
+                    lines.append(f"切り出しの確かめ算: 渡した映像 {r['vsent']:,} コマ（{vsec:.3f} 秒）・渡した音声 {r['asent']:,} サンプル（{asec:.3f} 秒）"
+                                 + (f" ／ ファイルの映像 {ff_:,} コマ・音声 {fa:.3f} 秒" if (fa is not None and ff_ is not None) else "")
+                                 + (f" ／ 頭を無音で埋めた {r['pad']} サンプル" if r["pad"] else "")
+                                 + ("  ※数が合いません。この結果を貼って知らせてください" if bad else "（合っています）"))
+                    lines.append(f"書き込み待ちの最大: {r['vmax']} コマ（{LiveFeed.VQ_MAX} を超えると、録画をそこで止めます）"
+                                 + ("  ※超えたので、録画は途中までです" if r["overflow"] else "")
+                                 + ("  ※書く側の ffmpeg が途中で止まりました" if r.get("failed") else ""))
+                    if job.get("untouched"):
+                        head, got, pending, off = job["untouched"]
+                        lines.append(f"無加工の確かめ算: つないでから受け取った音声 {job['received']:,} サンプル ＝ 頭の無音 {head:,} ＋ "
+                                     f"機器から届いた分 {got:,}（うち、届く途中のかたまり {pending} 個）"
+                                     + ("（合っています）" if off == 0 else f"  ※{off:+,} サンプル合いません。この結果を貼って知らせてください"))
                 if chk is not None:
                     head, got, extra = chk
                     lines.append(f"無加工の確かめ算: ファイルの音声 {info['adur']:.3f} 秒 ＝ 頭の無音 {head:.3f} 秒 ＋ 届いた音声 {got:.3f} 秒"
@@ -4010,7 +4575,12 @@ class RecordWindow:
         else:
             lines.append("ファイルができませんでした（または、小さすぎます）。")
         lines.append("")
-        lines.append("ffmpeg のコマンド: " + " ".join(f'"{c}"' if (" " in c or "," in c) else c for c in job["cmd"]))
+        def quote(cmd):
+            return " ".join(f'"{c}"' if (" " in c or "," in c) else c for c in cmd)
+        if live:
+            lines.append("機器につないでいる ffmpeg のコマンド: " + quote(job["capture_cmd"]))
+            lines.append("")
+        lines.append(("ファイルに書く ffmpeg のコマンド: " if live else "ffmpeg のコマンド: ") + quote(job["cmd"]))
         if job["err"]:
             lines += ["", "ffmpeg からの知らせ（最後の 30 行）:"] + job["err"][-30:]
         if job["retried"] and getattr(self, "first_err", None):
@@ -4024,7 +4594,7 @@ class RecordWindow:
             self.b_copy.config(state="normal")
             self.b_add.config(state="normal" if ok else "disabled")
             self.pv_note.config(text="")
-            self.msg.config(foreground="" if ok else "#b00020", text=(
+            self.msg.config(foreground="" if (ok and not job.get("bad")) else "#b00020", text=(
                 (f"{job['stop_reason']}。\n" if job.get("stop_reason") else "")
                 + f"録画が終わりました：{job['out']}\n「結果をコピー」で、コマ数や音声との長さの差を貼り付けられます。"
                 + ("\n※プレビュー付きでは始まらなかったので、プレビューなしで録画しました。" if job["retried"] else "") if ok else
@@ -4059,7 +4629,15 @@ class RecordWindow:
             "audio_delay_ms": job.get("delay", 0), "audio_untouched": True,
             "audio_samples_received": ck.samples, "audio_sample_rate": ck.rate, "audio_sync_curve": ck.curve,
             "dup_drop_log": job.get("dup_log", []), "command": job["cmd"],
+            "live": bool(job.get("live")),
         }
+        if job.get("live"):
+            r = job["r"]
+            data.update({"capture_command": job["capture_cmd"], "live_start_frame": r["N"], "live_frames_sent": r["vsent"],
+                         "live_samples_sent": r["asent"], "live_head_pad_samples": r["pad"],
+                         "live_drift_at_start": round(job["drift0"], 4), "live_queue_max": r["vmax"],
+                         "audio_start": job["head"], "live_overflow": r["overflow"],
+                         "live_received_samples": job.get("received"), "live_untouched": job.get("untouched")})
         try:
             path = os.path.splitext(job["out"])[0] + ".録画の記録.json"
             with open(path, "w", encoding="utf-8") as f:
