@@ -22,6 +22,7 @@ import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -53,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.11.0"
+APP_VERSION = "1.12.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2726,6 +2727,43 @@ REC_CODECS = [      # (表示名, ffmpeg の引数, 説明)
 REC_SIZE = "720x480"
 REC_FPS = "30000/1001"
 REC_RTBUF = "1024M"          # ffmpeg が機器から受け取ったコマをためておく量（アマレコの「書込みバッファ」にあたる）
+REC_PV_W, REC_PV_H = 480, 360    # プレビューの大きさ（4:3）
+REC_PV_FPS = 10                  # プレビューのコマ数（録画そのものは 29.97fps のまま）
+REC_METER_RATE = 8000            # 音量メーター用に送ってもらう音声の周波数（録画の音声は 48000Hz のまま）
+# プレビューと音量メーターは、fifo という仕組みを通して出す：受け取る側（このソフト）が遅れたり止まったりしても、
+# あふれた分を捨てるだけで、録画そのものは止まらない
+REC_FIFO = ["-drop_pkts_on_overflow", "1", "-attempt_recovery", "1", "-recover_any_error", "1"]
+
+
+def record_input_args(video, audio, video_pin=None, audio_pin=None, limit_sec=0):
+    """機器から読むところの引数（録画でも、映像の確認だけでも同じ）"""
+    args = ["-f", "dshow", "-rtbufsize", REC_RTBUF,
+            "-video_size", REC_SIZE, "-framerate", REC_FPS, "-pixel_format", "yuyv422"]
+    if video_pin is not None:
+        args += ["-crossbar_video_input_pin_number", str(video_pin)]
+    if audio and audio_pin is not None:
+        args += ["-crossbar_audio_input_pin_number", str(audio_pin)]
+    if limit_sec and limit_sec > 0:
+        args += ["-t", str(int(limit_sec))]
+    return args + ["-i", f"video={video}" + (f":audio={audio}" if audio else "")]
+
+
+def preview_output_args(audio, meter_port=None):
+    """プレビュー（小さくした映像を標準出力へ）と、音量メーター（小さくした音声をこのソフトへ）の出力"""
+    args = ["-map", "0:v", "-vf", f"fps={REC_PV_FPS},scale={REC_PV_W}:{REC_PV_H}", "-pix_fmt", "rgb24",
+            "-c:v", "rawvideo", "-f", "fifo", "-fifo_format", "rawvideo"] + REC_FIFO + ["-queue_size", "20", "pipe:1"]
+    if audio and meter_port:
+        args += ["-map", "0:a", "-ar", str(REC_METER_RATE), "-c:a", "pcm_s16le",
+                 "-f", "fifo", "-fifo_format", "s16le"] + REC_FIFO + ["-queue_size", "50",
+                 f"tcp://127.0.0.1:{meter_port}"]
+    return args
+
+
+def build_preview_cmd(ffmpeg, video, audio, video_pin=None, audio_pin=None, meter_port=None):
+    """録画せずに、映像と音量だけを見るための ffmpeg コマンド"""
+    return ([ffmpeg, "-hide_banner", "-loglevel", "warning", "-nostats"]
+            + record_input_args(video, audio, video_pin, audio_pin)
+            + preview_output_args(audio, meter_port))
 
 
 def parse_crossbar(text):
@@ -2745,28 +2783,24 @@ def crossbar_label(name):
     return name
 
 
-def build_record_cmd(ffmpeg, video, audio, out_path, codec_args, video_pin=None, audio_pin=None, limit_sec=0):
+def build_record_cmd(ffmpeg, video, audio, out_path, codec_args, video_pin=None, audio_pin=None, limit_sec=0,
+                     progress="pipe:1", preview=False, meter_port=None):
     """録画の ffmpeg コマンド。
     ・機器からは 720x480・29.97fps・YUY2 で受け取る（指定しないと、GV-USB2 は 59.94fps で出してくる）
     ・-fps_mode cfr：機器の時刻どおりにコマを並べ、足りない所は同じコマを足し（dup）、多い所は捨てる（drop）。
       アマレコTV の Drop(+) / Drop(-) にあたる
-    ・aresample=async=1：音声の出だしを、映像の時刻に合わせる（機器は音声を少し遅れて出し始める）"""
-    cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "warning", "-progress", "pipe:1", "-nostats",
-           "-f", "dshow", "-rtbufsize", REC_RTBUF,
-           "-video_size", REC_SIZE, "-framerate", REC_FPS, "-pixel_format", "yuyv422"]
-    if video_pin is not None:
-        cmd += ["-crossbar_video_input_pin_number", str(video_pin)]
-    if audio and audio_pin is not None:
-        cmd += ["-crossbar_audio_input_pin_number", str(audio_pin)]
-    cmd += ["-i", f"video={video}" + (f":audio={audio}" if audio else "")]
-    if limit_sec and limit_sec > 0:
-        cmd += ["-t", str(int(limit_sec))]
+    ・aresample=async=1：音声の出だしを、映像の時刻に合わせる（機器は音声を少し遅れて出し始める）
+    ・preview が True なら、録画のファイルとは別に、プレビューと音量メーター用の出力を足す（録画のファイルの中身は同じ）"""
+    cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "warning", "-progress", progress, "-nostats"]
+    cmd += record_input_args(video, audio, video_pin, audio_pin, limit_sec)
+    cmd += ["-map", "0:v"] + (["-map", "0:a"] if audio else [])
     cmd += list(codec_args) + ["-fps_mode", "cfr", "-r", REC_FPS]
     if audio:
         cmd += ["-af", "aresample=async=1", "-c:a", "pcm_s16le"]
-    else:
-        cmd += ["-an"]
-    return cmd + [out_path]
+    cmd += [out_path]
+    if preview:
+        cmd += preview_output_args(audio, meter_port)
+    return cmd
 
 
 def probe_recording(ffprobe, path):
@@ -2801,30 +2835,45 @@ class RecordWindow:
         self.app = app
         self.win = tk.Toplevel(app.root)
         self.win.title("録画（試験版）")
-        self.win.geometry("760x640")
+        self.win.geometry("1180x700")
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.devices = []            # [(名前, "video" か "audio")]
         self.pins = {}               # 映像の機器の名前 → 入力端子の一覧
         self.job = None              # 録画中の情報
+        self.idle = None             # 録画せずに映像を確認している最中の情報
         self.q = queue.Queue()
         self.last_file = None
         self.report = ""
+        self.pv_frame = None         # いちばん新しいプレビューのコマ（bytes）。別スレッドが入れ、画面側が取り出す
+        self.pv_shown = None
+        self.pv_time = 0.0
+        self.level = [0.0, 0.0]      # 音量（左・右。0〜1）
+        self.level_time = 0.0
+        self.tkimg = None
         self.build()
         self.win.after(200, self.poll)
         self.win.after(100, self.load_devices)
 
     def build(self):
         w = self.win
-        ttk.Label(w, wraplength=720, justify="left", foreground="#b00020", text=(
+        ttk.Label(w, wraplength=1140, justify="left", foreground="#b00020", text=(
             "試験版です。大事なテープを録る前に、短い時間で試して、アマレコTV で録ったものと見比べてください。"
-            "録画中の映像は、この窓には出ません（テレビなどで見てください）。")).pack(anchor="w", padx=10, pady=(10, 4))
-        f = ttk.LabelFrame(w, text="機器と形式")
+        )).pack(anchor="w", padx=10, pady=(10, 4))
+        body = ttk.Frame(w)
+        body.pack(fill="both", expand=True)
+        left = ttk.Frame(body)
+        left.pack(side="left", fill="both", expand=True)
+        right = ttk.Frame(body)
+        right.pack(side="right", fill="y", padx=(0, 10))
+
+        f = ttk.LabelFrame(left, text="機器と形式")
         f.pack(fill="x", padx=10, pady=4)
         f.columnconfigure(1, weight=1)
         self.v_video, self.v_audio, self.v_pin = tk.StringVar(), tk.StringVar(), tk.StringVar()
         self.v_codec = tk.StringVar(value=REC_CODECS[0][0])
         self.v_dir = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Videos"))
         self.v_limit = tk.StringVar(value="2")
+        self.v_preview = tk.BooleanVar(value=HAS_PREVIEW)
         rows = [("映像の機器", "video"), ("音声の機器", "audio"), ("入力端子", "pin"), ("録画の形式", "codec")]
         self.combos = {}
         for i, (label, key) in enumerate(rows):
@@ -2836,7 +2885,7 @@ class RecordWindow:
         self.combos["codec"]["values"] = [c[0] for c in REC_CODECS]
         self.combos["video"].bind("<<ComboboxSelected>>", lambda e: self.on_video())
         self.combos["codec"].bind("<<ComboboxSelected>>", lambda e: self.on_codec())
-        self.codec_note = ttk.Label(f, text=REC_CODECS[0][2], foreground="#666", wraplength=560, justify="left")
+        self.codec_note = ttk.Label(f, text=REC_CODECS[0][2], foreground="#666", wraplength=440, justify="left")
         self.codec_note.grid(row=4, column=1, sticky="w", padx=(0, 8))
         ttk.Label(f, text="保存するフォルダ").grid(row=5, column=0, sticky="w", padx=8, pady=3)
         drow = ttk.Frame(f)
@@ -2854,7 +2903,7 @@ class RecordWindow:
         self.b_load.pack(side="left")
         ttk.Button(brow, text="機器をくわしく調べる…", command=self.app.check_capture_devices).pack(side="left", padx=6)
 
-        f2 = ttk.LabelFrame(w, text="録画")
+        f2 = ttk.LabelFrame(left, text="録画")
         f2.pack(fill="both", expand=True, padx=10, pady=4)
         r2 = ttk.Frame(f2)
         r2.pack(fill="x", padx=8, pady=8)
@@ -2868,15 +2917,41 @@ class RecordWindow:
         self.b_copy.pack(side="left", padx=6)
         self.stat = ttk.Label(f2, text="", justify="left", font=("Consolas", 11) if os.name == "nt" else None)
         self.stat.pack(anchor="w", padx=10)
-        self.msg = ttk.Label(f2, text="", wraplength=700, justify="left")
+        self.msg = ttk.Label(f2, text="", wraplength=600, justify="left")
         self.msg.pack(anchor="w", padx=10, pady=(6, 8))
+
+        f3 = ttk.LabelFrame(right, text="プレビュー（映像と音量）")
+        f3.pack(fill="x", pady=4)
+        self.canvas = tk.Canvas(f3, width=REC_PV_W, height=REC_PV_H, bg="#101010", highlightthickness=0)
+        self.canvas.pack(padx=8, pady=(8, 4))
+        self.meter = tk.Canvas(f3, width=REC_PV_W, height=34, bg="#202020", highlightthickness=0)
+        self.meter.pack(padx=8, pady=(0, 4))
+        prow = ttk.Frame(f3)
+        prow.pack(fill="x", padx=8, pady=(0, 8))
+        self.c_preview = ttk.Checkbutton(prow, text="録画中もプレビューを出す", variable=self.v_preview)
+        self.c_preview.pack(side="left")
+        self.b_idle = ttk.Button(prow, text="映像を確認する（録画しない）", command=self.toggle_idle)
+        self.b_idle.pack(side="right")
+        self.pv_note = ttk.Label(f3, text="", foreground="#666", wraplength=REC_PV_W, justify="left")
+        self.pv_note.pack(anchor="w", padx=8, pady=(0, 8))
+        if not HAS_PREVIEW:
+            self.c_preview.config(state="disabled")
+            self.b_idle.config(state="disabled")
+            self.pv_note.config(text="プレビューには Pillow が必要です（使い方の「必要なもの」を見てください）。")
         ToolTip(self.b_start, "選んだ機器から録画を始めます。録画中は、設定を変えられません。")
         ToolTip(self.b_stop, "録画を止めて、ファイルを閉じます（数秒かかることがあります）。")
         ToolTip(self.b_copy, "録画の結果（コマ数・足したコマ・捨てたコマ・映像と音声の長さなど）を、貼り付けられる文字にしてコピーします。")
+        ToolTip(self.b_idle, "録画せずに、機器から来ている映像と音量だけを表示します。テープの頭出しや、入力端子の確認に使います。\n"
+                             "録画を始めると、確認は自動で止まります（1つの機器を、同時に2つは開けないため）。")
+        ToolTip(self.c_preview, f"録画しながら、小さくした映像（毎秒 {REC_PV_FPS} コマ）と音量メーターを表示します。\n"
+                                "録画するファイルの中身は、プレビューを出しても出さなくても同じです。\n"
+                                "プレビューが遅れても、録画は止まらないようにしてあります。\n"
+                                "コマ落ちが気になるときは、外して試してください。")
+        self.draw_meter()
 
     # ----- 機器
     def load_devices(self):
-        if self.job:
+        if self.job or self.idle:
             return
         ff = self.app.tool("ffmpeg")
         if os.name != "nt" or not ff:
@@ -2935,12 +3010,196 @@ class RecordWindow:
         if d:
             self.v_dir.set(os.path.normpath(d))
 
-    # ----- 録画
-    def start(self):
+    def selection(self):
+        """今選ばれている (映像の機器, 音声の機器か None, 映像の端子の番号, 音声の端子の番号)"""
+        video = self.v_video.get()
+        audio = self.v_audio.get()
+        audio = None if audio in ("", "（音声なし）") else audio
+        pins = self.pins.get(video, {})
+        vpin = next((num for num, n in pins.get("video", []) if crossbar_label(n) == self.v_pin.get()), None)
+        apin = pins["audio"][0][0] if (vpin is not None and pins.get("audio")) else None
+        return video, audio, vpin, apin
+
+    # ----- プレビューと音量メーター（別スレッドで受け取る）
+    def open_meter(self):
+        """音量メーター用の受け口（このパソコンの中だけで使う通信）を開く。開けなければ None"""
+        try:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            srv.settimeout(20)
+            return srv
+        except OSError:
+            return None
+
+    def start_readers(self, proc, srv, owner):
+        """ffmpeg から来るプレビューの映像と音量を、別スレッドで受け取り続ける。
+        受け取る側が止まると ffmpeg の出力が詰まるので、画面の都合に関係なく、来た分はすぐ読み捨てる"""
+        size = REC_PV_W * REC_PV_H * 3
+
+        def read_video():
+            try:
+                while True:
+                    buf = proc.stdout.read(size)
+                    if len(buf) < size:
+                        break
+                    self.pv_frame = buf
+                    self.pv_time = time.time()
+            except (OSError, ValueError):
+                pass
+            try:
+                proc.wait()
+            except OSError:
+                pass
+            self.q.put(("end", owner, proc.returncode))
+
+        def read_audio():
+            import array
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            finally:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+            try:
+                conn.settimeout(None)
+                rest = b""
+                while True:
+                    data = conn.recv(4096)
+                    if not data:
+                        break
+                    data = rest + data
+                    n = len(data) // 4 * 4
+                    rest = data[n:]
+                    if n:
+                        a = array.array("h")
+                        a.frombytes(data[:n])
+                        if sys.byteorder == "big":
+                            a.byteswap()
+                        left = max(abs(x) for x in a[0::2]) / 32768.0
+                        right = max(abs(x) for x in a[1::2]) / 32768.0
+                        self.level = [max(left, self.level[0] * 0.85), max(right, self.level[1] * 0.85)]
+                        self.level_time = time.time()
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        def read_err():
+            try:
+                for raw in proc.stderr:
+                    line = raw.decode("utf-8", errors="replace").rstrip()
+                    if line:
+                        self.q.put(("err", owner, line))
+            except (OSError, ValueError):
+                pass
+        threading.Thread(target=read_video, daemon=True).start()
+        threading.Thread(target=read_err, daemon=True).start()
+        if srv is not None:
+            threading.Thread(target=read_audio, daemon=True).start()
+
+    def draw_meter(self):
+        c = self.meter
+        try:
+            c.delete("all")
+            w = REC_PV_W
+            fresh = time.time() - self.level_time < 1.5
+            for i, name in enumerate(("左", "右")):
+                y = 3 + i * 16
+                c.create_text(4, y + 6, text=name, fill="#bbbbbb", anchor="w")
+                c.create_rectangle(24, y, w - 60, y + 12, outline="#555555")
+                v = self.level[i] if fresh else 0.0
+                db = 20 * math.log10(v) if v > 1e-4 else -80.0
+                frac = max(0.0, min(1.0, (db + 60) / 60))
+                col = "#e04040" if db >= -1.0 else ("#e0c040" if db >= -9.0 else "#40c060")
+                if frac > 0:
+                    c.create_rectangle(25, y + 1, 25 + (w - 86) * frac, y + 11, fill=col, outline="")
+                c.create_text(w - 4, y + 6, anchor="e", fill="#bbbbbb",
+                              text=(f"{db:+.0f} dB" if fresh and db > -80 else "---"))
+        except tk.TclError:
+            pass
+
+    def show_preview(self):
+        active = bool(self.idle) or bool(self.job and self.job.get("preview"))
+        try:
+            if active and self.pv_frame is not None and self.pv_frame is not self.pv_shown and HAS_PREVIEW:
+                self.pv_shown = self.pv_frame
+                img = Image.frombytes("RGB", (REC_PV_W, REC_PV_H), self.pv_shown)
+                self.tkimg = ImageTk.PhotoImage(img)
+                self.canvas.delete("all")
+                self.canvas.create_image(0, 0, anchor="nw", image=self.tkimg)
+            elif not active and self.pv_shown is not None:
+                self.pv_shown = self.pv_frame = None
+                self.canvas.delete("all")
+            if active and self.pv_frame is None:
+                self.canvas.delete("all")
+                self.canvas.create_text(REC_PV_W // 2, REC_PV_H // 2, fill="#cccccc", text="映像を待っています…")
+            elif active and time.time() - self.pv_time > 3:
+                self.canvas.create_text(REC_PV_W // 2, REC_PV_H - 14, fill="#ffd24d",
+                                        text="プレビューが止まっています（録画は続いています）" if self.job else "映像が来ていません")
+        except tk.TclError:
+            pass
+        self.draw_meter()
+
+    # ----- 映像の確認（録画しない）
+    def toggle_idle(self):
+        if self.idle:
+            self.stop_idle()
+            return
         if self.job:
             return
         ff = self.app.tool("ffmpeg")
-        video = self.v_video.get()
+        video, audio, vpin, apin = self.selection()
+        if not ff or not video:
+            messagebox.showwarning(APP_TITLE, "映像の機器が選ばれていません。", parent=self.win)
+            return
+        srv = self.open_meter() if audio else None
+        cmd = build_preview_cmd(ff, video, audio, vpin, apin, srv.getsockname()[1] if srv else None)
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    creationflags=NOCONSOLE)
+        except OSError as e:
+            messagebox.showwarning(APP_TITLE, f"ffmpeg を動かせませんでした。\n\n{e}", parent=self.win)
+            return
+        self.idle = {"proc": proc, "err": [], "kind": "idle"}
+        self.pv_frame = self.pv_shown = None
+        self.start_readers(proc, srv, self.idle)
+        self.b_idle.config(text="確認をやめる")
+        self.pv_note.config(text="録画はしていません。機器から来ている映像と音量を表示しています。")
+
+    def stop_idle(self, wait=False):
+        idle = self.idle
+        if not idle:
+            return
+        self.idle = None
+        proc = idle["proc"]
+        try:
+            proc.kill()                      # ファイルを書いていないので、そのまま止めてよい
+        except OSError:
+            pass
+        if wait:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        try:
+            self.b_idle.config(text="映像を確認する（録画しない）")
+            self.pv_note.config(text="")
+        except tk.TclError:
+            pass
+
+    # ----- 録画
+    def start(self, preview=None, retried=False):
+        if self.job:
+            return
+        ff = self.app.tool("ffmpeg")
+        video, audio, vpin, apin = self.selection()
         folder = self.v_dir.get().strip()
         if not ff or not video:
             messagebox.showwarning(APP_TITLE, "映像の機器が選ばれていません。", parent=self.win)
@@ -2952,64 +3211,87 @@ class RecordWindow:
             minutes = float(self.v_limit.get() or 0)
         except ValueError:
             minutes = 0
-        audio = self.v_audio.get()
-        audio = None if audio in ("", "（音声なし）") else audio
-        pins = self.pins.get(video, {})
-        vpin = next((num for num, n in pins.get("video", []) if crossbar_label(n) == self.v_pin.get()), None)
-        apin = pins.get("audio", [(None, "")])[0][0] if (vpin is not None and pins.get("audio")) else None
         codec = next(c for c in REC_CODECS if c[0] == self.v_codec.get())
+        if not retried:
+            try:
+                free = shutil.disk_usage(folder).free
+            except OSError:
+                free = None
+            if free is not None and free < 5 * 1024 ** 3 and not messagebox.askyesno(
+                    APP_TITLE, f"保存先の空きが {free / 1024 ** 3:.1f}GB しかありません。録画を始めますか？", parent=self.win):
+                return
+            if self.app.running and not messagebox.askyesno(
+                    APP_TITLE, "エンコード中です。同時に録画すると、コマ落ちしやすくなります。録画を始めますか？", parent=self.win):
+                return
+        if self.idle:                        # 1つの機器を同時に2つは開けないので、確認を止めてから録画を始める
+            self.stop_idle(wait=True)
+            time.sleep(0.5)
+        if preview is None:
+            preview = bool(self.v_preview.get()) and HAS_PREVIEW
         out = os.path.join(folder, time.strftime("録画_%Y%m%d_%H%M%S.avi"))
+        fd, prog_path = tempfile.mkstemp(prefix="avs_maker_rec_", suffix=".txt")
+        os.close(fd)
+        srv = self.open_meter() if (preview and audio) else None
+        cmd = build_record_cmd(ff, video, audio, out, codec[1], vpin, apin, minutes * 60, progress=prog_path,
+                               preview=preview, meter_port=srv.getsockname()[1] if srv else None)
         try:
-            free = shutil.disk_usage(folder).free
-        except OSError:
-            free = None
-        if free is not None and free < 5 * 1024 ** 3 and not messagebox.askyesno(
-                APP_TITLE, f"保存先の空きが {free / 1024 ** 3:.1f}GB しかありません。録画を始めますか？", parent=self.win):
-            return
-        if self.app.running and not messagebox.askyesno(
-                APP_TITLE, "エンコード中です。同時に録画すると、コマ落ちしやすくなります。録画を始めますか？", parent=self.win):
-            return
-        cmd = build_record_cmd(ff, video, audio, out, codec[1], vpin, apin, minutes * 60)
-        try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    creationflags=NOCONSOLE)
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE if preview else subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, creationflags=NOCONSOLE)
         except OSError as e:
             messagebox.showwarning(APP_TITLE, f"ffmpeg を動かせませんでした。\n\n{e}", parent=self.win)
             return
         job = {"proc": proc, "out": out, "cmd": cmd, "t0": time.time(), "prog": {}, "err": [], "overflow": 0,
                "stopping": False, "codec": codec[0], "video": video, "audio": audio, "pin": self.v_pin.get(),
-               "limit": minutes, "folder": folder}
+               "limit": minutes, "folder": folder, "preview": preview, "retried": retried,
+               "prog_path": prog_path, "prog_pos": 0, "prog_cur": {}, "kind": "rec"}
         self.job = job
-        q = self.q
+        self.pv_frame = self.pv_shown = None
+        if preview:
+            self.start_readers(proc, srv, job)
+        else:
+            q = self.q
 
-        def read_out():
-            cur = {}
-            for raw in proc.stdout:
-                line = raw.decode("utf-8", errors="replace").strip()
-                if "=" in line:
-                    k, v = line.split("=", 1)
-                    cur[k] = v
-                    if k == "progress":
-                        q.put(("prog", job, dict(cur)))
-            proc.wait()
-            q.put(("end", job, proc.returncode))
-
-        def read_err():
-            for raw in proc.stderr:
-                line = raw.decode("utf-8", errors="replace").rstrip()
-                if line:
-                    q.put(("err", job, line))
-        threading.Thread(target=read_out, daemon=True).start()
-        threading.Thread(target=read_err, daemon=True).start()
+            def wait_end():
+                for raw in proc.stderr:
+                    line = raw.decode("utf-8", errors="replace").rstrip()
+                    if line:
+                        q.put(("err", job, line))
+                proc.wait()
+                q.put(("end", job, proc.returncode))
+            threading.Thread(target=wait_end, daemon=True).start()
         self.last_file, self.report = None, ""
         self.set_busy(True)
-        self.msg.config(text=f"録画しています：{out}")
+        self.msg.config(foreground="", text=f"録画しています：{out}"
+                        + ("\n（プレビューなしで録画し直しています）" if retried else ""))
+        self.pv_note.config(text="録画中です。" + ("" if preview else "プレビューは出していません。"))
         self.update_stat()
+
+    def read_progress(self, job):
+        """ffmpeg が書き出している進み具合のファイルを、前に読んだ所の続きから読む"""
+        try:
+            with open(job["prog_path"], "rb") as f:
+                f.seek(job["prog_pos"])
+                data = f.read()
+        except OSError:
+            return
+        cut = data.rfind(b"\n")
+        if cut < 0:
+            return
+        job["prog_pos"] += cut + 1
+        for line in data[:cut].decode("utf-8", errors="replace").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                job["prog_cur"][k.strip()] = v.strip()
+                if k.strip() == "progress":
+                    job["prog"] = dict(job["prog_cur"])
 
     def set_busy(self, busy):
         self.b_start.config(state="disabled" if busy else "normal")
         self.b_stop.config(state="normal" if busy else "disabled")
         self.b_load.config(state="disabled" if busy else "normal")
+        self.b_idle.config(state="disabled" if (busy or not HAS_PREVIEW) else "normal")
+        self.c_preview.config(state="disabled" if (busy or not HAS_PREVIEW) else "normal")
         for cb in self.combos.values():
             cb.config(state="disabled" if busy else "readonly")
         if busy:
@@ -3023,25 +3305,34 @@ class RecordWindow:
         job["stopping"] = True
         self.b_stop.config(state="disabled")
         self.msg.config(text="止めています…（ファイルを閉じています）")
+        proc = job["proc"]
         try:                                  # q を送ると、ffmpeg がファイルをきちんと閉じてから終わる
-            job["proc"].stdin.write(b"q")
-            job["proc"].stdin.flush()
+            proc.stdin.write(b"q")
+            proc.stdin.flush()
         except (OSError, ValueError):
             pass
-        proc = job["proc"]
 
-        def force():                          # 15 秒たっても終わらなければ、強制的に止める
+        def unblock():                        # プレビューの出力が詰まって終われないときは、受け口を閉じて先へ進ませる
+            if self.job is job and proc.poll() is None and job["preview"]:
+                try:
+                    os.close(proc.stdout.fileno())
+                except (OSError, ValueError):
+                    pass
+
+        def force():                          # それでも終わらなければ、強制的に止める
             if self.job is job and proc.poll() is None:
                 try:
                     proc.kill()
                 except OSError:
                     pass
+        self.win.after(4000, unblock)
         self.win.after(15000, force)
 
     def update_stat(self):
         job = self.job
         if not job:
             return
+        self.read_progress(job)
         p = job["prog"]
         el = time.time() - job["t0"]
         try:
@@ -3054,6 +3345,7 @@ class RecordWindow:
             free = None
         rate = size / el / 1024 ** 2 if el > 1 else 0.0
         left = f"（この調子で あと 約 {fmt_dur(free / (size / el))}）" if free and size and el > 5 else ""
+
         def num(key, default="-"):
             return p.get(key, default)
         lines = [
@@ -3074,38 +3366,64 @@ class RecordWindow:
     def poll(self):
         try:
             while True:
-                kind, job, data = self.q.get_nowait()
-                if job is not self.job:
+                kind, owner, data = self.q.get_nowait()
+                if owner is self.idle and owner is not None:
+                    if kind == "err":
+                        owner["err"].append(data)
+                    elif kind == "end":             # 確認が自分で終わった（機器を開けなかった、など）
+                        self.idle = None
+                        try:
+                            self.b_idle.config(text="映像を確認する（録画しない）")
+                            self.pv_note.config(text="映像を確認できませんでした：" + " / ".join(owner["err"][-2:]))
+                        except tk.TclError:
+                            pass
                     continue
-                if kind == "prog":
-                    job["prog"] = data
-                elif kind == "err":
-                    job["err"].append(data)
-                    del job["err"][:-200]
+                if owner is not self.job or owner is None:
+                    continue
+                if kind == "err":
+                    owner["err"].append(data)
+                    del owner["err"][:-200]
                     if "real-time buffer" in data:
-                        job["overflow"] += 1
+                        owner["overflow"] += 1
                 elif kind == "end":
-                    self.finish(job, data)
+                    self.finish(owner, data)
         except queue.Empty:
             pass
         try:
             if self.job:
                 self.update_stat()
-            self.win.after(300, self.poll)
+            self.show_preview()
+            self.win.after(100, self.poll)
         except tk.TclError:
             pass
 
     def finish(self, job, code):
         self.update_stat()
         self.job = None
-        self.set_busy(False)
+        try:
+            os.remove(job["prog_path"])
+        except OSError:
+            pass
         el = time.time() - job["t0"]
         ok = os.path.isfile(job["out"]) and os.path.getsize(job["out"]) > 100_000
+        # プレビュー付きで、始まってすぐ失敗したとき：この ffmpeg がプレビューの出し方に対応していないのかもしれないので、
+        # 1回だけ、プレビューなしでやり直す
+        if not ok and job["preview"] and not job["retried"] and not job["stopping"] and el < 8:
+            try:
+                os.remove(job["out"])
+            except OSError:
+                pass
+            self.first_err = list(job["err"])
+            self.set_busy(False)
+            self.start(preview=False, retried=True)
+            return
+        self.set_busy(False)
         p = job["prog"]
         lines = [f"avs-maker v{APP_VERSION} ／ 録画（試験版）の結果",
                  f"映像の機器: {job['video']} ／ 入力端子: {job['pin']}",
                  f"音声の機器: {job['audio'] or '（なし）'}",
-                 f"形式: {job['codec']}",
+                 f"形式: {job['codec']} ／ プレビュー: {'あり' if job['preview'] else 'なし'}"
+                 + ("（プレビュー付きでは始まらなかったので、なしでやり直した）" if job["retried"] else ""),
                  f"録画した時間（時計）: {el:.1f} 秒 ／ ffmpeg の終わり方: {code}" + ("（止めるボタン）" if job["stopping"] else ""),
                  f"ffmpeg の数え方: コマ {p.get('frame', '-')}・足したコマ {p.get('dup_frames', '0')}・"
                  f"捨てたコマ {p.get('drop_frames', '0')}・バッファ警告 {job['overflow']} 回"]
@@ -3126,12 +3444,16 @@ class RecordWindow:
         lines.append("ffmpeg のコマンド: " + " ".join(f'"{c}"' if (" " in c or "," in c) else c for c in job["cmd"]))
         if job["err"]:
             lines += ["", "ffmpeg からの知らせ（最後の 30 行）:"] + job["err"][-30:]
+        if job["retried"] and getattr(self, "first_err", None):
+            lines += ["", "プレビュー付きで始まらなかったときの知らせ:"] + self.first_err[-15:]
         self.report = "\n".join(lines) + "\n"
         try:
             self.b_copy.config(state="normal")
             self.b_add.config(state="normal" if ok else "disabled")
+            self.pv_note.config(text="")
             self.msg.config(foreground="" if ok else "#b00020", text=(
-                f"録画が終わりました：{job['out']}\n「結果をコピー」で、コマ数や音声との長さの差を貼り付けられます。" if ok else
+                f"録画が終わりました：{job['out']}\n「結果をコピー」で、コマ数や音声との長さの差を貼り付けられます。"
+                + ("\n※プレビュー付きでは始まらなかったので、プレビューなしで録画しました。" if job["retried"] else "") if ok else
                 "録画できませんでした。「結果をコピー」を押して、内容を貼り付けてください。\n" + "\n".join(job["err"][-3:])))
         except tk.TclError:
             pass
@@ -3151,12 +3473,22 @@ class RecordWindow:
         if self.job:
             if not messagebox.askyesno(APP_TITLE, "録画中です。録画を止めて、この窓を閉じますか？", parent=self.win):
                 return
-            self.stop()
             proc = self.job["proc"]
+            preview = self.job["preview"]
+            self.stop()
             try:
-                proc.wait(timeout=15)
+                proc.wait(timeout=4)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                if preview:
+                    try:
+                        os.close(proc.stdout.fileno())
+                    except (OSError, ValueError):
+                        pass
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        self.stop_idle()
         self.app.recorder = None
         self.win.destroy()
 
@@ -6310,11 +6642,22 @@ class App:
         if rec is not None and rec.job:
             if not messagebox.askyesno(APP_TITLE, "録画中です。録画を止めて終了しますか？"):
                 return
+            proc, preview = rec.job["proc"], rec.job["preview"]
             rec.stop()
             try:
-                rec.job["proc"].wait(timeout=15)
-            except (subprocess.TimeoutExpired, TypeError, KeyError):
-                pass
+                proc.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                if preview:
+                    try:
+                        os.close(proc.stdout.fileno())
+                    except (OSError, ValueError):
+                        pass
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        if rec is not None:
+            rec.stop_idle()
         self.save_settings()
         self.root.destroy()
 
