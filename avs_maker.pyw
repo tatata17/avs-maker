@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.12.1"
+APP_VERSION = "1.12.2"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2729,6 +2729,8 @@ REC_FPS = "30000/1001"
 REC_RTBUF = "1024M"          # ffmpeg が機器から受け取ったコマをためておく量（アマレコの「書込みバッファ」にあたる）
 REC_PV_W, REC_PV_H = 480, 360    # プレビューの大きさ（4:3）
 REC_METER_RATE = 48000           # 音量メーターと、音を出すために送ってもらう音声の周波数（2ch・16bit）
+REC_SOUND_LEAD = 0.25            # 音を出し始める前に、これだけ（秒）ためてから ffplay に渡す。
+                                 # ためずに渡すと、届くのが少し遅れただけで音が途切れて、ブツブツ聞こえる
 # プレビューと音量メーターは、fifo という仕組みを通して出す：受け取る側（このソフト）が遅れたり止まったりしても、
 # あふれた分を捨てるだけで、録画そのものは止まらない
 REC_FIFO = ["-drop_pkts_on_overflow", "1", "-attempt_recovery", "1", "-recover_any_error", "1"]
@@ -2762,7 +2764,7 @@ def preview_output_args(audio, meter_port=None):
 def build_ffplay_cmd(ffplay):
     """受け取った音声を、そのままスピーカーから出すための ffplay コマンド（標準入力から読む。窓は出さない。遅れを小さくする指定つき）"""
     return [ffplay, "-hide_banner", "-loglevel", "error", "-nodisp", "-autoexit",
-            "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0",
+            "-probesize", "32", "-analyzeduration", "0",
             "-f", "s16le", "-ar", str(REC_METER_RATE), "-ch_layout", "stereo", "-i", "pipe:0"]
 
 
@@ -3109,6 +3111,8 @@ class RecordWindow:
                 except OSError:
                     pass
             player = self.player
+            held, primed = bytearray(), False
+            lead = int(REC_METER_RATE * 4 * REC_SOUND_LEAD)
             try:
                 conn.settimeout(None)
                 rest = b""
@@ -3124,10 +3128,19 @@ class RecordWindow:
                         # 音を出す（ffplay へそのまま流す）。ffplay が止まっても、録画には関係しない
                         if player is not None and player is self.player and self.v_sound_on:
                             try:
-                                player.stdin.write(chunk)
-                                player.stdin.flush()
+                                if not primed:
+                                    held += chunk
+                                    if len(held) >= lead:
+                                        player.stdin.write(bytes(held))
+                                        player.stdin.flush()
+                                        held, primed = bytearray(), True
+                                else:
+                                    player.stdin.write(chunk)
+                                    player.stdin.flush()
                             except (OSError, ValueError):
                                 player = None
+                        elif primed or held:              # 「音を出す」を外した：次に入れたとき、またためてから出す
+                            held, primed = bytearray(), False
                         a = array.array("h")
                         a.frombytes(chunk)
                         if sys.byteorder == "big":
