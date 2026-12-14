@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.17.7"
+APP_VERSION = "1.17.8"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2360,12 +2360,15 @@ def driver_report(devices):
         return "（Windows でだけ調べられます）"
     keys = sorted({re.split(r"[,（(]", name)[0].strip() for name, _ in devices if name.strip()})
     keys = [k.replace("'", "''") for k in keys if len(k) >= 3][:6]
-    cond = " -or ".join([f"$_.DeviceName -like '*{k}*'" for k in keys]
-                        + ["$_.DeviceClass -eq 'IMAGE'", "$_.DeviceClass -eq 'CAMERA'"])
+    if not keys:
+        return "（機器の名前が分からないので、調べませんでした）"
+    # 名前が合う機器だけを見る（v1.17.7 までは、スキャナーやカメラも一緒に出ていた。関係がないうえ、
+    # プリンターの場所（家の中のアドレス）まで出てしまうので、やめた）
+    cond = " -or ".join(f"$_.DeviceName -like '*{k}*'" for k in keys)
     script = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
               "Get-CimInstance Win32_PnPSignedDriver | Where-Object { " + cond + " } | "
               "Select-Object DeviceName,DeviceClass,Manufacturer,DriverProviderName,DriverVersion,"
-              "@{n='DriverDate';e={if($_.DriverDate){$_.DriverDate.ToString('yyyy-MM-dd')}}},InfName,HardwareID,Location | "
+              "@{n='DriverDate';e={if($_.DriverDate){$_.DriverDate.ToString('yyyy-MM-dd')}}},InfName,HardwareID | "
               "Format-List | Out-String -Width 300")
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
