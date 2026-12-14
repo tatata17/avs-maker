@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.17.4"
+APP_VERSION = "1.17.5"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3284,6 +3284,7 @@ class AudioClock:
         self.nominal = None      # いつものサンプルの数（最初のかたまりの数）
         self.short = 0
         self.short_samples = 0
+        self.short_list = []     # サンプルの少ないかたまりが来た時刻（音がプツッとなりうる位置）。多すぎるときは最初の 20000 個まで
         self.curve = []          # (時刻, そのときのずれ)。ずれが 0.002 秒変わるごとに1点。あとで映像を音声に合わせるときの元になる
         self.count = 0
         # 傾き（1秒あたり、どれだけずれていくか）を、全部のかたまりから最小二乗で出すための合計
@@ -3322,6 +3323,8 @@ class AudioClock:
         elif n < self.nominal:
             self.short += 1
             self.short_samples += self.nominal - n
+            if len(self.short_list) < 20000:
+                self.short_list.append(round(t, 2))
         if self.keep_rows:
             self.rows.append((t, n))
         x = self.samples / rate                  # サンプルの数から数えた時間
@@ -4634,6 +4637,15 @@ class RecordWindow:
                              f"（プラス＝時刻のわりに音が足りない。{el / 60:.0f} 分で）")
                 lines.append(f"  内訳: 時刻の飛び {ck.gaps} 回（合計 {ck.gap_total:+.3f} 秒）／ "
                              f"サンプルの少ないかたまり {ck.short:,} 個（合計 {ck.short_total:.3f} 秒）／ 音声のかたまり {ck.count:,} 個")
+                if ck.short_list:
+                    per = {}
+                    for t in ck.short_list:
+                        per[int(t // 60)] = per.get(int(t // 60), 0) + 1
+                    lines.append("  サンプルの少ないかたまりの出方（音がプツッとなりうる所。何分台に何個）: "
+                                 + "、".join(f"{k}分台 {v}" for k, v in sorted(per.items())[:40])
+                                 + (" …" if len(per) > 40 else ""))
+                    lines.append("    最初の位置: " + "、".join(fmt_clock(t) for t in ck.short_list[:8])
+                                 + (" …（全部の位置は、録画の記録 .json の audio_short_list に入っています）" if len(ck.short_list) > 8 else ""))
                 if ck.gap_list:
                     lines.append("  時刻が飛んだ位置: " + "、".join(f"{fmt_clock(t)}（{d:+.3f}）" for t, d in ck.gap_list[:24])
                                  + (f" ほか {len(ck.gap_list) - 24} 回" if len(ck.gap_list) > 24 else ""))
@@ -4730,6 +4742,7 @@ class RecordWindow:
             "audio_time_jump_total": round(ck.gap_total, 4),
             "audio_time_jump_list": ck.gap_list, "audio_short_packets": ck.short,
             "audio_short_seconds": round(ck.short_total, 4), "audio_packet_samples": ck.nominal,
+            "audio_short_list": ck.short_list,
             "audio_delay_ms": job.get("delay", 0), "audio_untouched": True,
             "audio_samples_received": ck.samples, "audio_sample_rate": ck.rate, "audio_sync_curve": ck.curve,
             "dup_drop_log": job.get("dup_log", []), "command": job["cmd"],
