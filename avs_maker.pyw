@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.17.5"
+APP_VERSION = "1.17.6"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2353,6 +2353,30 @@ def _trial_summary(text):
     return "\n".join((keep + last)[-30:]) or "（何も出ませんでした）"
 
 
+def driver_report(devices):
+    """キャプチャー機器のドライバの情報（版・日付・作った会社・ハードウェアID）を、Windows に問い合わせて文字にする。
+    調べるだけで、何も変えない。Windows 以外や、問い合わせに失敗したときは、その旨の1行を返す"""
+    if os.name != "nt":
+        return "（Windows でだけ調べられます）"
+    keys = sorted({re.split(r"[,（(]", name)[0].strip() for name, _ in devices if name.strip()})
+    keys = [k.replace("'", "''") for k in keys if len(k) >= 3][:6]
+    cond = " -or ".join([f"$_.DeviceName -like '*{k}*'" for k in keys]
+                        + ["$_.DeviceClass -eq 'IMAGE'", "$_.DeviceClass -eq 'CAMERA'"])
+    script = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+              "Get-CimInstance Win32_PnPSignedDriver | Where-Object { " + cond + " } | "
+              "Select-Object DeviceName,DeviceClass,Manufacturer,DriverProviderName,DriverVersion,"
+              "@{n='DriverDate';e={if($_.DriverDate){$_.DriverDate.ToString('yyyy-MM-dd')}}},InfName,HardwareID,Location | "
+              "Format-List | Out-String -Width 300")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+                           capture_output=True, timeout=40, stdin=subprocess.DEVNULL, creationflags=NOCONSOLE)
+        text = (r.stdout or b"").decode("utf-8", errors="replace").strip()
+        err = (r.stderr or b"").decode("utf-8", errors="replace").strip()
+        return text or ("（見つかりませんでした）" + (f" {err[:300]}" if err else ""))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"（調べられませんでした：{e}）"
+
+
 def dshow_report(ffmpeg, trial=False):
     """キャプチャー機器の一覧と、機器ごとの対応形式をまとめた文字（そのままチャットに貼れる形）。
     trial が True なら、映像の機器を5秒ずつ実際に開いて、読めるかどうかも試す（ファイルには何も書かない）"""
@@ -2375,6 +2399,9 @@ def dshow_report(ffmpeg, trial=False):
         lines += ["", f"===== {'映像' if kind == 'video' else '音声'}：{name} ====="]
         lines.append(_run_dshow(ffmpeg, ["-list_options", "true", "-f", "dshow", "-i", f"{kind}={name}"]).strip()
                      or "（何も出ませんでした）")
+    if devices:
+        lines += ["", "===== ドライバの情報（Windows に問い合わせた結果。調べるだけで、何も変えません） =====",
+                  driver_report(devices)]
     if trial:
         for name, kind in devices:
             if kind != "video":
