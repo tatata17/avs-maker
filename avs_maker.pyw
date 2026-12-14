@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.17.6"
+APP_VERSION = "1.17.7"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2377,6 +2377,30 @@ def driver_report(devices):
         return f"（調べられませんでした：{e}）"
 
 
+def parse_driver_report(text):
+    """driver_report の文字から、機器ごとの {名前, 版, 日付, 提供元, ハードウェアID} の一覧を作る（録画の記録に残すため）"""
+    out, cur = [], {}
+    for line in (text or "").splitlines() + [""]:
+        m = re.match(r"\s*(\w+)\s*:\s*(.*)$", line)
+        if m:
+            cur[m.group(1)] = m.group(2).strip()
+        elif not line.strip() and cur:
+            if cur.get("DeviceName"):
+                out.append({"name": cur.get("DeviceName", ""), "version": cur.get("DriverVersion", ""),
+                            "date": cur.get("DriverDate", ""), "provider": cur.get("DriverProviderName", ""),
+                            "hardware_id": cur.get("HardwareID", ""), "inf": cur.get("InfName", "")})
+            cur = {}
+    return out
+
+
+def minute_counts(times):
+    """時刻（秒）の一覧を、「何分台に何個」の文字にする"""
+    per = {}
+    for t in times:
+        per[int(t // 60)] = per.get(int(t // 60), 0) + 1
+    return "、".join(f"{k}分台 {v}" for k, v in sorted(per.items())[:60]) + (" …" if len(per) > 60 else "")
+
+
 def dshow_report(ffmpeg, trial=False):
     """キャプチャー機器の一覧と、機器ごとの対応形式をまとめた文字（そのままチャットに貼れる形）。
     trial が True なら、映像の機器を5秒ずつ実際に開いて、読めるかどうかも試す（ファイルには何も書かない）"""
@@ -3493,6 +3517,7 @@ class RecordWindow:
         self.v_sound_on = True
         self.sound_note = ""
         self.rate_seen = {}          # 形式 → この PC で実際に録ったときの、1秒あたりの大きさ（MB）
+        self.drivers = []            # キャプチャー機器のドライバの版（裏で1回だけ調べて、録画の記録に残す。調べるだけ）
         self.live_err = []           # つなぎっぱなしで映像が出なかったときの、ffmpeg からの知らせ
         self.live_broken = False     # つなぎっぱなしでは始まらなかった（この窓を開いている間は、今までの方式を使う）
         self.want_idle = True        # 録画していない間も、機器の映像を出しておくか（窓を開いたら自動で出す。ボタンで止めたら False）
@@ -3632,7 +3657,13 @@ class RecordWindow:
         self.b_idle = ttk.Button(prow, text="映像を出す（録画しない）", command=self.toggle_idle)
         self.b_idle.pack(side="right")
         self.pv_note = ttk.Label(f3, text="", foreground="#666", wraplength=REC_PV_W, justify="left")
-        self.pv_note.pack(anchor="w", padx=8, pady=(0, 8))
+        self.pv_note.pack(anchor="w", padx=8, pady=(0, 2))
+        self.live_note = ttk.Label(f3, text="", foreground="#666", wraplength=REC_PV_W, justify="left")
+        self.live_note.pack(anchor="w", padx=8, pady=(0, 8))
+        ToolTip(self.live_note, "「つなぎっぱなしで録る」のとき、機器につないでからの時間と、\n"
+                                "機器から届いた音声が少し足りなかった回数（音がプツッとなりうる所）を出します。\n"
+                                "録画していなくても数えています。つないでから 3 分ごろに出始めて、数分で収まることが多いので、\n"
+                                "「この 1 分」が 0 になるのを待ってから録り始める、という使い方ができます。")
         if not HAS_PREVIEW:
             self.c_preview.config(state="disabled")
             self.b_idle.config(state="disabled")
@@ -3682,6 +3713,12 @@ class RecordWindow:
     def devices_loaded(self, result):
         try:
             self.devices, self.pins = result
+            if self.devices and not self.drivers and os.name == "nt":
+                devs = list(self.devices)
+
+                def got(found):
+                    self.drivers = found
+                self.app.run_in_background(lambda: parse_driver_report(driver_report(devs)), got, lambda e: None)
             self.b_load.config(state="normal")
             videos = [n for n, k in self.devices if k == "video"]
             audios = [n for n, k in self.devices if k == "audio"]
@@ -4228,7 +4265,7 @@ class RecordWindow:
                "log_path": log_path, "log_pos": 0, "clock": AudioClock(), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
                "detail": bool(self.v_detail.get()), "delay": delay, "dup_log": [], "dup_last": (0, 0),
                "live": True, "r": r, "idle": idle, "base": (num("dup_frames"), num("drop_frames")),
-               "head": ck.start, "drift0": drift, "capture_cmd": idle["cmd"]}
+               "head": ck.start, "drift0": drift, "capture_cmd": idle["cmd"], "connected": r["N"] / feed.FPS}
         idle["tap"] = {"t0": r["N"] / feed.FPS, "clock": job["clock"], "err": job["err"], "job": job}
         self.job = job
         q = self.q
@@ -4372,6 +4409,22 @@ class RecordWindow:
                     pass
         self.win.after(4000, unblock)
         self.win.after(15000, force)
+
+    def show_live_note(self):
+        """つなぎっぱなしのとき：つないでからの時間と、少ないかたまりの数を出す（録画していない間も数えている）"""
+        idle = self.idle
+        if not (idle and idle.get("live")):
+            if self.live_note.cget("text"):
+                self.live_note.config(text="")
+            return
+        ck = idle["clock"]
+        now = idle["feed"].vframes / LiveFeed.FPS
+        recent = sum(1 for t in reversed(ck.short_list[-400:]) if t >= now - 60)
+        text = f"機器につないでから {fmt_clock(now)}"
+        if idle["audio"]:
+            text += f" ／ 音声の少ないかたまり：合計 {ck.short:,} 個（この 1 分 {recent} 個）"
+        if self.live_note.cget("text") != text:
+            self.live_note.config(text=text)
 
     def live_state(self, job):
         """つなぎっぱなしの録画が、今どこまで進んでいるか（止まらないときに、どこで止まっているかを見るため）"""
@@ -4559,6 +4612,7 @@ class RecordWindow:
                 elif self.idle and self.idle.get("live"):
                     self.read_progress(self.idle)
                     self.read_log(self.idle)
+                self.show_live_note()
                 note = getattr(self, "sound_note", "")
                 if note and (self.job or self.idle) and note not in self.pv_note.cget("text"):
                     self.pv_note.config(text=(self.pv_note.cget("text") + "\n" + note).strip())
@@ -4632,6 +4686,8 @@ class RecordWindow:
                  f"録画した時間（時計）: {el:.1f} 秒 ／ ffmpeg の終わり方: {code}"
                  + ((f"（{job['stop_reason']}）" if job.get("stop_reason") else "（止めるボタン）") if job["stopping"] else ""),
                  f"音声を遅らせる: {job.get('delay', 0):+d} ミリ秒",
+                 *(["ドライバ: " + " ／ ".join(f"{d['name']} {d['version']}（{d['date']}）" for d in self.drivers[:4])]
+                   if self.drivers else []),
                  *([f"つなぎっぱなしで録らなかった理由: {job['why_not_live']}"] if job.get("why_not_live") else []),
                  f"ffmpeg の数え方: コマ {p.get('frame', '-')}・足したコマ {p.get('dup_frames', '0')}・"
                  f"捨てたコマ {p.get('drop_frames', '0')}・バッファ警告 {job['overflow']} 回"]
@@ -4656,6 +4712,10 @@ class RecordWindow:
             if job["audio"] and ck.start is not None:
                 if live:
                     r = job["r"]
+                    lines.append(f"録り始めたのは、機器につないでから {fmt_clock(job['connected'])}（{job['connected']:.1f} 秒）の時点")
+                    sess = job["idle"]["clock"].short_list
+                    if sess:
+                        lines.append("  つないでからの、音声の少ないかたまりの出方（録画の前も含む。何分台に何個）: " + minute_counts(sess))
                     lines.append(f"つないだときの音声の出だし: 映像より {job['head'] or 0:+.3f} 秒 ／ 録画を始めた時点でたまっていたずれ: "
                                  f"{job['drift0']:+.3f} 秒（その分は、切り出す位置で合わせてある）")
                 else:
@@ -4665,12 +4725,8 @@ class RecordWindow:
                 lines.append(f"  内訳: 時刻の飛び {ck.gaps} 回（合計 {ck.gap_total:+.3f} 秒）／ "
                              f"サンプルの少ないかたまり {ck.short:,} 個（合計 {ck.short_total:.3f} 秒）／ 音声のかたまり {ck.count:,} 個")
                 if ck.short_list:
-                    per = {}
-                    for t in ck.short_list:
-                        per[int(t // 60)] = per.get(int(t // 60), 0) + 1
-                    lines.append("  サンプルの少ないかたまりの出方（音がプツッとなりうる所。何分台に何個）: "
-                                 + "、".join(f"{k}分台 {v}" for k, v in sorted(per.items())[:40])
-                                 + (" …" if len(per) > 40 else ""))
+                    lines.append("  サンプルの少ないかたまりの出方（音がプツッとなりうる所。録画の中の位置で、何分台に何個）: "
+                                 + minute_counts(ck.short_list))
                     lines.append("    最初の位置: " + "、".join(fmt_clock(t) for t in ck.short_list[:8])
                                  + (" …（全部の位置は、録画の記録 .json の audio_short_list に入っています）" if len(ck.short_list) > 8 else ""))
                 if ck.gap_list:
@@ -4774,6 +4830,7 @@ class RecordWindow:
             "audio_samples_received": ck.samples, "audio_sample_rate": ck.rate, "audio_sync_curve": ck.curve,
             "dup_drop_log": job.get("dup_log", []), "command": job["cmd"],
             "live": bool(job.get("live")), "why_not_live": job.get("why_not_live", ""),
+            "drivers": self.drivers, "connected_seconds_at_start": round(job.get("connected", 0.0), 2),
         }
         if job.get("live"):
             r = job["r"]
@@ -4781,7 +4838,8 @@ class RecordWindow:
                          "live_samples_sent": r["asent"], "live_head_pad_samples": r["pad"],
                          "live_drift_at_start": round(job["drift0"], 4), "live_queue_max": r["vmax"],
                          "audio_start": job["head"], "live_overflow": r["overflow"],
-                         "live_received_samples": job.get("received"), "live_untouched": job.get("untouched")})
+                         "live_received_samples": job.get("received"), "live_untouched": job.get("untouched"),
+                         "session_short_list": list(job["idle"]["clock"].short_list)})
         try:
             path = os.path.splitext(job["out"])[0] + ".録画の記録.json"
             with open(path, "w", encoding="utf-8") as f:
