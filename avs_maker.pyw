@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.17.3"
+APP_VERSION = "1.17.4"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -4275,7 +4275,8 @@ class RecordWindow:
                 job["prog_cur"][k.strip()] = v.strip()
                 if k.strip() == "progress":
                     job["prog"] = dict(job["prog_cur"])
-                    self.note_dup(job)
+                    if "dup_log" in job:          # 録画の分だけ。つなぎっぱなしの ffmpeg（録画ではない）には、この記録はない
+                        self.note_dup(job)
 
     @staticmethod
     def note_dup(job):
