@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.17.8"
+APP_VERSION = "1.18.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2896,6 +2896,10 @@ REC_SOUND_LEAD = 0.25            # 音を出し始める前に、これだけ（
 REC_FIFO = ["-drop_pkts_on_overflow", "1", "-attempt_recovery", "1", "-recover_any_error", "1"]
 REC_NO_FILL = 86400              # 途中で無音を足して合わせ直すのは、ずれがこの秒数を超えたときだけ（＝実際には、しない）
 REC_DELAY_MAX = 500              # 音声をずらせる幅（±ミリ秒）
+# 音声の受け取りの大きさ（調べる用。ffmpeg の dshow の -audio_buffer_size。ミリ秒）。0 は指定なし（＝今までどおり）。
+# 音声の値は変えない。機器から1回に受け取るかたまりの大きさが変わるだけ。設定ファイルには残さない（窓を開くたびに「指定なし」に戻る）
+REC_ABUF_CHOICES = [0, 10, 20, 50, 100, 200]
+REC_ABUF_NONE = "（指定なし）"
 # 録画の窓の設定（音声の遅れ・保存先など）は、本体の設定ファイルとは別のファイルに残す
 REC_SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "avs_maker_録画の設定.json")
 
@@ -2914,10 +2918,13 @@ def record_audio_filter(delay_ms=0):
     return ",".join(parts)
 
 
-def record_input_args(video, audio, video_pin=None, audio_pin=None, limit_sec=0):
-    """機器から読むところの引数（録画でも、映像の確認だけでも同じ）"""
+def record_input_args(video, audio, video_pin=None, audio_pin=None, limit_sec=0, audio_buf=0):
+    """機器から読むところの引数（録画でも、映像の確認だけでも同じ）。
+    audio_buf が 0 でなければ、音声の受け取りの大きさ（ミリ秒）を指定する（調べる用。0 のときは、今までと同じ引数）"""
     args = ["-f", "dshow", "-rtbufsize", REC_RTBUF,
             "-video_size", REC_SIZE, "-framerate", REC_FPS, "-pixel_format", "yuyv422"]
+    if audio and audio_buf:
+        args += ["-audio_buffer_size", str(int(audio_buf))]
     if video_pin is not None:
         args += ["-crossbar_video_input_pin_number", str(video_pin)]
     if audio and audio_pin is not None:
@@ -2946,10 +2953,10 @@ def build_ffplay_cmd(ffplay):
             "-f", "s16le", "-ar", str(REC_METER_RATE), "-ch_layout", "stereo", "-i", "pipe:0"]
 
 
-def build_preview_cmd(ffmpeg, video, audio, video_pin=None, audio_pin=None, meter_port=None):
+def build_preview_cmd(ffmpeg, video, audio, video_pin=None, audio_pin=None, meter_port=None, audio_buf=0):
     """録画せずに、映像と音量だけを見るための ffmpeg コマンド"""
     return ([ffmpeg, "-hide_banner", "-loglevel", "warning", "-nostats"]
-            + record_input_args(video, audio, video_pin, audio_pin)
+            + record_input_args(video, audio, video_pin, audio_pin, audio_buf=audio_buf)
             + preview_output_args(audio, meter_port))
 
 
@@ -2971,7 +2978,7 @@ def crossbar_label(name):
 
 
 def build_record_cmd(ffmpeg, video, audio, out_path, codec_args, video_pin=None, audio_pin=None, limit_sec=0,
-                     progress="pipe:1", preview=False, meter_port=None, measure=False, delay_ms=0):
+                     progress="pipe:1", preview=False, meter_port=None, measure=False, delay_ms=0, audio_buf=0):
     """録画の ffmpeg コマンド。
     ・機器からは 720x480・29.97fps・YUY2 で受け取る（指定しないと、GV-USB2 は 59.94fps で出してくる）
     ・-fps_mode cfr：機器の時刻どおりにコマを並べ、足りない所は同じコマを足し（dup）、多い所は捨てる（drop）。
@@ -2984,7 +2991,7 @@ def build_record_cmd(ffmpeg, video, audio, out_path, codec_args, video_pin=None,
     ・delay_ms：音声を全体にずらす（record_audio_filter）"""
     cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "info" if (measure and audio) else "warning",
            "-progress", progress, "-nostats"]
-    cmd += record_input_args(video, audio, video_pin, audio_pin, limit_sec)
+    cmd += record_input_args(video, audio, video_pin, audio_pin, limit_sec, audio_buf)
     cmd += ["-map", "0:v"] + (["-map", "0:a"] if audio else [])
     cmd += list(codec_args) + ["-fps_mode", "cfr", "-r", REC_FPS]
     if audio:
@@ -3283,12 +3290,12 @@ def live_writers(r, proc, asrv):
 
 
 def build_live_capture_cmd(ffmpeg, video, audio, video_pin=None, audio_pin=None, vport=0, aport=0,
-                           meter_port=None, progress="pipe:2", preview=True):
+                           meter_port=None, progress="pipe:2", preview=True, audio_buf=0):
     """機器につなぎっぱなしにする ffmpeg のコマンド。
     出力は順に：①無圧縮の映像（コマの足し引き済み）②音声（頭の無音だけ入れたもの。値は機器のまま）
     ③プレビュー用の小さい映像 ④音量メーター・音出し用 ⑤音声の時刻を測るための、どこにも書かない出力"""
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "info" if audio else "warning", "-progress", progress, "-nostats"]
-    cmd += record_input_args(video, audio, video_pin, audio_pin)
+    cmd += record_input_args(video, audio, video_pin, audio_pin, audio_buf=audio_buf)
     cmd += ["-map", "0:v", "-c:v", "rawvideo", "-pix_fmt", "yuyv422", "-fps_mode", "cfr", "-r", REC_FPS,
             "-flush_packets", "1", "-f", "rawvideo", f"tcp://127.0.0.1:{vport}"]
     if audio:
@@ -3341,6 +3348,7 @@ class AudioClock:
         self.short_list = []     # サンプルの少ないかたまりが来た時刻（音がプツッとなりうる位置）。多すぎるときは最初の 20000 個まで
         self.curve = []          # (時刻, そのときのずれ)。ずれが 0.002 秒変わるごとに1点。あとで映像を音声に合わせるときの元になる
         self.count = 0
+        self.sizes = {}          # かたまりの大きさ（サンプルの数）ごとの個数。受け取りの大きさを変えて調べるときに見る
         # 傾き（1秒あたり、どれだけずれていくか）を、全部のかたまりから最小二乗で出すための合計
         self.sx = self.sy = self.sxx = self.sxy = self.syy = 0.0
         self.rows = []           # (時刻, サンプルの数) の一覧。「くわしい記録」を残すときに書き出す（1時間で約7万行）
@@ -3393,8 +3401,16 @@ class AudioClock:
         self.end = t + n / rate
         self.samples += n
         self.count += 1
+        if n in self.sizes or len(self.sizes) < 200:
+            self.sizes[n] = self.sizes.get(n, 0) + 1
         self.tail.append(n)
         del self.tail[:-24]
+
+    def size_text(self, top=4):
+        """かたまりの大きさの内訳（多い順に top 種類まで）。例：「2400 サンプル × 5,812 個、2396 × 187 個」"""
+        items = sorted(self.sizes.items(), key=lambda kv: -kv[1])
+        text = "、".join((f"{n:,} サンプル × {c:,} 個" if i == 0 else f"{n:,} × {c:,} 個") for i, (n, c) in enumerate(items[:top]))
+        return text + (f" ほか {len(items) - top} 種類" if len(items) > top else "")
 
     @property
     def slope(self):
@@ -3552,6 +3568,7 @@ class RecordWindow:
         self.v_detail = tk.BooleanVar(value=False)
         self.v_delay = tk.StringVar(value="0")
         self.v_live = tk.BooleanVar(value=True)
+        self.v_abuf = tk.StringVar(value=REC_ABUF_NONE)   # 調べる用。保存しない（開くたびに「指定なし」）
         saved = load_rec_settings()
         try:
             self.v_delay.set(str(max(-REC_DELAY_MAX, min(REC_DELAY_MAX, int(saved.get("audio_delay_ms", 0))))))
@@ -3619,6 +3636,17 @@ class RecordWindow:
                              "音声は、機器から届いたものを切り出すだけで、値は変えません。\n"
                              "外すと、今までの方式（録画のたびに機器を開き直す。1〜2 秒の間があく）で録ります。\n"
                              "試験中の機能です。コマ落ち（足したコマ・バッファ警告）が増えるようなら、外してください。")
+        ttk.Label(brow, text="音声の受け取り（調べる用）").pack(side="left", padx=(14, 4))
+        self.c_abuf = ttk.Combobox(brow, textvariable=self.v_abuf, state="readonly", width=11,
+                                   values=[REC_ABUF_NONE if v == 0 else f"{v} ミリ秒" for v in REC_ABUF_CHOICES])
+        self.c_abuf.pack(side="left")
+        self.c_abuf.bind("<<ComboboxSelected>>", lambda e: self.restart_idle())
+        ToolTip(self.c_abuf, "調べるための欄です。ふだんは「（指定なし）」のままにしてください。\n"
+                             "機器から音声を1回に受け取る大きさ（ffmpeg の -audio_buffer_size）を変えます。\n"
+                             "音声の値は変えません。「音声の少ないかたまり」の出方が、この大きさで変わるかを見るためのものです。\n"
+                             "変えると、機器につなぎ直します（つないでからの時間と数は 0 に戻ります）。\n"
+                             "この欄は保存しません。窓を開くたびに「（指定なし）」に戻ります。\n"
+                             "指定した値は、録画の結果と記録（.json）に残ります。")
         ToolTip(self.c_detail, "録画ファイルの横に、機器から届いた音声の「時刻」と「サンプルの数」の一覧（.音声の時刻.csv）も残します。\n"
                                "機器の時刻の付け方や、音声のずれ方を、あとでくわしく調べるためのものです。\n"
                                "1時間で 1〜2MB ほどです。録画するファイルの中身は変わりません。")
@@ -3790,6 +3818,13 @@ class RecordWindow:
         if d:
             self.v_dir.set(os.path.normpath(d))
             self.update_space()
+
+    def abuf(self):
+        """音声の受け取りの大きさ（ミリ秒）。指定なしなら 0"""
+        try:
+            return int(self.v_abuf.get().split()[0])
+        except (ValueError, IndexError):
+            return 0
 
     def selection(self):
         """今選ばれている (映像の機器, 音声の機器か None, 映像の端子の番号, 音声の端子の番号)"""
@@ -4021,6 +4056,7 @@ class RecordWindow:
                 messagebox.showwarning(APP_TITLE, "映像の機器が選ばれていません。", parent=self.win)
             return
         srv = self.open_meter() if audio else None
+        abuf = self.abuf()
         live = bool(self.v_live.get()) and not self.live_broken
         if live:
             # つなぎっぱなし：この ffmpeg が、窓を開いている間ずっと機器につながる。録画は、ここから受け取ったものを書くだけ
@@ -4034,7 +4070,7 @@ class RecordWindow:
             fd, log_path = tempfile.mkstemp(prefix="avs_maker_live_", suffix=".log")
             logf = os.fdopen(fd, "wb")
             cmd = build_live_capture_cmd(ff, video, audio, vpin, apin, feed.vport, feed.aport,
-                                         srv.getsockname()[1] if srv else None, progress=prog_path)
+                                         srv.getsockname()[1] if srv else None, progress=prog_path, audio_buf=abuf)
             try:
                 proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logf,
                                         creationflags=NOCONSOLE)
@@ -4051,9 +4087,9 @@ class RecordWindow:
             self.idle = {"proc": proc, "err": [], "kind": "idle", "live": True, "feed": feed, "cmd": cmd, "t0": time.time(),
                          "prog_path": prog_path, "prog_pos": 0, "prog_cur": {}, "prog": {}, "log_path": log_path,
                          "log_pos": 0, "clock": clock, "overflow": 0, "video": video, "audio": audio,
-                         "pin": self.v_pin.get(), "tap": None}
+                         "pin": self.v_pin.get(), "tap": None, "abuf": abuf}
         else:
-            cmd = build_preview_cmd(ff, video, audio, vpin, apin, srv.getsockname()[1] if srv else None)
+            cmd = build_preview_cmd(ff, video, audio, vpin, apin, srv.getsockname()[1] if srv else None, audio_buf=abuf)
             try:
                 proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         creationflags=NOCONSOLE)
@@ -4156,7 +4192,7 @@ class RecordWindow:
                 return
         idle = self.idle
         if idle and idle.get("live") and idle["feed"].alive and not retried and idle["video"] == video \
-                and (idle["audio"] or None) == (audio or None):
+                and (idle["audio"] or None) == (audio or None) and idle.get("abuf", 0) == self.abuf():
             self.start_live(ff, idle, folder, minutes, codec, delay)
             return
         # 「つなぎっぱなしで録る」に印があるのに、今までの方式で録ることになった理由（結果に出す。調べるため）
@@ -4188,7 +4224,7 @@ class RecordWindow:
         srv = self.open_meter() if (preview and audio) else None
         cmd = build_record_cmd(ff, video, audio, out, codec[1], vpin, apin, minutes * 60, progress=prog_path,
                                preview=preview, meter_port=srv.getsockname()[1] if srv else None, measure=True,
-                               delay_ms=delay)
+                               delay_ms=delay, audio_buf=self.abuf())
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE if preview else subprocess.DEVNULL,
@@ -4206,7 +4242,8 @@ class RecordWindow:
                "prog_path": prog_path, "prog_pos": 0, "prog_cur": {}, "kind": "rec",
                "log_path": log_path, "log_pos": 0, "clock": AudioClock(), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
                "detail": bool(self.v_detail.get()), "delay": delay,
-               "dup_log": [], "dup_last": (0, 0), "why_not_live": getattr(self, "why_not_live", "")}
+               "dup_log": [], "dup_last": (0, 0), "why_not_live": getattr(self, "why_not_live", ""),
+               "abuf": self.abuf()}
         self.job = job
         self.pv_frame = self.pv_shown = None
         if preview:
@@ -4268,7 +4305,8 @@ class RecordWindow:
                "log_path": log_path, "log_pos": 0, "clock": AudioClock(), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
                "detail": bool(self.v_detail.get()), "delay": delay, "dup_log": [], "dup_last": (0, 0),
                "live": True, "r": r, "idle": idle, "base": (num("dup_frames"), num("drop_frames")),
-               "head": ck.start, "drift0": drift, "capture_cmd": idle["cmd"], "connected": r["N"] / feed.FPS}
+               "head": ck.start, "drift0": drift, "capture_cmd": idle["cmd"], "connected": r["N"] / feed.FPS,
+               "abuf": idle.get("abuf", 0)}
         idle["tap"] = {"t0": r["N"] / feed.FPS, "clock": job["clock"], "err": job["err"], "job": job}
         self.job = job
         q = self.q
@@ -4426,6 +4464,10 @@ class RecordWindow:
         text = f"機器につないでから {fmt_clock(now)}"
         if idle["audio"]:
             text += f" ／ 音声の少ないかたまり：合計 {ck.short:,} 個（この 1 分 {recent} 個）"
+            if idle.get("abuf"):
+                # 調べているとき：かたまりの大きさが違うと「個数」では比べられないので、足りないサンプルの合計と、大きさの内訳も出す
+                text += (f"\n受け取りの大きさ {idle['abuf']} ミリ秒 ／ 足りないサンプル：合計 {ck.short_samples:,}"
+                         f" ／ かたまり：{ck.size_text(3) or '-'}")
         if self.live_note.cget("text") != text:
             self.live_note.config(text=text)
 
@@ -4689,6 +4731,7 @@ class RecordWindow:
                  f"録画した時間（時計）: {el:.1f} 秒 ／ ffmpeg の終わり方: {code}"
                  + ((f"（{job['stop_reason']}）" if job.get("stop_reason") else "（止めるボタン）") if job["stopping"] else ""),
                  f"音声を遅らせる: {job.get('delay', 0):+d} ミリ秒",
+                 *([f"音声の受け取りの大きさ（調べる用）: {job['abuf']} ミリ秒"] if job.get("abuf") else []),
                  *(["ドライバ: " + " ／ ".join(f"{d['name']} {d['version']}（{d['date']}）" for d in self.drivers[:4])]
                    if self.drivers else []),
                  *([f"つなぎっぱなしで録らなかった理由: {job['why_not_live']}"] if job.get("why_not_live") else []),
@@ -4727,6 +4770,8 @@ class RecordWindow:
                              f"（プラス＝時刻のわりに音が足りない。{el / 60:.0f} 分で）")
                 lines.append(f"  内訳: 時刻の飛び {ck.gaps} 回（合計 {ck.gap_total:+.3f} 秒）／ "
                              f"サンプルの少ないかたまり {ck.short:,} 個（合計 {ck.short_total:.3f} 秒）／ 音声のかたまり {ck.count:,} 個")
+                if job.get("abuf"):
+                    lines.append(f"  かたまりの大きさの内訳（調べる用。足りないサンプルの合計 {ck.short_samples:,}）: {ck.size_text(6)}")
                 if ck.short_list:
                     lines.append("  サンプルの少ないかたまりの出方（音がプツッとなりうる所。録画の中の位置で、何分台に何個）: "
                                  + minute_counts(ck.short_list))
@@ -4834,6 +4879,8 @@ class RecordWindow:
             "dup_drop_log": job.get("dup_log", []), "command": job["cmd"],
             "live": bool(job.get("live")), "why_not_live": job.get("why_not_live", ""),
             "drivers": self.drivers, "connected_seconds_at_start": round(job.get("connected", 0.0), 2),
+            "audio_buffer_ms": job.get("abuf") or None,
+            "audio_packet_sizes": {str(k): v for k, v in sorted(ck.sizes.items())},
         }
         if job.get("live"):
             r = job["r"]
@@ -4842,7 +4889,8 @@ class RecordWindow:
                          "live_drift_at_start": round(job["drift0"], 4), "live_queue_max": r["vmax"],
                          "audio_start": job["head"], "live_overflow": r["overflow"],
                          "live_received_samples": job.get("received"), "live_untouched": job.get("untouched"),
-                         "session_short_list": list(job["idle"]["clock"].short_list)})
+                         "session_short_list": list(job["idle"]["clock"].short_list),
+                         "session_packet_sizes": {str(k): v for k, v in sorted(job["idle"]["clock"].sizes.items())}})
         try:
             path = os.path.splitext(job["out"])[0] + ".録画の記録.json"
             with open(path, "w", encoding="utf-8") as f:
