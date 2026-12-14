@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.17.2"
+APP_VERSION = "1.17.3"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3181,18 +3181,23 @@ def live_writers(r, proc, asrv):
                 except (OSError, ValueError):
                     ok = False
                     r["failed"] = True
+        r["vstate"] = "映像を渡し終えて、閉じるところ"
         try:
             proc.stdin.close()
-        except (OSError, ValueError):
-            pass
+            r["vstate"] = "映像を渡し終えて、閉じた"
+        except (OSError, ValueError) as e:
+            r["vstate"] = f"映像を閉じるときに失敗: {e!r}"
 
     def audio():
         conn = None
+        r["astate"] = "書く側の ffmpeg がつなぎに来るのを待っている"
         try:
             conn, _ = asrv.accept()
             conn.settimeout(None)
-        except OSError:
+            r["astate"] = "音声を渡している"
+        except OSError as e:
             r["failed"] = True
+            r["astate"] = f"書く側の ffmpeg がつなぎに来なかった: {e!r}"
         finally:
             try:
                 asrv.close()
@@ -3209,11 +3214,15 @@ def live_writers(r, proc, asrv):
                     conn = None
                     r["failed"] = True
         if conn is not None:
+            r["astate"] = "音声を渡し終えて、閉じるところ"
             try:
                 conn.shutdown(socket.SHUT_WR)
                 conn.close()
-            except OSError:
-                pass
+                r["astate"] = "音声を渡し終えて、閉じた"
+            except OSError as e:
+                r["astate"] = f"音声を閉じるときに失敗: {e!r}"
+    r["vstate"] = "映像を渡している"
+    r["astate"] = "音声なし"
     threading.Thread(target=video, daemon=True).start()
     if r["audio"]:
         threading.Thread(target=audio, daemon=True).start()
@@ -4308,15 +4317,8 @@ class RecordWindow:
         proc = job["proc"]
         if job.get("live"):
             # つなぎっぱなし：ここまでのコマで渡すのをやめる。書く側の ffmpeg は、入力が終わるとファイルを閉じて終わる
+            job["stop_t"] = time.time()
             job["idle"]["feed"].end(job["r"])
-
-            def force_live():
-                if self.job is job and proc.poll() is None:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-            self.win.after(180000, force_live)      # ためてある分を書き終えるのを待つ（遅いディスクでも、数十秒で終わる）
             return
         try:                                  # q を送ると、ffmpeg がファイルをきちんと閉じてから終わる
             proc.stdin.write(b"q")
@@ -4340,6 +4342,39 @@ class RecordWindow:
         self.win.after(4000, unblock)
         self.win.after(15000, force)
 
+    def live_state(self, job):
+        """つなぎっぱなしの録画が、今どこまで進んでいるか（止まらないときに、どこで止まっているかを見るため）"""
+        r, proc = job["r"], job["proc"]
+        code = proc.poll()
+        left = (r["E"] - r["apos"]) if (r["E"] is not None and r["audio"]) else 0
+        return (f"書く側の ffmpeg: {'動いている' if code is None else f'終わった（{code}）'} ／ {r.get('vstate', '-')}"
+                f"（待ち {r['vq'].qsize()} コマ）／ {r.get('astate', '-')}"
+                + (f"（あと {left:,} サンプル・待ち {r['aq'].qsize()} 個）" if r["audio"] else "")
+                + (f" ／ 受け取りの失敗: {job['idle']['feed'].error}" if job["idle"]["feed"].error else ""))
+
+    def watch_live_stop(self, job):
+        """止めてから、書く側の ffmpeg が終わるのを見張る。ためてある分を書いている間は待つ。
+        渡し終えたのに 20 秒たっても終わらなければ、強制的に終わらせて、どこで止まっていたかを結果に残す"""
+        if not job.get("stop_t") or job.get("killed"):
+            return
+        waited = time.time() - job["stop_t"]
+        r = job["r"]
+        busy = r["vq"].qsize() > 0                       # まだ書く分が残っている（遅いディスクなど）
+        if waited > 3:
+            try:
+                self.msg.config(text=f"止めています…（{waited:.0f} 秒）\n" + self.live_state(job))
+            except tk.TclError:
+                pass
+        if (waited > 20 and not busy) or waited > 240:
+            job["killed"] = True
+            job["bad"] = True
+            job["stuck"] = self.live_state(job)
+            job["stop_reason"] = (job.get("stop_reason") or "止めるボタン") + f"。書く側の ffmpeg が {waited:.0f} 秒たっても終わらなかったので、強制的に終わらせました（ファイルの索引がなく、開けないことがあります）"
+            try:
+                job["proc"].kill()
+            except OSError:
+                pass
+
     def update_stat(self):
         job = self.job
         if not job:
@@ -4359,6 +4394,7 @@ class RecordWindow:
             job["prog"] = {"frame": str(r["vsent"]), "fps": ip.get("fps", "-"), "speed": ip.get("speed", "-"),
                            "dup_frames": cnt("dup_frames", job["base"][0]), "drop_frames": cnt("drop_frames", job["base"][1])}
             self.note_dup(job)
+            self.watch_live_stop(job)
             if not job["stopping"]:
                 if r["lost"]:
                     job["stop_reason"] = "機器との接続が切れたので、そこまでを保存しました"
@@ -4457,7 +4493,28 @@ class RecordWindow:
                     if "real-time buffer" in data:
                         owner["overflow"] += 1
                 elif kind == "end":
-                    self.finish(owner, data)
+                    try:
+                        self.finish(owner, data)
+                    except Exception:
+                        # 結果をまとめる途中の失敗で、画面が止まったままにならないようにする（内容は結果に残す）
+                        import traceback
+                        tb = traceback.format_exc()
+                        self.job = None
+                        if owner.get("live"):
+                            try:
+                                owner["idle"]["feed"].detach(owner["r"])
+                                owner["idle"]["tap"] = None
+                            except Exception:
+                                pass
+                        self.report = (f"avs-maker v{APP_VERSION} ／ 録画（試験版）：結果をまとめる途中で失敗しました\n"
+                                       f"ファイル: {owner.get('out')}\nffmpeg の終わり方: {data}\n\n{tb}")
+                        try:
+                            self.set_busy(False)
+                            self.b_copy.config(state="normal")
+                            self.msg.config(foreground="#b00020", text="録画は終わりましたが、結果をまとめる途中で失敗しました。"
+                                            "「結果をコピー」を押して、内容を貼り付けてください。\n" + tb.strip().splitlines()[-1])
+                        except tk.TclError:
+                            pass
         except queue.Empty:
             pass
         try:
@@ -4480,6 +4537,19 @@ class RecordWindow:
             self.win.after(15, self.poll)                   # プレビューを滑らかにするため、細かく見に行く
         except tk.TclError:
             pass
+        except Exception:
+            # 表示の途中の思わぬ失敗で、見張りが止まったままにならないようにする（1回だけ知らせて、続ける）
+            import traceback
+            if not getattr(self, "poll_err", ""):
+                self.poll_err = traceback.format_exc()
+                try:
+                    self.msg.config(foreground="#b00020", text="表示の途中で失敗しました（録画は続いています）：" + self.poll_err.strip().splitlines()[-1])
+                except tk.TclError:
+                    pass
+            try:
+                self.win.after(15, self.poll)
+            except tk.TclError:
+                pass
 
     def finish(self, job, code):
         self.update_stat()
@@ -4583,6 +4653,8 @@ class RecordWindow:
                                  + (f" ／ ファイルの映像 {ff_:,} コマ・音声 {fa:.3f} 秒" if (fa is not None and ff_ is not None) else "")
                                  + (f" ／ 頭を無音で埋めた {r['pad']} サンプル" if r["pad"] else "")
                                  + ("  ※数が合いません。この結果を貼って知らせてください" if bad else "（合っています）"))
+                    if job.get("stop_t"):
+                        lines.append(f"止めてから、ファイルが閉じるまで: {time.time() - job['stop_t']:.1f} 秒")
                     lines.append(f"書き込み待ちの最大: {r['vmax']} コマ（{LiveFeed.VQ_MAX} を超えると、録画をそこで止めます）"
                                  + ("  ※超えたので、録画は途中までです" if r["overflow"] else "")
                                  + ("  ※書く側の ffmpeg が途中で止まりました" if r.get("failed") else ""))
@@ -4601,6 +4673,10 @@ class RecordWindow:
             self.write_sidecar(job, code, el, info if fp else None)
         else:
             lines.append("ファイルができませんでした（または、小さすぎます）。")
+        if job.get("stuck"):
+            lines.append("止まっていた所: " + job["stuck"])
+        if getattr(self, "poll_err", ""):
+            lines += ["表示の途中の失敗:", self.poll_err]
         lines.append("")
         def quote(cmd):
             return " ".join(f'"{c}"' if (" " in c or "," in c) else c for c in cmd)
