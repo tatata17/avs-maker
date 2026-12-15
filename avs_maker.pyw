@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.19.0"
+APP_VERSION = "1.20.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3227,6 +3227,251 @@ class LiveFeed:
                     self.rec = None
 
 
+# ---- ドライバを通さない取り込み（v1.20.0 から。別のプログラムが USB から直接読み、このパソコン内の通信で渡してくれる） ----
+DIRECT_NAME = "GV-USB2（ドライバを通さない取り込み）"
+DIRECT_INPUT = "0x14"                 # 取得プログラムに渡す入力の指定（録画の設定ファイルの direct_input で変えられる）
+DIRECT_VHEAD = "<4sIdIIII"            # 映像の頭 32 バイト：印 GVF1・通し番号・届き終わった時刻・受け取ったバイト数・USB のエラー数・USB のフレーム番号・予備
+DIRECT_AHEAD = "<4sdQII"              # 音声の頭 28 バイト：印 GVA1・届いた時刻・このかたまりより前のサンプル数・中身のバイト数・USB のフレーム番号
+
+
+def direct_python():
+    """取得プログラムを動かす Python。このソフトが pythonw で動いていれば、同じ場所の python を使う"""
+    exe = sys.executable or "python"
+    d, name = os.path.split(exe)
+    if name.lower().startswith("pythonw"):
+        cand = os.path.join(d, "python" + name[7:])
+        if os.path.isfile(cand):
+            return cand
+    return exe
+
+
+def build_direct_cmd(python, script, vport, aport, inp=DIRECT_INPUT):
+    return [python, "-X", "utf8", "-u", script, "--serve", "--video-port", str(vport), "--audio-port", str(aport),
+            "--input", str(inp)]
+
+
+def yuyv_preview(buf):
+    """720x480 の YUYV（1コマ）から、プレビュー用の小さい RGB を作る。上のフィールドだけ使う（くし状のぎざぎざを出さない）"""
+    a = np.frombuffer(buf, dtype=np.uint8).reshape(480, 1440)[0::2]
+    y = a[:, 0::4]
+    lut_y = np.clip((np.arange(256) - 16) * (255 / 219), 0, 255).astype(np.uint8)
+    lut_c = np.clip((np.arange(256) - 128) * (255 / 224) + 128, 0, 255).astype(np.uint8)
+    ycc = np.dstack((lut_y[y], lut_c[a[:, 1::4]], lut_c[a[:, 3::4]]))
+    img = Image.fromarray(ycc, "YCbCr").convert("RGB").resize((REC_PV_W, REC_PV_H), Image.BILINEAR)
+    return img.tobytes()
+
+
+class DirectFeed(LiveFeed):
+    """ドライバを通さない取り込みのプログラムから、映像と音声を受け取る。録画の開始と終了は LiveFeed と同じ（番号で切り出すだけ）。
+    ・映像：頭 32 バイト ＋ 1コマ。通し番号が飛んでいたら（取得側が落とした）、前のコマをもう1回入れて長さを保ち、位置を覚える
+    ・音声：頭 28 バイト ＋ PCM。値はそのまま。取得側の数え方と、こちらが受け取った数が合うかを見る
+    ・映像と音声の位置合わせ：届いた時刻から出す。時刻は遅れる向きにしか揺れないので、区切り（BLOCK サンプル）ごとに、
+      いちばん早い受け取りを基準にする。off ＝「コマ番号 ÷ コマ数」と「サンプル番号 ÷ 48000」の時刻の差（秒）"""
+    BLOCK = 96000                    # 位置合わせを出す区切り（2 秒ぶんの音声）
+    FILL_MAX = 300
+
+    def __init__(self):
+        super().__init__()
+        self.t_open = time.time()
+        self.filled = 0              # 取得側が落としたので、前のコマで埋めたコマ数
+        self.fill_log = []           # その位置（こちらのコマ番号）
+        self.bad_log = []            # 乱れた可能性のあるコマ（大きさが違う・USB のエラー）
+        self.bad = 0
+        self.agaps = []              # 取得側の数え方と合わなかった所 (こちらのサンプル番号, 差)
+        self.sent_samples = None     # 取得側が数えた、ここまでのサンプル数
+        self.mlock = threading.Lock()
+        self.vmin = self.amin = float("inf")
+        self.next_block = self.BLOCK
+        self.blocks = []             # まだ画面側が読んでいない off の一覧
+        self.offs = []               # 最近の off（録画を始めるときに使う）
+        self.latest = None           # いちばん新しいコマ（プレビュー用）
+        self.pv_event = threading.Event()
+        self.on_preview = None       # プレビューの絵（RGB のバイト列）を受け取る関数
+        self.mq = queue.Queue(maxsize=60)   # 音量メーター・音出し用。受け取る側が遅れたら捨てる（録画には関係しない）
+
+    def start(self, audio=True):
+        super().start(audio)
+        threading.Thread(target=self._preview_loop, daemon=True).start()
+
+    def close(self):
+        super().close()
+        self.pv_event.set()
+
+    def offset(self):
+        """今の off（秒）。まだ出せないときは None"""
+        with self.mlock:
+            if self.offs:
+                recent = sorted(self.offs[-5:])
+                return recent[len(recent) // 2]
+            if self.vmin < float("inf") and self.amin < float("inf"):
+                return self.amin - self.vmin + 1 / self.FPS
+        return None
+
+    def take_blocks(self):
+        with self.mlock:
+            out, self.blocks = self.blocks, []
+        return out
+
+    def _preview_loop(self):
+        while self.alive:
+            self.pv_event.wait(1.0)
+            self.pv_event.clear()
+            buf, cb = self.latest, self.on_preview
+            if buf is None or cb is None:
+                continue
+            try:
+                cb(yuyv_preview(buf))
+            except Exception:
+                pass
+
+    def _deliver(self, buf):
+        """1コマを数えて、録画中なら書く側へ渡す（LiveFeed の受け取りと同じ決まり）"""
+        with self.vlock:
+            idx = self.vframes
+            self.vframes += 1
+            r = self.rec
+            if r is not None and r["M"] is None and idx >= r["N"]:
+                if r["vq"].qsize() >= self.VQ_MAX:
+                    r["M"] = idx
+                    r["overflow"] = True
+                    r["vq"].put(None)
+                    return
+                r["vq"].put(buf)
+                r["vsent"] += 1
+                r["vmax"] = max(r["vmax"], r["vq"].qsize())
+                if r["limit"] and r["vsent"] >= r["limit"]:
+                    r["M"] = idx + 1
+                    r["auto"] = True
+                    r["vq"].put(None)
+
+    @staticmethod
+    def _recv(conn, n):
+        buf = bytearray(n)
+        view, got = memoryview(buf), 0
+        while got < n:
+            k = conn.recv_into(view[got:], n - got)
+            if not k:
+                raise EOFError
+            got += k
+        return buf
+
+    def _read_video(self):
+        import struct
+        conn, T = None, 1 / self.FPS
+        hsize = struct.calcsize(DIRECT_VHEAD)
+        expect, prev = None, None
+        try:
+            conn, _ = self.vsrv.accept()
+            self.vsrv.close()
+            conn.settimeout(None)
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * self.FRAME)
+            while True:
+                mark, idx, t, nbytes, errs, _usb, _r = struct.unpack(DIRECT_VHEAD, self._recv(conn, hsize))
+                if mark != b"GVF1":
+                    raise ValueError(f"映像の頭の印が違います（{bytes(mark)!r}）")
+                buf = self._recv(conn, self.FRAME)
+                if expect is not None and idx > expect and prev is not None:
+                    for _ in range(min(idx - expect, self.FILL_MAX)):       # 取得側が落としたコマ：前のコマで埋める
+                        if len(self.fill_log) < 5000:
+                            self.fill_log.append(self.vframes)
+                        self.filled += 1
+                        self._deliver(prev)
+                expect = idx + 1
+                n = self.vframes
+                if nbytes != self.FRAME or errs:
+                    self.bad += 1
+                    if len(self.bad_log) < 5000:
+                        self.bad_log.append(n)
+                with self.mlock:
+                    self.vmin = min(self.vmin, t - n * T)
+                self._deliver(buf)
+                prev = buf
+                self.latest = buf
+                self.pv_event.set()
+        except (OSError, EOFError) as e:
+            self.error = self.error or f"映像の受け取り: {e!r}"
+        except Exception as e:
+            self.error = self.error or f"映像の受け取り（想定外）: {e!r}"
+        finally:
+            self.alive = False
+            with self.vlock:
+                r = self.rec
+                if r is not None and r["M"] is None:
+                    r["M"] = self.vframes
+                    r["lost"] = True
+                    r["vq"].put(None)
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _read_audio(self):
+        import struct
+        conn = None
+        hsize = struct.calcsize(DIRECT_AHEAD)
+        base = None
+        try:
+            conn, _ = self.asrv.accept()
+            self.asrv.close()
+            conn.settimeout(None)
+            while True:
+                mark, t, before, nbytes, _usb = struct.unpack(DIRECT_AHEAD, self._recv(conn, hsize))
+                if mark != b"GVA1":
+                    raise ValueError(f"音声の頭の印が違います（{bytes(mark)!r}）")
+                if nbytes % 4 or nbytes > 1 << 24:
+                    raise ValueError(f"音声のかたまりの大きさが変です（{nbytes}）")
+                if not nbytes:
+                    continue
+                data = bytes(self._recv(conn, nbytes))
+                with self.alock:
+                    a0 = self.asamples
+                    if base is None:
+                        base = before - a0
+                    elif before - base != a0 and len(self.agaps) < 500:
+                        self.agaps.append((a0, before - base - a0))
+                        base = before - a0
+                    self.asamples += nbytes // 4
+                    self.sent_samples = before + nbytes // 4
+                    self.ring.append((a0, data))
+                    r = self.rec
+                    if r is not None and r["audio"] and not r["adone"]:
+                        self._pump_audio(r)
+                        keep = min(r["apos"], self.asamples - self.RING_SEC * self.RATE)
+                    else:
+                        keep = self.asamples - self.RING_SEC * self.RATE
+                    while self.ring and self.ring[0][0] + len(self.ring[0][1]) // 4 < keep:
+                        self.ring.pop(0)
+                    end = self.asamples
+                with self.mlock:
+                    self.amin = min(self.amin, t - end / self.RATE)
+                    if end >= self.next_block:
+                        self.next_block = end + self.BLOCK
+                        if self.vmin < float("inf"):
+                            off = self.amin - self.vmin + 1 / self.FPS
+                            self.blocks.append(off)
+                            self.offs.append(off)
+                            del self.offs[:-5]
+                        self.vmin = self.amin = float("inf")
+                try:
+                    self.mq.put_nowait(data)
+                except queue.Full:
+                    pass
+        except Exception as e:
+            self.error = self.error or f"音声の受け取り: {e!r}"
+        finally:
+            with self.alock:
+                r = self.rec
+                if r is not None and r["audio"] and not r["adone"]:
+                    r["adone"] = True
+                    r["aq"].put(None)
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+
 def live_writers(r, proc, asrv):
     """受け渡しの列から、ファイルに書く ffmpeg へ流す2本のスレッドを動かす（映像は標準入力、音声はこのパソコン内の通信）。
     書く側が先に終わってしまったときも、列は空にし続ける（つないでいる ffmpeg を詰まらせないため）"""
@@ -3794,6 +4039,9 @@ class RecordWindow:
         except (TypeError, ValueError):
             pass
         self.v_live.set(bool(saved.get("live", True)))
+        self.v_direct = tk.BooleanVar(value=bool(saved.get("direct", False)))
+        self.direct_script = saved.get("direct_script") if isinstance(saved.get("direct_script"), str) else ""
+        self.direct_input = saved.get("direct_input") if isinstance(saved.get("direct_input"), str) else DIRECT_INPUT
         if isinstance(saved.get("folder"), str) and os.path.isdir(saved["folder"]):
             self.v_dir.set(saved["folder"])
         if saved.get("codec") in [c[0] for c in REC_CODECS]:
@@ -3866,6 +4114,19 @@ class RecordWindow:
                              "変えると、機器につなぎ直します（つないでからの時間と数は 0 に戻ります）。\n"
                              "この欄は保存しません。窓を開くたびに「（指定なし）」に戻ります。\n"
                              "指定した値は、録画の結果と記録（.json）に残ります。")
+        drow = ttk.Frame(f)
+        drow.grid(row=10, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 8))
+        self.c_direct = ttk.Checkbutton(drow, text="ドライバを通さずに録る（試験）", variable=self.v_direct, command=self.on_direct)
+        self.c_direct.pack(side="left")
+        self.b_direct = ttk.Button(drow, text="取得プログラムを選ぶ…", command=self.choose_direct)
+        self.b_direct.pack(side="left", padx=6)
+        self.l_direct = ttk.Label(drow, text="", foreground="#666666")
+        self.l_direct.pack(side="left")
+        ToolTip(self.c_direct, "純正のドライバを通さず、別の取得プログラム（gvusb2_capture.py）が USB から直接読んだ映像と音声を録ります。\n"
+                               "機器のドライバを libusbK に切り替えてあるときだけ使えます（切り替えは、取得プログラムの側の画面で行います）。\n"
+                               "音声は、届いたものを切り出すだけで、値は変えません。取得側が落としたコマは、前のコマで埋めて、位置を記録します。\n"
+                               "外すと、今までどおり純正のドライバ（上の機器の選択）で録ります。")
+        self.show_direct_path()
         ToolTip(self.c_detail, "録画ファイルの横に、機器から届いた音声の「時刻」と「サンプルの数」の一覧（.音声の時刻.csv）も残します。\n"
                                "機器の時刻の付け方や、音声のずれ方を、あとでくわしく調べるためのものです。\n"
                                "1時間で 1〜2MB ほどです。録画するファイルの中身は変わりません。")
@@ -4274,8 +4535,166 @@ class RecordWindow:
             self.pv_note.config(text="機器を調べるため、映像を止めました。調べ終わったら、「映像を出す」で出し直せます。")
         self.app.check_capture_devices()
 
+    # ----- ドライバを通さない取り込み
+    def show_direct_path(self):
+        p = self.direct_script
+        self.l_direct.config(text=(p if len(p) <= 60 else "…" + p[-58:]) if p else "（取得プログラムが選ばれていません）")
+
+    def choose_direct(self):
+        path = filedialog.askopenfilename(parent=self.win, title="取得プログラム（gvusb2_capture.py）を選ぶ",
+                                          initialdir=os.path.dirname(self.direct_script) if self.direct_script else None,
+                                          filetypes=[("取得プログラム", "*.py"), ("すべて", "*.*")])
+        if not path:
+            return False
+        self.direct_script = path
+        self.show_direct_path()
+        self.save_settings()
+        if self.v_direct.get():
+            self.on_direct()
+        return True
+
+    def on_direct(self):
+        """「ドライバを通さずに録る」を切り替えたら、その方式で映像を出し直す"""
+        if self.v_direct.get() and not os.path.isfile(self.direct_script):
+            if not self.choose_direct():
+                self.v_direct.set(False)
+            return
+        self.save_settings()
+        self.want_idle = True
+        if self.job:
+            return
+        self.stop_idle(wait=True)
+        self.win.after(400, self.auto_idle)
+
+    def start_direct_idle(self, quiet=False):
+        """取得プログラムを動かして、映像と音声を受け取り始める（録画はしない）"""
+        script = self.direct_script
+        if not os.path.isfile(script):
+            if not quiet:
+                messagebox.showwarning(APP_TITLE, "取得プログラムが選ばれていません。「取得プログラムを選ぶ…」で gvusb2_capture.py を選んでください。", parent=self.win)
+            else:
+                self.pv_note.config(text="取得プログラムが見つかりません。「取得プログラムを選ぶ…」で選んでください。")
+            return
+        if not HAS_IMG:
+            self.pv_note.config(text="ドライバを通さない取り込みには、numpy と Pillow が必要です。")
+            return
+        try:
+            feed = DirectFeed()
+        except OSError as e:
+            self.pv_note.config(text=f"受け口を開けませんでした：{e}")
+            return
+        fd, prog_path = tempfile.mkstemp(prefix="avs_maker_direct_", suffix=".txt")
+        os.close(fd)
+        fd, log_path = tempfile.mkstemp(prefix="avs_maker_direct_", suffix=".log")
+        logf = os.fdopen(fd, "wb")
+        cmd = build_direct_cmd(direct_python(), script, feed.vport, feed.aport, self.direct_input)
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logf,
+                                    cwd=os.path.dirname(script) or None, creationflags=NOCONSOLE)
+        except OSError as e:
+            feed.close()
+            self.pv_note.config(text=f"取得プログラムを動かせませんでした：{e}")
+            return
+        finally:
+            logf.close()
+        feed.start(audio=True)
+        clock = AudioClock()
+        clock.keep_rows = False
+        clock.feed_values(0.0, 48000, 0)
+        idle = {"proc": proc, "err": [], "kind": "idle", "live": True, "direct": True, "feed": feed, "cmd": cmd, "t0": time.time(),
+                "prog_path": prog_path, "prog_pos": 0, "prog_cur": {}, "prog": {}, "log_path": log_path,
+                "log_pos": 0, "clock": clock, "overflow": 0, "video": DIRECT_NAME, "audio": DIRECT_NAME,
+                "pin": "-", "tap": None, "abuf": 0, "off0": None, "ready": False, "fps_mark": (time.time(), 0), "fps": "-"}
+        self.idle = idle
+        self.pv_frame = self.pv_shown = None
+
+        def on_preview(rgb):
+            self.pv_frame = rgb
+            self.pv_time = time.time()
+        feed.on_preview = on_preview
+        self.start_player()
+
+        def read_out():
+            try:
+                for raw in proc.stdout:
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if line == "READY":
+                        idle["ready"] = True
+                    elif line:
+                        self.q.put(("err", idle, line))
+            except (OSError, ValueError):
+                pass
+            try:
+                proc.wait()
+            except OSError:
+                pass
+            self.q.put(("end", idle, proc.returncode))
+
+        def read_meter():
+            import array
+            player = self.player
+            held, primed = bytearray(), False
+            lead = int(REC_METER_RATE * 4 * REC_SOUND_LEAD)
+            while feed.alive:
+                try:
+                    chunk = feed.mq.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if player is not None and player is self.player and self.v_sound_on:
+                    try:
+                        if not primed:
+                            held += chunk
+                            if len(held) >= lead:
+                                player.stdin.write(bytes(held))
+                                player.stdin.flush()
+                                held, primed = bytearray(), True
+                        else:
+                            player.stdin.write(chunk)
+                            player.stdin.flush()
+                    except (OSError, ValueError):
+                        player = None
+                elif primed or held:
+                    held, primed = bytearray(), False
+                a = array.array("h")
+                a.frombytes(chunk)
+                if sys.byteorder == "big":
+                    a.byteswap()
+                if len(a) >= 8:
+                    left = max(abs(x) for x in a[0::8]) / 32768.0
+                    right = max(abs(x) for x in a[1::8]) / 32768.0
+                    self.level = [max(left, self.level[0] * 0.985), max(right, self.level[1] * 0.985)]
+                    self.level_time = time.time()
+        threading.Thread(target=read_out, daemon=True).start()
+        threading.Thread(target=read_meter, daemon=True).start()
+        self.b_idle.config(text="映像を止める")
+        self.pv_note.config(text="録画はしていません。ドライバを通さない取り込みの映像と音量を表示しています。")
+
+    def direct_tick(self, idle):
+        """ドライバを通さない取り込みの様子を、今までの表示・記録のしくみに合わせて写す。
+        ・足したコマ ＝ 取得側が落としたので、前のコマで埋めた数
+        ・音声の時計 ＝ 映像と音声の位置の差（off）の変わり方。2 秒ごとに1点（プラス＝映像のわりに音が足りない）"""
+        feed = idle["feed"]
+        t0, n0 = idle["fps_mark"]
+        now = time.time()
+        if now - t0 >= 1.0:
+            idle["fps"] = f"{(feed.vframes - n0) / (now - t0):.2f}"
+            idle["fps_mark"] = (now, feed.vframes)
+        idle["prog"] = {"dup_frames": str(feed.filled), "drop_frames": "0", "fps": idle["fps"], "speed": "-"}
+        for off in feed.take_blocks():
+            if idle["off0"] is None:
+                idle["off0"] = off
+            ck = idle["clock"]
+            ck.feed_values(ck.samples / 48000 + (off - idle["off0"]), 48000, feed.BLOCK)
+            tap = idle.get("tap")
+            if tap:
+                c = tap["clock"]
+                c.feed_values(c.samples / 48000 + (off - tap["off0"]), 48000, feed.BLOCK)
+
     def start_idle(self, quiet=False):
         if self.job or self.idle:
+            return
+        if self.v_direct.get():
+            self.start_direct_idle(quiet)
             return
         ff = self.app.tool("ffmpeg")
         video, audio, vpin, apin = self.selection()
@@ -4356,6 +4775,14 @@ class RecordWindow:
         self.idle = None
         self.stop_player()
         proc = idle["proc"]
+        if idle.get("direct") and proc.poll() is None:
+            try:                             # 取得プログラムには、後片づけ（USB を止める）をしてから終わってもらう
+                proc.stdin.write(b"quit\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+                proc.wait(timeout=3)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
         try:
             proc.kill()                      # ファイルを書いていないので、そのまま止めてよい
         except OSError:
@@ -4379,7 +4806,16 @@ class RecordWindow:
         ff = self.app.tool("ffmpeg")
         video, audio, vpin, apin = self.selection()
         folder = self.v_dir.get().strip()
-        if not ff or not video:
+        direct = bool(self.v_direct.get())
+        if direct:
+            idle = self.idle
+            if not ff:
+                return
+            if not (idle and idle.get("direct") and idle["feed"].alive and idle["feed"].vframes > 0):
+                messagebox.showwarning(APP_TITLE, "ドライバを通さない取り込みの映像が、まだ来ていません。\n\n"
+                                       "「映像を出す」を押して、プレビューに映像が出てから、録画を始めてください。", parent=self.win)
+                return
+        elif not ff or not video:
             messagebox.showwarning(APP_TITLE, "映像の機器が選ばれていません。", parent=self.win)
             return
         if not os.path.isdir(folder):
@@ -4419,6 +4855,10 @@ class RecordWindow:
                     APP_TITLE, "エンコード中です。同時に録画すると、コマ落ちしやすくなります。録画を始めますか？", parent=self.win):
                 return
         idle = self.idle
+        if direct:
+            if idle and idle.get("direct") and idle["feed"].alive:
+                self.start_live(ff, idle, folder, minutes, codec, delay)
+            return
         if idle and idle.get("live") and idle["feed"].alive and not retried and idle["video"] == video \
                 and (idle["audio"] or None) == (audio or None) and idle.get("abuf", 0) == self.abuf():
             self.start_live(ff, idle, folder, minutes, codec, delay)
@@ -4517,6 +4957,10 @@ class RecordWindow:
             logf.close()
         ck = idle["clock"]
         drift = (ck.drift or 0.0) if (audio and asrv) else 0.0
+        direct = bool(idle.get("direct"))
+        off = feed.offset() if direct else None
+        if direct:
+            drift = off or 0.0           # ドライバを通さないとき：映像と音声の位置の差（届いた時刻から出したもの）
         r = feed.begin(bool(audio and asrv), delay, drift, int(round(minutes * 60 * feed.FPS)) if minutes > 0 else 0)
         live_writers(r, proc, asrv)
         ip = idle["prog"]
@@ -4534,8 +4978,14 @@ class RecordWindow:
                "detail": bool(self.v_detail.get()), "delay": delay, "dup_log": [], "dup_last": (0, 0),
                "live": True, "r": r, "idle": idle, "base": (num("dup_frames"), num("drop_frames")),
                "head": ck.start, "drift0": drift, "capture_cmd": idle["cmd"], "connected": r["N"] / feed.FPS,
-               "abuf": idle.get("abuf", 0)}
-        idle["tap"] = {"t0": r["N"] / feed.FPS, "clock": job["clock"], "err": job["err"], "job": job}
+               "abuf": idle.get("abuf", 0), "direct": direct}
+        idle["tap"] = {"t0": r["N"] / feed.FPS, "clock": job["clock"], "err": job["err"], "job": job, "off0": drift}
+        if direct:
+            job["clock"].keep_rows = False
+            job["clock"].feed_values(0.0, 48000, 0)
+            job["head"] = -drift
+            job["off_known"] = off is not None
+            job["fill0"], job["bad0"], job["agap0"] = feed.filled, feed.bad, len(feed.agaps)
         self.job = job
         q = self.q
 
@@ -4555,7 +5005,8 @@ class RecordWindow:
             delay = max(-REC_DELAY_MAX, min(REC_DELAY_MAX, int(float(self.v_delay.get() or 0))))
         except (ValueError, tk.TclError):
             delay = 0
-        data = {"audio_delay_ms": delay, "live": bool(self.v_live.get()), "folder": self.v_dir.get().strip(), "codec": self.v_codec.get()}
+        data = {"audio_delay_ms": delay, "live": bool(self.v_live.get()), "folder": self.v_dir.get().strip(), "codec": self.v_codec.get(),
+                "direct": bool(self.v_direct.get()), "direct_script": self.direct_script, "direct_input": self.direct_input}
         try:
             with open(REC_SETTINGS_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -4564,6 +5015,8 @@ class RecordWindow:
 
     def read_log(self, job):
         """ffmpeg の知らせのファイルを、前に読んだ所の続きから読む。音声の時刻の行は測るのに使い、それ以外を知らせとして残す"""
+        if job.get("direct") and job.get("kind") == "idle":
+            self.direct_tick(job)
         try:
             with open(job["log_path"], "rb") as f:
                 f.seek(job["log_pos"])
@@ -4637,6 +5090,8 @@ class RecordWindow:
         self.c_preview.config(state="disabled" if (busy or not HAS_PREVIEW) else "normal")
         self.c_detail.config(state="disabled" if busy else "normal")
         self.c_live.config(state="disabled" if busy else "normal")
+        self.c_direct.config(state="disabled" if busy else "normal")
+        self.b_direct.config(state="disabled" if busy else "normal")
         self.s_delay.config(state="disabled" if busy else "normal")
         for cb in self.combos.values():
             cb.config(state="disabled" if busy else "readonly")
@@ -4688,6 +5143,18 @@ class RecordWindow:
             return
         ck = idle["clock"]
         now = idle["feed"].vframes / LiveFeed.FPS
+        if idle.get("direct"):
+            feed = idle["feed"]
+            off = feed.offset()
+            text = (f"ドライバを通さない取り込み ／ つないでから {fmt_clock(now)} ／ 落としたコマ（前のコマで埋めた）{feed.filled:,} ／ "
+                    f"乱れたコマ {feed.bad:,}\n音声の数え方の食い違い {len(feed.agaps)} 回 ／ 映像と音声の位置の差 "
+                    + (f"{-off * 1000:+.1f} ミリ秒（音声が先なら ＋）" if off is not None else "（測っています…）")
+                    + (f" ／ つないでからの変わり方 {ck.drift * 1000:+.1f} ミリ秒" if ck.count > 1 else ""))
+            if not idle.get("ready") and not feed.vframes:
+                text = "取得プログラムの準備を待っています…"
+            if self.live_note.cget("text") != text:
+                self.live_note.config(text=text)
+            return
         recent = sum(1 for t in reversed(ck.short_list[-400:]) if t >= now - 60)
         text = f"機器につないでから {fmt_clock(now)}"
         if idle["audio"]:
@@ -4825,7 +5292,10 @@ class RecordWindow:
                         if owner.get("live"):
                             self.read_log(owner)
                         self.drop_idle_files(owner)
-                        retry = owner.get("live") and not self.live_broken and time.time() - owner["t0"] < 8 and not self.job
+                        retry = owner.get("live") and not self.live_broken and time.time() - owner["t0"] < 8 and not self.job \
+                            and not owner.get("direct")
+                        if owner.get("direct"):
+                            self.want_idle = False          # 勝手に何度もやり直さない（「映像を出す」を押したら、もう一度試す）
                         try:
                             self.b_idle.config(text="映像を出す（録画しない）")
                             if retry:
@@ -4838,7 +5308,9 @@ class RecordWindow:
                                 self.pv_note.config(text="つなぎっぱなしでは映像が出なかったので、今までの方式で出し直します。")
                                 self.win.after(600, self.auto_idle)
                             else:
-                                self.pv_note.config(text="映像を確認できませんでした：" + " / ".join(owner["err"][-2:]))
+                                self.pv_note.config(text=("取得プログラムが終わりました（ドライバが libusbK になっているか、機器がつながっているかを確かめて、"
+                                                          "「映像を出す」を押してください）：" if owner.get("direct") else
+                                                          "映像を確認できませんでした：") + " / ".join(owner["err"][-3:]))
                         except tk.TclError:
                             pass
                     continue
@@ -4916,7 +5388,12 @@ class RecordWindow:
         live = job.get("live")
         if live:
             idle = job["idle"]
-            if job["audio"] and idle["feed"].alive:
+            if job.get("direct"):
+                self.read_log(idle)
+                with idle["feed"].alock:
+                    job["received"] = idle["feed"].asamples
+                    job["sent_samples"] = idle["feed"].sent_samples
+            elif job["audio"] and idle["feed"].alive:
                 # 無加工の確かめ算：受け取った数を先に控えてから、知らせを読む（知らせが少し遅れて届くことがあるので、数回見る）
                 with idle["feed"].alock:
                     job["received"] = idle["feed"].asamples
@@ -4953,7 +5430,9 @@ class RecordWindow:
         lines = [f"avs-maker v{APP_VERSION} ／ 録画（試験版）の結果",
                  f"映像の機器: {job['video']} ／ 入力端子: {job['pin']}",
                  f"音声の機器: {job['audio'] or '（なし）'}",
-                 f"形式: {job['codec']} ／ " + ("録り方: つなぎっぱなし（機器を開き直さずに、録画を始めて終えた）" if live else
+                 f"形式: {job['codec']} ／ " + ("録り方: ドライバを通さない取り込み（取得プログラムから受け取ったものを、切り出して書いた）"
+                                                if job.get("direct") else
+                                                "録り方: つなぎっぱなし（機器を開き直さずに、録画を始めて終えた）" if live else
                                                 f"プレビュー: {'あり' if job['preview'] else 'なし'}")
                  + ("（プレビュー付きでは始まらなかったので、なしでやり直した）" if job["retried"] else ""),
                  f"録画した時間（時計）: {el:.1f} 秒 ／ ffmpeg の終わり方: {code}"
@@ -4983,7 +5462,9 @@ class RecordWindow:
                 if info["vdur"] is not None and info["adur"] is not None:
                     lines.append(f"長さ: 映像 {info['vdur']:.3f} 秒 ／ 音声 {info['adur']:.3f} 秒 ／ 差（音声 − 映像） {info['adur'] - info['vdur']:+.3f} 秒")
             ck = job["clock"]
-            if job["audio"] and ck.start is not None:
+            if job.get("direct"):
+                self.direct_report(job, lines, info if fp else None)
+            elif job["audio"] and ck.start is not None:
                 if live:
                     r = job["r"]
                     lines.append(f"録り始めたのは、機器につないでから {fmt_clock(job['connected'])}（{job['connected']:.1f} 秒）の時点")
@@ -5053,7 +5534,7 @@ class RecordWindow:
         def quote(cmd):
             return " ".join(f'"{c}"' if (" " in c or "," in c) else c for c in cmd)
         if live:
-            lines.append("機器につないでいる ffmpeg のコマンド: " + quote(job["capture_cmd"]))
+            lines.append(("取得プログラムのコマンド: " if job.get("direct") else "機器につないでいる ffmpeg のコマンド: ") + quote(job["capture_cmd"]))
             lines.append("")
         lines.append(("ファイルに書く ffmpeg のコマンド: " if live else "ffmpeg のコマンド: ") + quote(job["cmd"]))
         if job["err"]:
@@ -5076,6 +5557,56 @@ class RecordWindow:
                 "録画できませんでした。「結果をコピー」を押して、内容を貼り付けてください。\n" + "\n".join(job["err"][-3:])))
         except tk.TclError:
             pass
+
+    def direct_report(self, job, lines, info):
+        """ドライバを通さない取り込みで録ったときの、結果の文（映像と音声の合わせ方・確かめ算・落としたコマ）"""
+        r, ck, feed = job["r"], job["clock"], job["idle"]["feed"]
+        N, M = r["N"], (r["M"] if r["M"] is not None else r["N"] + r["vsent"])
+        fills = [n - N for n in feed.fill_log if N <= n < M]
+        bads = [n - N for n in feed.bad_log if N <= n < M]
+        agaps = feed.agaps[job.get("agap0", 0):]
+        job["direct_fills"], job["direct_bads"], job["direct_agaps"] = fills, bads, agaps
+
+        def at(n):
+            return fmt_clock(n / LiveFeed.FPS)
+        lines.append(f"録り始めたのは、取得プログラムにつないでから {fmt_clock(job['connected'])}（{job['connected']:.1f} 秒）の時点")
+        if job.get("off_known"):
+            lines.append(f"映像と音声の位置合わせ（届いた時刻からの見積もり。数ミリ秒の誤差あり）: 音声は、映像より {job['head'] * 1000:+.1f} ミリ秒"
+                         "（＋なら音声が先に届いている）。その分は、切り出す位置で合わせてある")
+        else:
+            lines.append("【注意】映像と音声の位置合わせ: つないですぐだったので、見積もれませんでした（合わせていません）")
+            job["bad"] = True
+        if ck.count > 1:
+            lines.append(f"録画の間の、映像と音声のずれの変わり方（始めと終わりの差）: {ck.drift * 1000:+.1f} ミリ秒"
+                         f"（プラス＝映像のわりに音が足りない。{ck.samples / 48000 / 60:.1f} 分で。2 秒ごとに測った）"
+                         + (f" ／ 急に変わった所 {ck.gaps} 回: " + "、".join(f"{fmt_clock(t)}（{d * 1000:+.0f} ミリ秒）" for t, d in ck.gap_list[:12])
+                            if ck.gaps else ""))
+            if ck.slope is not None:
+                lines.append(f"  参考: 全体をならした傾き 1時間あたり {ck.slope * 3600 * 1000:+.0f} ミリ秒（目安）")
+        lines.append("音声の保存のしかた: 取得プログラムから届いたまま（伸び縮みなし・途中の無音の追加なし。録画の範囲を番号で切り出しただけ）。"
+                     "上のずれは、映像と音声のずれとして、ファイルの中にそのまま残る")
+        vsec, asec = r["vsent"] / LiveFeed.FPS, r["asent"] / LiveFeed.RATE
+        fa, ff_ = (info["adur"], info["frames"]) if info else (None, None)
+        bad = (fa is not None and abs(fa - asec) > 0.0005) or (ff_ is not None and ff_ != r["vsent"]) or abs(asec - vsec) > 0.002
+        lines.append(f"切り出しの確かめ算: 渡した映像 {r['vsent']:,} コマ（{vsec:.3f} 秒）・渡した音声 {r['asent']:,} サンプル（{asec:.3f} 秒）"
+                     + (f" ／ ファイルの映像 {ff_:,} コマ・音声 {fa:.3f} 秒" if (fa is not None and ff_ is not None) else "")
+                     + (f" ／ 頭を無音で埋めた {r['pad']} サンプル" if r["pad"] else "")
+                     + ("  ※数が合いません。この結果を貼って知らせてください" if bad else "（合っています）"))
+        if job.get("received") is not None:
+            lines.append(f"無加工の確かめ算: つないでから受け取った音声 {job['received']:,} サンプル ／ 取得プログラムの数え方との食い違い "
+                         + ("0 回（途中で抜けていません）" if not agaps else
+                            f"{len(agaps)} 回  ※音声が抜けた可能性があります: " + "、".join(f"{d:+,} サンプル" for _, d in agaps[:12])))
+        if agaps:
+            job["bad"] = True
+        if job.get("stop_t"):
+            lines.append(f"止めてから、ファイルが閉じるまで: {time.time() - job['stop_t']:.1f} 秒")
+        lines.append(f"書き込み待ちの最大: {r['vmax']} コマ（{LiveFeed.VQ_MAX} を超えると、録画をそこで止めます）"
+                     + ("  ※超えたので、録画は途中までです" if r["overflow"] else "")
+                     + ("  ※書く側の ffmpeg が途中で止まりました" if r.get("failed") else ""))
+        lines.append(f"取得側が落としたコマ（前のコマをもう1回入れて、長さを保った）: {len(fills)} コマ"
+                     + ("（" + "、".join(at(n) for n in fills[:24]) + ("…" if len(fills) > 24 else "") + "）" if fills else ""))
+        lines.append(f"乱れた可能性のあるコマ（大きさが違う・USB のエラー）: {len(bads)} コマ"
+                     + ("（" + "、".join(at(n) for n in bads[:24]) + ("…" if len(bads) > 24 else "") + "）" if bads else ""))
 
     def write_sidecar(self, job, code, el, info):
         """録画ファイルの横に、小さな記録（.json）を残す。あとで音ずれやコマ落ちを調べるときの手がかりにする"""
@@ -5119,6 +5650,13 @@ class RecordWindow:
                          "live_received_samples": job.get("received"), "live_untouched": job.get("untouched"),
                          "session_short_list": list(job["idle"]["clock"].short_list),
                          "session_packet_sizes": {str(k): v for k, v in sorted(job["idle"]["clock"].sizes.items())}})
+        if job.get("direct"):
+            # ドライバを通さない取り込み：ずれの曲線は「映像と音声の位置の差の変わり方」。少ないかたまり・時刻の飛びという考え方はない
+            data.update({"direct": True, "audio_start": job.get("head"), "audio_samples_received": job["r"]["asent"],
+                         "audio_packet_samples": None, "audio_packet_sizes": {}, "session_short_list": [], "session_packet_sizes": {},
+                         "live_untouched": None, "direct_offset_known": bool(job.get("off_known")),
+                         "direct_filled_frames": job.get("direct_fills", []), "direct_bad_frames": job.get("direct_bads", []),
+                         "direct_audio_count_mismatch": job.get("direct_agaps", []), "drivers": []})
         try:
             path = os.path.splitext(job["out"])[0] + ".録画の記録.json"
             with open(path, "w", encoding="utf-8") as f:
