@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.24.0"
+APP_VERSION = "1.24.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -5512,7 +5512,8 @@ class RecordWindow:
         if live:
             lines.insert(7, f"書き込み待ち  {job['r']['vq'].qsize()} コマ（最大 {job["r"]["vmax"]}。{LiveFeed.VQ_MAX} を超えると、録画を止めます）")
         if not self.v_verbose_on:
-            lines = [lines[0], f"ファイル      {size / 1024 ** 2:,.0f} MB"
+            # 録画時間は、プレビューの上の赤い表示に出している（ここには出さない）
+            lines = [f"ファイル      {size / 1024 ** 2:,.0f} MB"
                      + (f" ／ 空き {free / 1024 ** 3:,.1f} GB {left}" if free is not None else "")]
         try:
             text, bad = self.health_text(job)
@@ -5602,9 +5603,10 @@ class RecordWindow:
                 self.canvas.delete("rec")
                 if self.job:
                     el = time.time() - self.job["t0"]
-                    self.canvas.create_rectangle(8, 8, 196, 38, fill="#000000", outline="", stipple="gray50", tags="rec")
+                    lim = self.job.get("limit")
+                    self.canvas.create_rectangle(8, 8, 372 if lim else 196, 38, fill="#000000", outline="", stipple="gray50", tags="rec")
                     self.canvas.create_text(16, 23, anchor="w", fill="#ff3b30", tags="rec", font=self.app.font_bold,
-                                            text=f"● 録画中 {fmt_clock(el)}")
+                                            text=f"● 録画中 {fmt_clock(el)}" + (f" ／ {lim:g} 分で止まります" if lim else ""))
             if self.tick % 200 == 0 and not self.job:
                 self.update_space()
             if self.tick % 20 == 0:
@@ -5802,6 +5804,12 @@ class RecordWindow:
             self.win.after(800, self.auto_idle)      # 録画が終わったら、また機器の映像を出しておく（機器が閉じるのを少し待つ）
         except tk.TclError:
             pass
+        took = el                                    # 録れた長さ（ファイルの映像の長さ。調べられなければ、かかった時間）
+        try:
+            if info and info.get("vdur"):
+                took = info["vdur"]
+        except Exception:
+            pass
         added = False
         if ok and not job.get("bad") and self.v_auto_add.get():
             try:
@@ -5815,7 +5823,7 @@ class RecordWindow:
             self.pv_note.config(text="")
             self.msg.config(foreground="" if (ok and not job.get("bad")) else "#b00020", text=(
                 (f"{job['stop_reason']}。\n" if job.get("stop_reason") else "")
-                + f"録画が終わりました：{job['out']}\n"
+                + f"録画が終わりました（{fmt_dur(took)}）：{job['out']}\n"
                 + ("一覧に追加しました。" if added else "「録れた動画を一覧に追加」で、一覧に入れられます。")
                 + ("\n※プレビュー付きでは始まらなかったので、プレビューなしで録画しました。" if job["retried"] else "") if ok else
                 "録画できませんでした。「結果をコピー」を押して、内容を貼り付けてください。\n" + "\n".join(job["err"][-3:])))
