@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.18.0"
+APP_VERSION = "1.19.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3511,6 +3511,225 @@ def probe_recording(ffprobe, path):
     return out
 
 
+# ---- 外で取り込んだファイルをまとめる（v1.19.0 から。ドライバを通さない取り込みの .avi・.wav・.json を、1つの AVI にする） ----
+IMPORT_RATE = 48000
+IMPORT_SPF = IMPORT_RATE * 1001 / 30000      # 1コマあたりのサンプル数（1601.6）
+IMPORT_FRAME_BYTES = 720 * 480 * 2
+IMPORT_HEAD_SEC = 30.0                       # 頭の位置は、最初の 30 秒の時刻から見積もる
+
+
+def import_paths(path):
+    """.json・.avi・.wav のどれを選んでも、同じ名前の3つのファイルの場所を返す"""
+    base = os.path.splitext(path)[0]
+    return {k: f"{base}.{k}" for k in ("avi", "wav", "json")}
+
+
+def import_analyze(meta):
+    """取り込みの記録（.json）から、頭の位置・落としたコマ・乱れたコマ・コマの間の空き・映像と音声の速さの比を出す。
+    head = 「映像のコマ 0 の始まり」に当たる、音声のサンプルの番号（+ なら音声のほうが先に始まっている）。分からなければ None。
+    時刻は「パソコンが受け取った時刻」で、遅れる向きにしか揺れないので、いちばん早い受け取りを基準にする"""
+    T = 1001 / 30000
+    ft = [float(t) for t in (meta.get("frame_times") or [])]
+    am = [(float(a[0]), int(a[1])) for a in (meta.get("audio_marks") or []) if len(a) >= 2]
+    out = {"frames": len(ft), "dropped": sorted({int(n) for n in (meta.get("dropped_frames") or [])}),
+           "bad": [], "gaps": [], "head": None, "spf": None, "audio_samples": am[-1][1] if am else None}
+    for n, st in enumerate(meta.get("frame_stats") or []):
+        try:
+            if int(st[0]) != IMPORT_FRAME_BYTES or int(st[1]) > 0:
+                out["bad"].append(n)
+        except (TypeError, ValueError, IndexError):
+            pass
+    for n in range(1, len(ft)):
+        if ft[n] - ft[n - 1] > 1.5 * T:
+            out["gaps"].append((n, round(ft[n] - ft[n - 1], 4)))
+    if len(ft) >= 10 and len(am) >= 10:
+        b0 = min(t - n * T for n, t in enumerate(ft) if t <= ft[0] + IMPORT_HEAD_SEC)
+        a0 = min(t - k / IMPORT_RATE for t, k in am if t <= am[0][0] + IMPORT_HEAD_SEC)
+        out["head"] = int(round((b0 - T - a0) * IMPORT_RATE))
+    if len(ft) >= 600 and len(am) >= 600 and ft[-1] - ft[0] >= 20 and am[-1][0] - am[0][0] >= 20:
+        try:
+            if HAS_IMG:
+                va = np.polyfit(np.array([t for t, _ in am]), np.array([k for _, k in am], dtype=float), 1)[0]
+                vv = np.polyfit(np.array(ft), np.arange(len(ft), dtype=float), 1)[0]
+            else:
+                va = (am[-1][1] - am[0][1]) / (am[-1][0] - am[0][0])
+                vv = (len(ft) - 1) / (ft[-1] - ft[0])
+            if va > 0 and vv > 0:
+                out["spf"] = float(va / vv)
+        except (ValueError, ZeroDivisionError):
+            pass
+    return out
+
+
+def import_cut(head, delay_ms, total, frames):
+    """音声の切り出し方を決める。値は変えず、頭を切る（skip）か、頭に無音を足す（pad）だけ。
+    終わりは、映像の長さ（コマ数 × 1601.6）を超えた分だけ切る。足りないときは、そのまま"""
+    shift = int(head or 0) - int(round(delay_ms * IMPORT_RATE / 1000))
+    skip, pad = (shift, 0) if shift >= 0 else (0, -shift)
+    skip = min(skip, total)
+    want = int(round(frames * IMPORT_SPF)) if frames else None
+    if want is not None:
+        pad = min(pad, want)
+    copy = total - skip
+    if want is not None:
+        copy = max(0, min(copy, want - pad))
+    return {"skip": skip, "pad": pad, "copy": copy, "tail": total - skip - copy, "want": want}
+
+
+def build_import_cmd(ffmpeg, avi, out):
+    """映像はそのまま写し（-c:v copy）、音声は標準入力から受け取った PCM をそのまま入れる。フィルターは1つも通さない"""
+    return [ffmpeg, "-hide_banner", "-y", "-loglevel", "error", "-i", avi,
+            "-f", "s16le", "-ar", str(IMPORT_RATE), "-ac", "2", "-i", "pipe:0",
+            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "pcm_s16le", out]
+
+
+def merge_capture(ffmpeg, avi, wav, out, head, delay_ms, frames, prog=None):
+    """取り込んだ .avi（映像だけ）と .wav を、1つの AVI にまとめる。元の2つのファイルは変えない。
+    渡した音声の SHA-256 と、できたファイルから読み直した音声の SHA-256 を返す（同じなら、1サンプルも変わっていない）"""
+    import wave
+    prog = prog if prog is not None else {}
+    try:
+        w = wave.open(wav, "rb")
+    except (wave.Error, EOFError) as e:
+        raise RuntimeError(f"音声のファイル（.wav）を開けません：{e}")
+    with w:
+        if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (IMPORT_RATE, 2, 2):
+            raise RuntimeError("音声のファイルが 48000Hz・2ch・16bit ではありません。")
+        total = w.getnframes()
+        if total <= 0:
+            raise RuntimeError("音声のファイルの長さが 0 です（取り込みが途中で強制終了されて、閉じられていない可能性があります）。")
+        cut = import_cut(head, delay_ms, total, frames)
+        cmd = build_import_cmd(ffmpeg, avi, out)
+        sha = hashlib.sha256()
+        prog.update(stage="まとめています", done=0, total=cut["pad"] + cut["copy"])
+        with tempfile.TemporaryFile() as errf:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errf, creationflags=NOCONSOLE)
+            broken = False
+            try:
+                left = cut["pad"]
+                while left > 0:
+                    n = min(left, IMPORT_RATE)
+                    b = bytes(n * 4)
+                    sha.update(b)
+                    proc.stdin.write(b)
+                    left -= n
+                    prog["done"] += n
+                w.setpos(cut["skip"])
+                left = cut["copy"]
+                while left > 0:
+                    b = w.readframes(min(left, IMPORT_RATE))
+                    if not b:
+                        break
+                    sha.update(b)
+                    proc.stdin.write(b)
+                    left -= len(b) // 4
+                    prog["done"] += len(b) // 4
+                cut["copy"] -= left          # .wav が見出しより短かったとき
+            except (BrokenPipeError, OSError):
+                broken = True
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            code = proc.wait()
+            errf.seek(0)
+            err = errf.read().decode("utf-8", errors="replace").strip()
+        if broken or code != 0 or not os.path.isfile(out):
+            raise RuntimeError(err[-400:] or "ffmpeg が途中で終わりました")
+    # できたファイルの音声を読み直して、渡したものと同じかを確かめる
+    prog.update(stage="できたファイルを確かめています", done=0, total=cut["pad"] + cut["copy"])
+    back, got = hashlib.sha256(), 0
+    proc = subprocess.Popen([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", out, "-vn", "-map", "0:a:0",
+                             "-c:a", "copy", "-f", "s16le", "pipe:1"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NOCONSOLE)
+    while True:
+        b = proc.stdout.read(1 << 20)
+        if not b:
+            break
+        back.update(b)
+        got += len(b)
+        prog["done"] = got // 4
+    proc.wait()
+    cut.update(total=total, sent=cut["pad"] + cut["copy"], sha_sent=sha.hexdigest(), sha_file=back.hexdigest(),
+               file_samples=got // 4, cmd=cmd, warn=err)
+    return cut
+
+
+def import_report(paths, out, meta, an, cut, delay_ms, info, avi_frames):
+    """まとめた結果の文（コピー用）と、気をつける点があるか"""
+    def at(n):
+        sec = n / (30000 / 1001)
+        return f"{int(sec // 3600)}:{int(sec // 60) % 60:02d}:{sec % 60:04.1f}"
+    same = cut["sha_sent"] == cut["sha_file"] and cut["file_samples"] == cut["sent"]
+    warn = []
+    L = [f"avs-maker v{APP_VERSION} ／ 外で取り込んだファイルをまとめた結果", "",
+         f"できたファイル: {out}",
+         f"もとのファイル: {paths['avi']} ／ {os.path.basename(paths['wav'])} ／ {os.path.basename(paths['json'])}（3つとも変えていません）", "",
+         f"映像: {avi_frames:,} コマ（{avi_frames / (30000 / 1001):.3f} 秒）。そのまま写しました（圧縮し直していません）",
+         f"音声: {cut['sent']:,} サンプル（{cut['sent'] / IMPORT_RATE:.3f} 秒）"]
+    if an["head"] is None:
+        L.append("頭の位置: 記録から見積もれなかったので、音声の頭はそのままにしました")
+        warn.append("頭の位置を見積もれませんでした")
+    else:
+        L.append(f"頭の位置（記録からの見積もり。数ミリ秒の誤差あり）: 音声は、映像の最初のコマより "
+                 f"{abs(an['head']) / IMPORT_RATE * 1000:.1f} ミリ秒 {'早く' if an['head'] >= 0 else '遅く'}始まっていました（{an['head']:+,} サンプル）")
+    L.append(f"音声を遅らせる量: {delay_ms:+d} ミリ秒")
+    if cut["skip"]:
+        L.append(f"  → 音声の頭を {cut['skip']:,} サンプル（{cut['skip'] / IMPORT_RATE * 1000:.1f} ミリ秒）切りました")
+    if cut["pad"]:
+        L.append(f"  → 音声の頭に {cut['pad']:,} サンプル（{cut['pad'] / IMPORT_RATE * 1000:.1f} ミリ秒）の無音を足しました")
+    if cut["tail"]:
+        L.append(f"  → 映像より後ろに出る音声 {cut['tail']:,} サンプル（{cut['tail'] / IMPORT_RATE:.3f} 秒）は入れていません")
+    if cut["want"] is not None and cut["sent"] < cut["want"]:
+        L.append(f"  → 音声は、映像より {(cut['want'] - cut['sent']) / IMPORT_RATE:.3f} 秒 短いです（足していません）")
+    L += ["", "無加工の確かめ算: 入れた音声 ＝ 頭の無音 ＋ .wav の "
+          f"{cut['skip']:,} 番目から {cut['copy']:,} サンプル → "
+          + ("できたファイルから読み直した音声と、1サンプルも違いません（SHA-256 が同じ）" if same else
+             "【合いません】できたファイルの音声が、渡したものと違います")]
+    if not same:
+        warn.append("できたファイルの音声が、渡したものと合いません。このファイルは使わないでください")
+    L.append("")
+    expect = an["frames"] - len(an["dropped"])
+    if an["frames"] and avi_frames != expect:
+        L.append(f"【注意】コマ数が記録と合いません（.avi は {avi_frames:,} コマ、記録では {expect:,} コマ）。頭の位置や音ずれの見積もりは当てになりません")
+        warn.append("コマ数が記録と合いません")
+    if an["dropped"]:
+        L.append(f"【注意】取り込みのときに書けなかったコマ: {len(an['dropped'])} コマ（" + "、".join(at(n) for n in an["dropped"][:20])
+                 + ("…" if len(an["dropped"]) > 20 else "") + "）。その分、そこから後ろの映像が音声より早くなります")
+        warn.append(f"書けなかったコマが {len(an['dropped'])} コマあります")
+    else:
+        L.append("取り込みのときに書けなかったコマ: 0")
+    if an["bad"]:
+        L.append(f"【注意】乱れた可能性のあるコマ（大きさが違う・USB のエラー）: {len(an['bad'])} コマ（" + "、".join(at(n) for n in an["bad"][:20])
+                 + ("…" if len(an["bad"]) > 20 else "") + "）")
+        warn.append(f"乱れた可能性のあるコマが {len(an['bad'])} コマあります")
+    else:
+        L.append("乱れたコマ（大きさが違う・USB のエラー）: 0")
+    if an["gaps"]:
+        L.append(f"【注意】コマの間が空いた所（機器からコマが来なかった可能性。目安）: {len(an['gaps'])} か所（"
+                 + "、".join(f"{at(n)} に {d * 1000:.0f} ミリ秒" for n, d in an["gaps"][:20]) + ("…" if len(an["gaps"]) > 20 else "") + "）")
+        warn.append(f"コマの間が空いた所が {len(an['gaps'])} か所あります")
+    else:
+        L.append("コマの間が空いた所: 0")
+    if an["spf"]:
+        ppm = (an["spf"] / IMPORT_SPF - 1) * 1e6
+        L.append(f"映像と音声の速さの比（記録から）: 1コマあたり {an['spf']:.3f} サンプル（決まりの 1601.6 との差 {ppm:+.1f}ppm ＝ "
+                 f"1時間で約 {abs(ppm) * 3.6:.0f} ミリ秒、音声が{'後ろへ' if ppm > 0 else '前へ'}ずれる見込み）")
+    for k, label in (("write_queue_max", "映像の書き込み待ちの最大"), ("audio_queue_max", "音声の書き込み待ちの最大")):
+        if meta.get(k) is not None:
+            L.append(f"{label}: {meta[k]}")
+    if meta.get("write_error"):
+        L.append(f"【注意】取り込みのときの書き込みの失敗: {meta['write_error']}")
+        warn.append("取り込みのときに書き込みの失敗がありました")
+    if info.get("frames") is not None:
+        L += ["", f"できたファイルを読み直した結果: 映像 {info['frames']:,} コマ"
+              + (f"・音声 {info['adur']:.3f} 秒" if info.get("adur") else "")]
+    if cut.get("warn"):
+        L += ["", "ffmpeg からの知らせ:", cut["warn"][-600:]]
+    L += ["", "ffmpeg のコマンド: " + " ".join(f'"{c}"' if " " in c else c for c in cut["cmd"])]
+    return "\n".join(L) + "\n", warn
+
+
 class RecordWindow:
     """録画（試験版）の窓"""
 
@@ -3668,6 +3887,15 @@ class RecordWindow:
         ToolTip(self.b_wav, "録画した動画から、音声だけを .wav に取り出します（値はそのまま。動画は変えません）。\n"
                             "音のプツッという雑音が、録れたファイルに入っているのか、聞くときだけのものかを調べるのに使います。\n"
                             "動画と同じフォルダに「(名前).音声.wav」ができます。")
+        r3 = ttk.Frame(f2)
+        r3.pack(fill="x", padx=8, pady=(0, 8))
+        self.b_import = ttk.Button(r3, text="外で取り込んだファイルをまとめる…", command=self.import_capture)
+        self.b_import.pack(side="left")
+        ToolTip(self.b_import, "ドライバを通さない取り込み（別のプログラム）で作った .avi（映像）・.wav（音声）・.json（記録）を、\n"
+                               "1つの AVI にまとめます。映像はそのまま写し、音声は値を変えません。\n"
+                               "頭の位置を記録から合わせ、上の「○ ミリ秒 遅らせる」の分だけ音声を後ろへずらします。\n"
+                               "もとの3つのファイルは変えません。")
+        ttk.Label(r3, text="（.avi・.wav・.json を1つの AVI に。音声は加工しません）", foreground="#666666").pack(side="left", padx=8)
         self.stat = ttk.Label(f2, text="", justify="left", font=("Consolas", 11) if os.name == "nt" else None)
         self.stat.pack(anchor="w", padx=10)
         self.msg = ttk.Label(f2, text="", wraplength=600, justify="left")
@@ -4930,6 +5158,127 @@ class RecordWindow:
             except (tk.TclError, OSError):
                 pass
         self.app.run_in_background(work, done, lambda e: self.msg.config(foreground="#b00020", text=f"音声を取り出せませんでした：{e}"))
+
+    def import_capture(self):
+        """外で取り込んだ .avi・.wav・.json を、1つの AVI にまとめる（映像はそのまま写す。音声は値を変えない）"""
+        if self.job or getattr(self, "importing", False):
+            messagebox.showinfo(APP_TITLE, "録画中・まとめている途中は使えません。終わってから押してください。", parent=self.win)
+            return
+        ff = self.app.tool("ffmpeg")
+        if not ff:
+            return
+        try:
+            delay = int(float(self.v_delay.get() or 0))
+        except ValueError:
+            messagebox.showwarning(APP_TITLE, "音声を遅らせる量は、数字（ミリ秒）で入れてください。", parent=self.win)
+            return
+        if abs(delay) > REC_DELAY_MAX:
+            messagebox.showwarning(APP_TITLE, f"音声を遅らせる量は、−{REC_DELAY_MAX}〜{REC_DELAY_MAX} ミリ秒の間で入れてください。", parent=self.win)
+            return
+        path = filedialog.askopenfilename(parent=self.win, title="取り込みの記録（.json）を選ぶ（同じ名前の .avi と .wav を使います）",
+                                          initialdir=getattr(self, "import_dir", None) or self.v_dir.get(),
+                                          filetypes=[("取り込みの記録", "*.json"), ("取り込んだ映像・音声", "*.avi *.wav"), ("すべて", "*.*")])
+        if not path:
+            return
+        self.import_dir = os.path.dirname(path)
+        paths = import_paths(path)
+        missing = [os.path.basename(p) for p in paths.values() if not os.path.isfile(p)]
+        if missing:
+            messagebox.showwarning(APP_TITLE, "同じフォルダに、次のファイルがありません。\n\n" + "\n".join(missing)
+                                   + "\n\n取り込みでできた .avi・.wav・.json の3つを、同じフォルダに置いてください。", parent=self.win)
+            return
+        try:
+            with open(paths["json"], encoding="utf-8") as f:
+                meta = json.load(f)
+            if not isinstance(meta, dict) or "frame_times" not in meta or "audio_marks" not in meta:
+                raise ValueError("取り込みの記録の形ではありません")
+        except (OSError, ValueError) as e:
+            messagebox.showwarning(APP_TITLE, f"記録（.json）を読めません。\n\n{e}", parent=self.win)
+            return
+        base = os.path.splitext(paths["avi"])[0]
+        out = filedialog.asksaveasfilename(parent=self.win, title="まとめた動画の保存先", initialdir=os.path.dirname(base),
+                                           initialfile=os.path.basename(base) + "_まとめ.avi", defaultextension=".avi",
+                                           filetypes=[("AVI", "*.avi")])
+        if not out:
+            return
+        if os.path.normcase(os.path.abspath(out)) in (os.path.normcase(os.path.abspath(p)) for p in paths.values()):
+            messagebox.showwarning(APP_TITLE, "もとのファイルと同じ名前には保存できません。", parent=self.win)
+            return
+        try:
+            need = os.path.getsize(paths["avi"]) + os.path.getsize(paths["wav"])
+            free = shutil.disk_usage(os.path.dirname(out) or ".").free
+            if free < need * 1.02 and not messagebox.askyesno(
+                    APP_TITLE, f"保存先の空きが足りない見込みです（必要 約 {need / 1024 ** 3:.1f}GB、空き {free / 1024 ** 3:.1f}GB）。\n\nそれでも始めますか？",
+                    parent=self.win):
+                return
+        except OSError:
+            pass
+        an = import_analyze(meta)
+        fp = find_tool("ffprobe", self.app.vars["ffmpeg"].get()) or self.app.tool("ffprobe")
+        prog = {"stage": "映像のコマ数を調べています", "done": 0, "total": 0}
+        self.importing = True
+        self.b_import.config(state="disabled")
+
+        def tick():
+            if not getattr(self, "importing", False):
+                return
+            try:
+                pct = f"（{prog['done'] * 100 // prog['total']}%）" if prog.get("total") else ""
+                self.msg.config(foreground="", text=f"{prog['stage']}…{pct}　大きなファイルでは数分かかります。")
+                self.win.after(400, tick)
+            except tk.TclError:
+                pass
+
+        def work():
+            src = probe_recording(fp, paths["avi"]) if fp else {"frames": None}
+            frames = src.get("frames") or (an["frames"] - len(an["dropped"]))
+            if not frames:
+                raise RuntimeError("映像のコマ数が分かりません。")
+            cut = merge_capture(ff, paths["avi"], paths["wav"], out, an["head"], delay, frames, prog)
+            info = probe_recording(fp, out) if fp else {}
+            text, warn = import_report(paths, out, meta, an, cut, delay, info, frames)
+            try:
+                with open(os.path.splitext(out)[0] + ".取り込みの記録.json", "w", encoding="utf-8") as f:
+                    json.dump({"app_version": APP_VERSION, "source": {k: os.path.basename(v) for k, v in paths.items()},
+                               "frames": frames, "audio_delay_ms": delay, "head_samples": an["head"],
+                               "audio_skip": cut["skip"], "audio_pad": cut["pad"], "audio_copy": cut["copy"], "audio_tail_cut": cut["tail"],
+                               "audio_sha256": cut["sha_sent"], "audio_unchanged": cut["sha_sent"] == cut["sha_file"],
+                               "dropped_frames": an["dropped"], "bad_frames": an["bad"][:1000], "frame_gaps": an["gaps"][:1000],
+                               "samples_per_frame": an["spf"], "capture_elapsed": meta.get("elapsed"), "warnings": warn},
+                              f, ensure_ascii=False, indent=2)
+            except OSError:
+                pass
+            return text, warn
+
+        def end():
+            self.importing = False
+            try:
+                self.b_import.config(state="normal")
+            except tk.TclError:
+                pass
+
+        def done(res):
+            end()
+            text, warn = res
+            self.report, self.last_file = text, out
+            try:
+                self.b_copy.config(state="normal")
+                self.b_add.config(state="normal")
+                self.msg.config(foreground="#b00020" if warn else "", text=(
+                    f"まとめました：{out}\n"
+                    + ("気をつける点：" + "／".join(warn) + "。「結果をコピー」でくわしい内容を見られます。" if warn else
+                       "音声は1サンプルも変わっていません（読み直して確かめました）。「録れた動画を一覧に追加」で一覧に入れられます。")))
+            except tk.TclError:
+                pass
+
+        def fail(e):
+            end()
+            try:
+                self.msg.config(foreground="#b00020", text=f"まとめられませんでした：{e}")
+            except tk.TclError:
+                pass
+        tick()
+        self.app.run_in_background(work, done, fail)
 
     def copy_report(self):
         if self.report:
