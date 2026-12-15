@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.23.1"
+APP_VERSION = "1.24.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -4033,9 +4033,9 @@ class RecordWindow:
         self.b_set.pack(side="left")
         self.l_set = ttk.Label(srow, text="", foreground="#444444", wraplength=380, justify="left")
         self.l_set.pack(side="left", padx=8)
-        ToolTip(self.b_set, "機器・録画の形式・保存するフォルダ・音声を遅らせる量を、出す／しまうボタンです。\n"
+        ToolTip(self.b_set, "録画の形式・保存するフォルダ・音声を遅らせる量などを、出す／しまうボタンです。\n"
                             "一度決めたら、ふだんはしまっておけます。")
-        f = ttk.LabelFrame(left, text="機器と形式")
+        f = ttk.LabelFrame(left, text="設定")
         self.f_set = f
         f.columnconfigure(1, weight=1)
         self.v_video, self.v_audio, self.v_pin = tk.StringVar(), tk.StringVar(), tk.StringVar()
@@ -4063,14 +4063,32 @@ class RecordWindow:
             self.v_codec.set(saved["codec"])
         self.player = None           # 音を出している ffplay
         self.tick = 0
-        rows = [("映像の機器", "video"), ("音声の機器", "audio"), ("入力端子", "pin"), ("録画の形式", "codec")]
+        # 録り方によって、出す欄が変わる（使わない欄は出さない）
+        #   g_vendor = 純正ドライバのときだけ（機器・入力端子）  g_direct = ドライバを通さないときだけ（取得プログラムの場所）
+        self.g_vendor = ttk.LabelFrame(f, text="純正ドライバの機器")
+        self.g_vendor.columnconfigure(1, weight=1)
+        self.g_direct = ttk.Frame(f)
+        self.g_direct.columnconfigure(1, weight=1)
         self.combos = {}
-        for i, (label, key) in enumerate(rows):
-            ttk.Label(f, text=label).grid(row=i, column=0, sticky="w", padx=8, pady=3)
-            var = {"video": self.v_video, "audio": self.v_audio, "pin": self.v_pin, "codec": self.v_codec}[key]
-            cb = ttk.Combobox(f, textvariable=var, state="readonly")
+        for i, (label, key) in enumerate([("映像の機器", "video"), ("音声の機器", "audio"), ("入力端子", "pin")]):
+            ttk.Label(self.g_vendor, text=label).grid(row=i, column=0, sticky="w", padx=8, pady=3)
+            var = {"video": self.v_video, "audio": self.v_audio, "pin": self.v_pin}[key]
+            cb = ttk.Combobox(self.g_vendor, textvariable=var, state="readonly")
             cb.grid(row=i, column=1, sticky="ew", padx=(0, 8), pady=3)
             self.combos[key] = cb
+        self.b_load = ttk.Button(self.g_vendor, text="機器を読み込み直す", command=self.load_devices)
+        self.b_load.grid(row=3, column=1, sticky="w", pady=(2, 6))
+        ttk.Label(self.g_direct, text="取得プログラム").grid(row=0, column=0, sticky="nw", padx=8, pady=3)
+        self.b_direct = ttk.Button(self.g_direct, text="選ぶ…", command=self.choose_direct)
+        self.b_direct.grid(row=0, column=1, sticky="w", pady=3)
+        self.l_direct = ttk.Label(self.g_direct, text="", foreground="#666666", wraplength=330, justify="left")
+        self.l_direct.grid(row=1, column=1, sticky="w", padx=(0, 8), pady=(0, 4))
+        ToolTip(self.b_direct, "取得プログラム（gvusb2_capture.py）の場所を選びます。1回選ぶと、覚えます。\n"
+                               "gvusb2_serve.py も、同じフォルダに置いてください。")
+        ttk.Label(f, text="録画の形式").grid(row=3, column=0, sticky="w", padx=8, pady=3)
+        cb = ttk.Combobox(f, textvariable=self.v_codec, state="readonly")
+        cb.grid(row=3, column=1, sticky="ew", padx=(0, 8), pady=3)
+        self.combos["codec"] = cb
         self.combos["codec"]["values"] = [c[0] for c in REC_CODECS]
         self.combos["video"].bind("<<ComboboxSelected>>", lambda e: (self.on_video(), self.restart_idle()))
         self.combos["audio"].bind("<<ComboboxSelected>>", lambda e: self.restart_idle())
@@ -4085,9 +4103,9 @@ class RecordWindow:
         ttk.Button(drow, text="選ぶ…", command=self.choose_dir).pack(side="left", padx=(4, 0))
         self.space_note = ttk.Label(f, text="", foreground="#666", wraplength=330, justify="left")
         self.space_note.grid(row=6, column=1, sticky="w", padx=(0, 8), pady=(0, 4))
-        ttk.Label(f, text="音声").grid(row=8, column=0, sticky="w", padx=8, pady=3)
+        ttk.Label(f, text="音声").grid(row=7, column=0, sticky="w", padx=8, pady=3)
         arow = ttk.Frame(f)
-        arow.grid(row=8, column=1, sticky="w", pady=3)
+        arow.grid(row=7, column=1, sticky="w", pady=3)
         self.s_delay = ttk.Spinbox(arow, from_=-REC_DELAY_MAX, to=REC_DELAY_MAX, increment=1, textvariable=self.v_delay, width=6)
         self.s_delay.pack(side="left")
         ttk.Label(arow, text="ミリ秒 遅らせる（音声は加工しません）", foreground="#666").pack(side="left", padx=(6, 0))
@@ -4098,28 +4116,33 @@ class RecordWindow:
                               "（1コマ遅れるなら 33）。\n"
                               "やるのは、頭の無音の長さを変えることだけです（音声そのものは変えません）。\n"
                               f"−{REC_DELAY_MAX}〜{REC_DELAY_MAX} の範囲で指定できます。プレビューの音には関係しません。")
+        self.v_auto_add = tk.BooleanVar(value=bool(saved.get("auto_add", False)))
+        self.c_auto_add = ttk.Checkbutton(f, text="録り終わったら、メインの一覧に追加する", variable=self.v_auto_add)
+        self.c_auto_add.grid(row=8, column=1, sticky="w", pady=3)
+        ToolTip(self.c_auto_add, "録画がきちんと終わったら、メインの画面の一覧に、録れた動画を自動で追加します。")
 
         brow = ttk.Frame(f)
-        brow.grid(row=9, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 8))
-        self.b_load = ttk.Button(brow, text="機器を読み込み直す", command=self.load_devices)
-        self.b_load.pack(side="left")
+        brow.grid(row=11, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 8))
         self.v_more = tk.BooleanVar(value=False)
         self.b_more = ttk.Button(brow, text="▶ くわしい設定・調べる道具", command=self.toggle_more)
-        self.b_more.pack(side="left", padx=6)
+        self.b_more.pack(side="left")
         ToolTip(self.b_more, "ふだんは使わない設定と、録画を調べるための道具を出します。")
         # ----- くわしい設定・調べる道具（ふだんは閉じておく）
         self.more = ttk.Frame(f)
-        m1 = ttk.Frame(self.more)
+        self.more_vendor = ttk.Frame(self.more)      # 純正ドライバのときだけ出す
+        m1 = ttk.Frame(self.more_vendor)
         m1.pack(fill="x", pady=(0, 4))
         ttk.Button(m1, text="機器をくわしく調べる…", command=self.check_devices).pack(side="left")
         self.c_detail = ttk.Checkbutton(m1, text="くわしい記録も残す", variable=self.v_detail)
         self.c_detail.pack(side="left", padx=(8, 0))
-        m1b = ttk.Frame(self.more)
+        m1b = ttk.Frame(self.more_vendor)
         m1b.pack(fill="x", pady=(0, 4))
-        self.c_live = ttk.Checkbutton(m1b, text="つなぎっぱなしで録る（純正ドライバのとき）", variable=self.v_live, command=self.on_live)
+        self.c_live = ttk.Checkbutton(m1b, text="つなぎっぱなしで録る", variable=self.v_live, command=self.on_live)
         self.c_live.pack(side="left")
         self.v_verbose = tk.BooleanVar(value=False)
-        m1c = ttk.Frame(self.more)
+        self.more_common = ttk.Frame(self.more)      # 録り方によらず出す
+        self.more_common.pack(fill="x", side="top")
+        m1c = ttk.Frame(self.more_common)
         m1c.pack(fill="x", pady=(0, 4))
         self.c_verbose = ttk.Checkbutton(m1c, text="録画中に、くわしい数字を出す", variable=self.v_verbose)
         self.c_verbose.pack(side="left")
@@ -4132,7 +4155,7 @@ class RecordWindow:
                              "外すと、録画のたびに機器を開き直す方式（1〜2 秒の間があく）で録ります。\n"
                              "コマ落ち（足したコマ・バッファ警告）が増えるようなら、外してください。\n"
                              "「ドライバを通さずに録る」のときは、いつもつなぎっぱなしです（この欄は関係しません）。")
-        m2 = ttk.Frame(self.more)
+        m2 = ttk.Frame(self.more_vendor)
         m2.pack(fill="x", pady=(0, 4))
         ttk.Label(m2, text="音声の受け取り（調べる用）").pack(side="left", padx=(0, 4))
         self.c_abuf = ttk.Combobox(m2, textvariable=self.v_abuf, state="readonly", width=11,
@@ -4148,7 +4171,7 @@ class RecordWindow:
         ToolTip(self.c_detail, "録画ファイルの横に、機器から届いた音声の「時刻」と「サンプルの数」の一覧（.音声の時刻.csv）も残します。\n"
                                "機器の時刻の付け方や、音声のずれ方を、あとでくわしく調べるためのものです（純正ドライバのとき）。\n"
                                "1時間で 1〜2MB ほどです。録画するファイルの中身は変わりません。")
-        m3 = ttk.Frame(self.more)
+        m3 = ttk.Frame(self.more_common)
         m3.pack(fill="x")
         self.b_wav = ttk.Button(m3, text="音声だけ取り出す…", command=self.extract_wav)
         self.b_wav.pack(side="left")
@@ -4167,13 +4190,9 @@ class RecordWindow:
         self.c_direct = ttk.Radiobutton(mrow, text="ドライバを通さずに録る", variable=self.v_direct, value=True,
                                         command=self.on_direct)
         self.c_direct.pack(side="left")
-        self.b_direct = ttk.Button(mrow, text="取得プログラムを選ぶ…", command=self.choose_direct)
-        self.b_direct.pack(side="left", padx=6)
-        self.l_direct = ttk.Label(fm, text="", foreground="#666666", wraplength=440, justify="left")
-        self.l_direct.pack(anchor="w", padx=(28, 8), pady=(0, 2))
         mrow2 = ttk.Frame(fm)
         mrow2.pack(fill="x", padx=8, pady=(0, 6))
-        self.c_vendor = ttk.Radiobutton(mrow2, text="純正ドライバで録る（「設定」の機器から）", variable=self.v_direct,
+        self.c_vendor = ttk.Radiobutton(mrow2, text="純正ドライバで録る", variable=self.v_direct,
                                         value=False, command=self.on_direct)
         self.c_vendor.pack(side="left")
         self.b_switch = ttk.Button(mrow2, text="ドライバを切り替える…", command=self.open_switcher)
@@ -4186,9 +4205,9 @@ class RecordWindow:
         ToolTip(self.c_direct, "純正のドライバを通さず、別の取得プログラム（gvusb2_capture.py）が USB から直接読んだ映像と音声を録ります。\n"
                                "機器のドライバを libusbK に切り替えてあるときだけ使えます（切り替えは、取得プログラムの側の画面で行います）。\n"
                                "音声は、届いたものを切り出すだけで、値は変えません。取得側が落としたコマは、前のコマで埋めて、位置を記録します。\n"
-                               "取得プログラムは、このソフトには入っていません。「取得プログラムを選ぶ…」で場所を 1回選ぶと、覚えます。")
+                               "取得プログラムは、このソフトには入っていません。場所は、「設定」の「取得プログラム」で 1回選ぶと、覚えます。")
         ToolTip(self.c_vendor, "キャプチャー機器のふつうのドライバ（DirectShow）で録ります。\n"
-                               "下の「映像の機器」「音声の機器」「入力端子」で選んだ機器から録ります。")
+                               "「設定」の「純正ドライバの機器」で選んだ機器から録ります。")
         self.show_direct_path()
         f2 = ttk.LabelFrame(left2, text="録画")
         f2.pack(fill="both", expand=True, pady=4)
@@ -4211,10 +4230,6 @@ class RecordWindow:
         ToolTip(self.e_name, "入れておくと、録画するファイルの名前になります（例：運動会 1本目）。\n"
                              "空のままなら、今までどおり「録画_日付_時刻」になります。\n"
                              "同じ名前のファイルがあるときは、後ろに番号を付けます（上書きしません）。")
-        self.v_auto_add = tk.BooleanVar(value=bool(saved.get("auto_add", False)))
-        self.c_auto_add = ttk.Checkbutton(nrow, text="録り終わったら一覧に追加", variable=self.v_auto_add)
-        self.c_auto_add.pack(side="left")
-        ToolTip(self.c_auto_add, "録画がきちんと終わったら、メインの画面の一覧に、録れた動画を自動で追加します。")
         lrow = ttk.Frame(f2)
         lrow.pack(fill="x", padx=8, pady=(0, 6))
         ttk.Label(lrow, text="録画する長さ").pack(side="left")
@@ -4716,16 +4731,25 @@ class RecordWindow:
         show = not self.v_more.get()
         self.v_more.set(show)
         if show:
-            self.more.grid(row=10, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 8))
+            self.more.grid(row=12, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 8))
         else:
             self.more.grid_forget()
         self.b_more.config(text=("▼ " if show else "▶ ") + "くわしい設定・調べる道具")
 
     def apply_mode(self):
-        """録り方に合わせて、使わない欄を使えなくする（ドライバを通さないときは、機器の選択は使わない）"""
+        """録り方に合わせて、使わない欄を出さない（ドライバを通さないとき：純正用の欄。純正のとき：取得プログラムの欄）"""
+        direct = bool(self.v_direct.get())
+        if direct:
+            self.g_vendor.grid_forget()
+            self.more_vendor.pack_forget()
+            self.g_direct.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        else:
+            self.g_direct.grid_forget()
+            self.g_vendor.grid(row=0, column=0, columnspan=2, sticky="ew", padx=8, pady=(6, 4))
+            self.more_vendor.pack(fill="x", side="top", before=self.more_common)
         if not self.job:
             for key, cb in self.combos.items():
-                cb.config(state="disabled" if (key != "codec" and self.v_direct.get()) else "readonly")
+                cb.config(state="disabled" if (key != "codec" and direct) else "readonly")
 
     def on_direct(self):
         """録り方を切り替えたら、その方式で映像を出し直す"""
@@ -4750,7 +4774,7 @@ class RecordWindow:
             messagebox.showinfo(APP_TITLE, "切り替えの画面は、もう開いています。", parent=self.win)
             return
         if not os.path.isfile(self.direct_script):
-            messagebox.showinfo(APP_TITLE, "先に「取得プログラムを選ぶ…」で gvusb2_capture.py を選んでください。\n"
+            messagebox.showinfo(APP_TITLE, "先に、「設定」の「取得プログラム」の「選ぶ…」で gvusb2_capture.py を選んでください。\n"
                                 "切り替えの画面（gvusb2_gui.pyw）は、同じフォルダのものを使います。", parent=self.win)
             return
         gui = os.path.join(os.path.dirname(self.direct_script), "gvusb2_gui.pyw")
@@ -4774,9 +4798,9 @@ class RecordWindow:
         script = self.direct_script
         if not os.path.isfile(script):
             if not quiet:
-                messagebox.showwarning(APP_TITLE, "取得プログラムが選ばれていません。「取得プログラムを選ぶ…」で gvusb2_capture.py を選んでください。", parent=self.win)
+                messagebox.showwarning(APP_TITLE, "取得プログラムが選ばれていません。「設定」の「取得プログラム」の「選ぶ…」で gvusb2_capture.py を選んでください。", parent=self.win)
             else:
-                self.pv_note.config(text="取得プログラムが見つかりません。「取得プログラムを選ぶ…」で選んでください。")
+                self.pv_note.config(text="取得プログラムが見つかりません。「設定」の「取得プログラム」の「選ぶ…」で選んでください。")
             return
         if not HAS_IMG:
             self.pv_note.config(text="ドライバを通さない取り込みには、numpy と Pillow が必要です。")
