@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.20.0"
+APP_VERSION = "1.21.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -946,7 +946,7 @@ def cut_expression(cuts, nframes=0):
 
 
 # ---------------------------------------------------------------- 映像を音声に合わせる（v1.16.0 から）
-# 録画（試験版）は、音声を機器から届いたまま保存する。機器の時刻と音声の量のずれは、映像と音声のずれとしてファイルに残る。
+# 録画は、音声を機器から届いたまま保存する。機器の時刻と音声の量のずれは、映像と音声のずれとしてファイルに残る。
 # それを、avs の中で映像のコマを抜く・足すことで合わせる（音声は変えない。録ったファイルも変えない）。
 # 元になるのは、録画ファイルの横の「(名前).録画の記録.json」に入っている、ずれの変わり方（audio_sync_curve）。
 SYNC_STEP = 0.75        # ずれがこのコマ数を超えたら、1コマ調整する（行ったり来たりしないよう、半コマより大きくしてある）
@@ -2867,9 +2867,9 @@ def real_verdict(st):
     return ok
 
 
-# ---------------------------------------------------------------- 録画（試験版）
+# ---------------------------------------------------------------- 録画
 # キャプチャー機器（DirectShow）から、ffmpeg で可逆圧縮の AVI に録る。
-# まだ試験版：アマレコTV で録ったものと、コマ数・音ずれを見比べるためのもの。設定・avs・エンコードには触らない。
+# 設定・avs・エンコードには触らない。
 REC_CODECS = [      # (表示名, ffmpeg の引数, 説明)
     ("Ut Video（可逆・おすすめ）", ["-c:v", "utvideo", "-pix_fmt", "yuv422p"],
      "可逆圧縮。AviSynth で読むには、Ut Video Codec Suite が入っている必要があります。"),
@@ -3976,13 +3976,13 @@ def import_report(paths, out, meta, an, cut, delay_ms, info, avi_frames):
 
 
 class RecordWindow:
-    """録画（試験版）の窓"""
+    """録画の窓"""
 
     def __init__(self, app):
         self.app = app
         self.win = tk.Toplevel(app.root)
-        self.win.title("録画（試験版）")
-        self.win.geometry("1180x700")
+        self.win.title("録画")
+        self.win.geometry("1180x760")
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.devices = []            # [(名前, "video" か "audio")]
         self.pins = {}               # 映像の機器の名前 → 入力端子の一覧
@@ -4005,21 +4005,21 @@ class RecordWindow:
         self.live_broken = False     # つなぎっぱなしでは始まらなかった（この窓を開いている間は、今までの方式を使う）
         self.want_idle = True        # 録画していない間も、機器の映像を出しておくか（窓を開いたら自動で出す。ボタンで止めたら False）
         self.build()
+        self.apply_mode()
         self.win.after(200, self.poll)
         self.win.after(100, self.load_devices)
 
     def build(self):
         w = self.win
-        ttk.Label(w, wraplength=1140, justify="left", foreground="#b00020", text=(
-            "試験版です。大事なテープを録る前に、短い時間で試して、アマレコTV で録ったものと見比べてください。"
-        )).pack(anchor="w", padx=10, pady=(10, 4))
         body = ttk.Frame(w)
-        body.pack(fill="both", expand=True)
+        body.pack(fill="both", expand=True, pady=(8, 0))
         left = ttk.Frame(body)
         left.pack(side="left", fill="both", expand=True)
         right = ttk.Frame(body)
         right.pack(side="right", fill="y", padx=(0, 10))
 
+        fm = ttk.LabelFrame(left, text="録り方")
+        fm.pack(fill="x", padx=10, pady=4)
         f = ttk.LabelFrame(left, text="機器と形式")
         f.pack(fill="x", padx=10, pady=4)
         f.columnconfigure(1, weight=1)
@@ -4093,18 +4093,30 @@ class RecordWindow:
         brow.grid(row=9, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 8))
         self.b_load = ttk.Button(brow, text="機器を読み込み直す", command=self.load_devices)
         self.b_load.pack(side="left")
-        ttk.Button(brow, text="機器をくわしく調べる…", command=self.check_devices).pack(side="left", padx=6)
-        self.c_detail = ttk.Checkbutton(brow, text="くわしい記録も残す", variable=self.v_detail)
-        self.c_detail.pack(side="left", padx=(6, 0))
-        self.c_live = ttk.Checkbutton(brow, text="つなぎっぱなしで録る（試験）", variable=self.v_live, command=self.on_live)
+        self.v_more = tk.BooleanVar(value=False)
+        self.b_more = ttk.Button(brow, text="▶ くわしい設定・調べる道具", command=self.toggle_more)
+        self.b_more.pack(side="left", padx=6)
+        ToolTip(self.b_more, "ふだんは使わない設定と、録画を調べるための道具を出します。")
+        # ----- くわしい設定・調べる道具（ふだんは閉じておく）
+        self.more = ttk.Frame(f)
+        m1 = ttk.Frame(self.more)
+        m1.pack(fill="x", pady=(0, 4))
+        ttk.Button(m1, text="機器をくわしく調べる…", command=self.check_devices).pack(side="left")
+        self.c_detail = ttk.Checkbutton(m1, text="くわしい記録も残す", variable=self.v_detail)
+        self.c_detail.pack(side="left", padx=(8, 0))
+        self.c_live = ttk.Checkbutton(m1, text="つなぎっぱなしで録る（純正ドライバのとき）", variable=self.v_live, command=self.on_live)
         self.c_live.pack(side="left", padx=(10, 0))
-        ToolTip(self.c_live, "機器につないだまま、録画を始めたり止めたりします（機器を開き直しません）。\n"
+        ToolTip(self.c_live, "純正ドライバで録るときの設定です。ふだんは入れたままにしてください。\n"
+                             "機器につないだまま、録画を始めたり止めたりします（機器を開き直しません）。\n"
                              "録画ボタンを押したコマから録れて、録画の前後でプレビューが途切れません。\n"
                              "音声は、機器から届いたものを切り出すだけで、値は変えません。\n"
-                             "外すと、今までの方式（録画のたびに機器を開き直す。1〜2 秒の間があく）で録ります。\n"
-                             "試験中の機能です。コマ落ち（足したコマ・バッファ警告）が増えるようなら、外してください。")
-        ttk.Label(brow, text="音声の受け取り（調べる用）").pack(side="left", padx=(14, 4))
-        self.c_abuf = ttk.Combobox(brow, textvariable=self.v_abuf, state="readonly", width=11,
+                             "外すと、録画のたびに機器を開き直す方式（1〜2 秒の間があく）で録ります。\n"
+                             "コマ落ち（足したコマ・バッファ警告）が増えるようなら、外してください。\n"
+                             "「ドライバを通さずに録る」のときは、いつもつなぎっぱなしです（この欄は関係しません）。")
+        m2 = ttk.Frame(self.more)
+        m2.pack(fill="x", pady=(0, 4))
+        ttk.Label(m2, text="音声の受け取り（調べる用・純正ドライバのとき）").pack(side="left", padx=(0, 4))
+        self.c_abuf = ttk.Combobox(m2, textvariable=self.v_abuf, state="readonly", width=11,
                                    values=[REC_ABUF_NONE if v == 0 else f"{v} ミリ秒" for v in REC_ABUF_CHOICES])
         self.c_abuf.pack(side="left")
         self.c_abuf.bind("<<ComboboxSelected>>", lambda e: self.restart_idle())
@@ -4114,23 +4126,44 @@ class RecordWindow:
                              "変えると、機器につなぎ直します（つないでからの時間と数は 0 に戻ります）。\n"
                              "この欄は保存しません。窓を開くたびに「（指定なし）」に戻ります。\n"
                              "指定した値は、録画の結果と記録（.json）に残ります。")
-        drow = ttk.Frame(f)
-        drow.grid(row=10, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 8))
-        self.c_direct = ttk.Checkbutton(drow, text="ドライバを通さずに録る（試験）", variable=self.v_direct, command=self.on_direct)
+        ToolTip(self.c_detail, "録画ファイルの横に、機器から届いた音声の「時刻」と「サンプルの数」の一覧（.音声の時刻.csv）も残します。\n"
+                               "機器の時刻の付け方や、音声のずれ方を、あとでくわしく調べるためのものです（純正ドライバのとき）。\n"
+                               "1時間で 1〜2MB ほどです。録画するファイルの中身は変わりません。")
+        m3 = ttk.Frame(self.more)
+        m3.pack(fill="x")
+        self.b_wav = ttk.Button(m3, text="音声だけ取り出す…", command=self.extract_wav)
+        self.b_wav.pack(side="left")
+        ToolTip(self.b_wav, "録画した動画から、音声だけを .wav に取り出します（値はそのまま。動画は変えません）。\n"
+                            "音のプツッという雑音が、録れたファイルに入っているのか、聞くときだけのものかを調べるのに使います。\n"
+                            "動画と同じフォルダに「(名前).音声.wav」ができます。")
+        self.b_import = ttk.Button(m3, text="外で取り込んだファイルをまとめる…", command=self.import_capture)
+        self.b_import.pack(side="left", padx=6)
+        ToolTip(self.b_import, "取得プログラムを単体で動かして作った .avi（映像）・.wav（音声）・.json（記録）を、\n"
+                               "1つの AVI にまとめます。映像はそのまま写し、音声は値を変えません。\n"
+                               "頭の位置を記録から合わせ、上の「○ ミリ秒 遅らせる」の分だけ音声を後ろへずらします。\n"
+                               "もとの3つのファイルは変えません。\n"
+                               "この窓の「ドライバを通さずに録る」で録るときは、使いません。")
+        mrow = ttk.Frame(fm)
+        mrow.pack(fill="x", padx=8, pady=(6, 2))
+        self.c_direct = ttk.Radiobutton(mrow, text="ドライバを通さずに録る（取得プログラムを使う）", variable=self.v_direct, value=True,
+                                        command=self.on_direct)
         self.c_direct.pack(side="left")
-        self.b_direct = ttk.Button(drow, text="取得プログラムを選ぶ…", command=self.choose_direct)
+        self.b_direct = ttk.Button(mrow, text="取得プログラムを選ぶ…", command=self.choose_direct)
         self.b_direct.pack(side="left", padx=6)
-        self.l_direct = ttk.Label(drow, text="", foreground="#666666")
-        self.l_direct.pack(side="left")
+        self.l_direct = ttk.Label(fm, text="", foreground="#666666")
+        self.l_direct.pack(anchor="w", padx=(28, 8), pady=(0, 2))
+        mrow2 = ttk.Frame(fm)
+        mrow2.pack(fill="x", padx=8, pady=(0, 6))
+        self.c_vendor = ttk.Radiobutton(mrow2, text="純正ドライバで録る（下の「映像の機器」「音声の機器」「入力端子」を使う）", variable=self.v_direct,
+                                        value=False, command=self.on_direct)
+        self.c_vendor.pack(side="left")
         ToolTip(self.c_direct, "純正のドライバを通さず、別の取得プログラム（gvusb2_capture.py）が USB から直接読んだ映像と音声を録ります。\n"
                                "機器のドライバを libusbK に切り替えてあるときだけ使えます（切り替えは、取得プログラムの側の画面で行います）。\n"
                                "音声は、届いたものを切り出すだけで、値は変えません。取得側が落としたコマは、前のコマで埋めて、位置を記録します。\n"
-                               "外すと、今までどおり純正のドライバ（上の機器の選択）で録ります。")
+                               "取得プログラムは、このソフトには入っていません。「取得プログラムを選ぶ…」で場所を 1回選ぶと、覚えます。")
+        ToolTip(self.c_vendor, "キャプチャー機器のふつうのドライバ（DirectShow）で録ります。\n"
+                               "下の「映像の機器」「音声の機器」「入力端子」で選んだ機器から録ります。")
         self.show_direct_path()
-        ToolTip(self.c_detail, "録画ファイルの横に、機器から届いた音声の「時刻」と「サンプルの数」の一覧（.音声の時刻.csv）も残します。\n"
-                               "機器の時刻の付け方や、音声のずれ方を、あとでくわしく調べるためのものです。\n"
-                               "1時間で 1〜2MB ほどです。録画するファイルの中身は変わりません。")
-
         f2 = ttk.LabelFrame(left, text="録画")
         f2.pack(fill="both", expand=True, padx=10, pady=4)
         r2 = ttk.Frame(f2)
@@ -4143,20 +4176,6 @@ class RecordWindow:
         self.b_add.pack(side="left", padx=(12, 0))
         self.b_copy = ttk.Button(r2, text="結果をコピー", command=self.copy_report, state="disabled")
         self.b_copy.pack(side="left", padx=6)
-        self.b_wav = ttk.Button(r2, text="音声だけ取り出す…", command=self.extract_wav)
-        self.b_wav.pack(side="left")
-        ToolTip(self.b_wav, "録画した動画から、音声だけを .wav に取り出します（値はそのまま。動画は変えません）。\n"
-                            "音のプツッという雑音が、録れたファイルに入っているのか、聞くときだけのものかを調べるのに使います。\n"
-                            "動画と同じフォルダに「(名前).音声.wav」ができます。")
-        r3 = ttk.Frame(f2)
-        r3.pack(fill="x", padx=8, pady=(0, 8))
-        self.b_import = ttk.Button(r3, text="外で取り込んだファイルをまとめる…", command=self.import_capture)
-        self.b_import.pack(side="left")
-        ToolTip(self.b_import, "ドライバを通さない取り込み（別のプログラム）で作った .avi（映像）・.wav（音声）・.json（記録）を、\n"
-                               "1つの AVI にまとめます。映像はそのまま写し、音声は値を変えません。\n"
-                               "頭の位置を記録から合わせ、上の「○ ミリ秒 遅らせる」の分だけ音声を後ろへずらします。\n"
-                               "もとの3つのファイルは変えません。")
-        ttk.Label(r3, text="（.avi・.wav・.json を1つの AVI に。音声は加工しません）", foreground="#666666").pack(side="left", padx=8)
         self.stat = ttk.Label(f2, text="", justify="left", font=("Consolas", 11) if os.name == "nt" else None)
         self.stat.pack(anchor="w", padx=10)
         self.msg = ttk.Label(f2, text="", wraplength=600, justify="left")
@@ -4553,12 +4572,30 @@ class RecordWindow:
             self.on_direct()
         return True
 
+    def toggle_more(self):
+        """くわしい設定・調べる道具を、出す／しまう"""
+        show = not self.v_more.get()
+        self.v_more.set(show)
+        if show:
+            self.more.grid(row=10, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 8))
+        else:
+            self.more.grid_forget()
+        self.b_more.config(text=("▼ " if show else "▶ ") + "くわしい設定・調べる道具")
+
+    def apply_mode(self):
+        """録り方に合わせて、使わない欄を使えなくする（ドライバを通さないときは、機器の選択は使わない）"""
+        if not self.job:
+            for key, cb in self.combos.items():
+                cb.config(state="disabled" if (key != "codec" and self.v_direct.get()) else "readonly")
+
     def on_direct(self):
-        """「ドライバを通さずに録る」を切り替えたら、その方式で映像を出し直す"""
+        """録り方を切り替えたら、その方式で映像を出し直す"""
         if self.v_direct.get() and not os.path.isfile(self.direct_script):
             if not self.choose_direct():
                 self.v_direct.set(False)
+                self.apply_mode()
             return
+        self.apply_mode()
         self.save_settings()
         self.want_idle = True
         if self.job:
@@ -5093,8 +5130,10 @@ class RecordWindow:
         self.c_direct.config(state="disabled" if busy else "normal")
         self.b_direct.config(state="disabled" if busy else "normal")
         self.s_delay.config(state="disabled" if busy else "normal")
-        for cb in self.combos.values():
-            cb.config(state="disabled" if busy else "readonly")
+        self.c_vendor.config(state="disabled" if busy else "normal")
+        for key, cb in self.combos.items():
+            off = busy or (key != "codec" and bool(self.v_direct.get()))
+            cb.config(state="disabled" if off else "readonly")
         if busy:
             self.b_add.config(state="disabled")
             self.b_copy.config(state="disabled")
@@ -5335,7 +5374,7 @@ class RecordWindow:
                                 owner["idle"]["tap"] = None
                             except Exception:
                                 pass
-                        self.report = (f"avs-maker v{APP_VERSION} ／ 録画（試験版）：結果をまとめる途中で失敗しました\n"
+                        self.report = (f"avs-maker v{APP_VERSION} ／ 録画：結果をまとめる途中で失敗しました\n"
                                        f"ファイル: {owner.get('out')}\nffmpeg の終わり方: {data}\n\n{tb}")
                         try:
                             self.set_busy(False)
@@ -5427,7 +5466,7 @@ class RecordWindow:
             return
         self.set_busy(False)
         p = job["prog"]
-        lines = [f"avs-maker v{APP_VERSION} ／ 録画（試験版）の結果",
+        lines = [f"avs-maker v{APP_VERSION} ／ 録画の結果",
                  f"映像の機器: {job['video']} ／ 入力端子: {job['pin']}",
                  f"音声の機器: {job['audio'] or '（なし）'}",
                  f"形式: {job['codec']} ／ " + ("録り方: ドライバを通さない取り込み（取得プログラムから受け取ったものを、切り出して書いた）"
@@ -7505,7 +7544,7 @@ class App:
         self.c_sync.grid(row=r, column=0, sticky="w", padx=8, pady=4)
         self.sync_note = ttk.Label(f2, text="", foreground="#666", wraplength=390, justify="left")
         self.sync_note.grid(row=r, column=1, columnspan=2, sticky="w")
-        ToolTip(self.c_sync, "「録画（試験版）」で録った動画用です。録画ファイルの横にある録画の記録（.録画の記録.json）を使って、\n"
+        ToolTip(self.c_sync, "「録画」で録った動画用です。録画ファイルの横にある録画の記録（.録画の記録.json）を使って、\n"
                              "映像と音声が少しずつずれていく分を、映像のコマを抜く・足すことで合わせます。\n"
                              "音声は変えません。録ったファイルも変えません（avs の中だけで行うので、外せば元に戻ります）。\n"
                              "コマを抜いた・足した所では、動きが一瞬カクッとすることがあります。\n"
@@ -7663,10 +7702,10 @@ class App:
         self.b_update = ttk.Button(brow, text="更新を確認", command=self.check_update)
         self.b_update.pack(side="left", padx=(8, 4))
         ttk.Button(brow, text="使い方", command=self.open_help).pack(side="left", padx=(0, 4))
-        self.b_dshow = ttk.Button(brow, text="録画（試験版）…", command=self.open_recorder)
+        self.b_dshow = ttk.Button(brow, text="録画…", command=self.open_recorder)
         self.b_dshow.pack(side="left", padx=(0, 8))
         ToolTip(self.b_dshow, "キャプチャー機器（ビデオデッキをつなぐ機器など）から録画する窓を開きます。\n"
-                              "まだ試験版です。短い時間で試して、今お使いの録画ソフトの結果と見比べてください。\n"
+                              "録れた動画は、そのまま一覧に追加できます。\n"
                               "設定・avs・エンコードには影響しません。")
         self.ver_label = ttk.Label(brow, text=f"v{APP_VERSION}", foreground="#888")
         self.ver_label.pack(side="left")
