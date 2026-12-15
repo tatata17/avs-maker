@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.23.0"
+APP_VERSION = "1.23.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3983,7 +3983,7 @@ class RecordWindow:
         self.app = app
         self.win = tk.Toplevel(app.root)
         self.win.title("録画")
-        self.win.geometry("1200x840")
+        self.win.geometry("1200x870")
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.devices = []            # [(名前, "video" か "audio")]
         self.pins = {}               # 映像の機器の名前 → 入力端子の一覧
@@ -4033,7 +4033,7 @@ class RecordWindow:
         self.b_set.pack(side="left")
         self.l_set = ttk.Label(srow, text="", foreground="#444444", wraplength=380, justify="left")
         self.l_set.pack(side="left", padx=8)
-        ToolTip(self.b_set, "機器・録画の形式・保存するフォルダ・録画する長さ・音声を遅らせる量を、出す／しまうボタンです。\n"
+        ToolTip(self.b_set, "機器・録画の形式・保存するフォルダ・音声を遅らせる量を、出す／しまうボタンです。\n"
                             "一度決めたら、ふだんはしまっておけます。")
         f = ttk.LabelFrame(left, text="機器と形式")
         self.f_set = f
@@ -4041,7 +4041,7 @@ class RecordWindow:
         self.v_video, self.v_audio, self.v_pin = tk.StringVar(), tk.StringVar(), tk.StringVar()
         self.v_codec = tk.StringVar(value=REC_CODECS[0][0])
         self.v_dir = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Videos"))
-        self.v_limit = tk.StringVar(value="2")
+        self.v_limit = tk.StringVar(value="0")      # 0 = 止めるまで録る（保存しない。窓を開くたびに 0）
         self.v_preview = tk.BooleanVar(value=HAS_PREVIEW)
         self.v_sound = tk.BooleanVar(value=True)
         self.v_detail = tk.BooleanVar(value=False)
@@ -4085,11 +4085,6 @@ class RecordWindow:
         ttk.Button(drow, text="選ぶ…", command=self.choose_dir).pack(side="left", padx=(4, 0))
         self.space_note = ttk.Label(f, text="", foreground="#666", wraplength=330, justify="left")
         self.space_note.grid(row=6, column=1, sticky="w", padx=(0, 8), pady=(0, 4))
-        ttk.Label(f, text="録画する長さ").grid(row=7, column=0, sticky="w", padx=8, pady=3)
-        lrow = ttk.Frame(f)
-        lrow.grid(row=7, column=1, sticky="w", pady=3)
-        ttk.Spinbox(lrow, from_=0, to=600, textvariable=self.v_limit, width=6).pack(side="left")
-        ttk.Label(lrow, text="分（0 なら、止めるまで録り続けます）").pack(side="left", padx=6)
         ttk.Label(f, text="音声").grid(row=8, column=0, sticky="w", padx=8, pady=3)
         arow = ttk.Frame(f)
         arow.grid(row=8, column=1, sticky="w", pady=3)
@@ -4220,6 +4215,14 @@ class RecordWindow:
         self.c_auto_add = ttk.Checkbutton(nrow, text="録り終わったら一覧に追加", variable=self.v_auto_add)
         self.c_auto_add.pack(side="left")
         ToolTip(self.c_auto_add, "録画がきちんと終わったら、メインの画面の一覧に、録れた動画を自動で追加します。")
+        lrow = ttk.Frame(f2)
+        lrow.pack(fill="x", padx=8, pady=(0, 6))
+        ttk.Label(lrow, text="録画する長さ").pack(side="left")
+        self.s_limit = ttk.Spinbox(lrow, from_=0, to=600, textvariable=self.v_limit, width=6)
+        self.s_limit.pack(side="left", padx=(6, 0))
+        ttk.Label(lrow, text="分（0 なら、止めるまで録り続けます）").pack(side="left", padx=6)
+        ToolTip(self.s_limit, "分数を入れておくと、その長さで自動で止まります（テープの長さが分かっているときに）。\n"
+                              "0 なら、「■ 止める」を押すまで録り続けます。窓を開くたびに 0 に戻ります。")
         self.stat = ttk.Label(f2, text="", justify="left", font=("Consolas", 11) if os.name == "nt" else None)
         self.stat.pack(anchor="w", padx=10)
         self.health = ttk.Label(f2, text="", wraplength=620, justify="left")
@@ -4269,7 +4272,7 @@ class RecordWindow:
                                 "プレビューが遅れても、録画は止まらないようにしてあります。\n"
                                 "コマ落ちが気になるときは、外して試してください。")
         self.pv_dim = (REC_PV_W, REC_PV_H)
-        for var in (self.v_codec, self.v_dir, self.v_delay, self.v_limit):
+        for var in (self.v_codec, self.v_dir, self.v_delay):
             var.trace_add("write", lambda *a: self.update_summary())
         self.v_set = tk.BooleanVar(value=True)
         if "folder" in saved:            # 前に使ったことがある：設定はしまっておく
@@ -4296,9 +4299,7 @@ class RecordWindow:
         """しまってあるときにも分かるように、今の設定を1行で出す"""
         try:
             codec = self.v_codec.get().split("（")[0]
-            limit = self.v_limit.get().strip() or "0"
             text = f"{codec} ／ {self.v_dir.get().strip()} ／ 遅らせる {self.v_delay.get().strip() or '0'} ミリ秒"
-            text += " ／ 止めるまで録る" if limit in ("0", "0.0") else f" ／ {limit} 分で止まる"
             self.l_set.config(text=text)
         except tk.TclError:
             pass
@@ -5299,6 +5300,7 @@ class RecordWindow:
         self.c_live.config(state="disabled" if busy else "normal")
         self.c_direct.config(state="disabled" if busy else "normal")
         self.e_name.config(state="disabled" if busy else "normal")
+        self.s_limit.config(state="disabled" if busy else "normal")
         self.b_switch.config(state="disabled" if busy else "normal")
         self.b_direct.config(state="disabled" if busy else "normal")
         self.s_delay.config(state="disabled" if busy else "normal")
