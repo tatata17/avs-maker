@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.24.1"
+APP_VERSION = "1.24.2"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3019,7 +3019,7 @@ class LiveFeed:
     RATE = 48000
     FPS = 30000 / 1001
     RING_SEC = 4                     # 音声は、少し前の分までとっておく（録画の始まりを、音声を遅らせる分だけ前から取るため）
-    VQ_MAX = 300                     # ファイルに書く側が遅れたとき、ためておけるコマ数（約 10 秒・約 200MB）。
+    VQ_MAX = 900                     # ファイルに書く側が遅れたとき、ためておけるコマ数（約 30 秒・約 620MB。v1.24.1 までは 300）。
                                      # これを超えたら、機器側やプレビューを止めずに、録画のほうをそこで終える（はっきり知らせる）
 
     def __init__(self):
@@ -3473,18 +3473,47 @@ class DirectFeed(LiveFeed):
                     pass
 
 
+def write_log_lines(r):
+    """結果に出す、書く側の様子（1コマ渡すのにかかった最長の時間と、待ちが増えた所）"""
+    out = [f"書く側に 1コマ渡すのにかかった最長の時間: {r.get('wslow', 0.0):.2f} 秒 ／ 音声は {r.get('aslow', 0.0):.2f} 秒"
+           f"（音声の待ちの最大 {r.get('amax', 0)} 個）"]
+    log = [e for e in r.get("wlog", []) if e[2] > 1 and (e[3] >= 30 or e[4] >= 0.25)]
+    if log:
+        out.append("書く側が遅れた所（録画の時間／渡したコマ／待ち／かかった秒）: " + "、".join(
+            f"{fmt_clock(e[0])} {e[1]} {e[2]:,}コマ目 待ち{e[3]} {e[4]:.2f}秒" for e in log[:16])
+            + (f" ほか {len(log) - 16} 件（記録の .json に全部あります）" if len(log) > 16 else ""))
+    return out
+
+
 def live_writers(r, proc, asrv):
     """受け渡しの列から、ファイルに書く ffmpeg へ流す2本のスレッドを動かす（映像は標準入力、音声はこのパソコン内の通信）。
     書く側が先に終わってしまったときも、列は空にし続ける（つないでいる ffmpeg を詰まらせないため）"""
+    # 書く側の様子の記録（詰まったとき、いつから・どちら側で・どのくらい、を後から読めるように。録画の中身には関係しない）
+    r.update({"wlog": [], "wframes": 0, "wslow": 0.0, "aslow": 0.0, "amax": 0, "wt0": time.time()})
+
+    def note(kind, took, q):
+        if len(r["wlog"]) < 240:
+            r["wlog"].append([round(time.time() - r["wt0"], 2), kind, r["wframes"], q, round(took, 3)])
+
     def video():
         ok = True
+        level = 0
         while True:
             buf = r["vq"].get()
             if buf is None:
                 break
             if ok:
                 try:
+                    t = time.time()
                     proc.stdin.write(buf)
+                    took = time.time() - t
+                    r["wframes"] += 1
+                    if r["wframes"] > 1:                      # 最初の 1コマは、書く側の ffmpeg が立ち上がるのを待つ分なので、数えない
+                        r["wslow"] = max(r["wslow"], took)
+                    q = r["vq"].qsize()
+                    if took >= 0.25 or q // 30 != level:      # 1コマ渡すのに 0.25 秒以上かかった／待ちが 30 コマきざみで変わった
+                        level = q // 30
+                        note("映像", took, q)
                 except (OSError, ValueError):
                     ok = False
                     r["failed"] = True
@@ -3516,7 +3545,14 @@ def live_writers(r, proc, asrv):
                 break
             if conn is not None:
                 try:
+                    t = time.time()
                     conn.sendall(data)
+                    took = time.time() - t
+                    r["aslow"] = max(r["aslow"], took)
+                    q = r["aq"].qsize()
+                    r["amax"] = max(r["amax"], q)
+                    if took >= 0.25:
+                        note("音声", took, q)
                 except OSError:
                     conn = None
                     r["failed"] = True
@@ -5769,6 +5805,7 @@ class RecordWindow:
                     lines.append(f"書き込み待ちの最大: {r['vmax']} コマ（{LiveFeed.VQ_MAX} を超えると、録画をそこで止めます）"
                                  + ("  ※超えたので、録画は途中までです" if r["overflow"] else "")
                                  + ("  ※書く側の ffmpeg が途中で止まりました" if r.get("failed") else ""))
+                    lines.extend(write_log_lines(r))
                     if job.get("untouched"):
                         head, got, pending, off = job["untouched"]
                         lines.append(f"無加工の確かめ算: つないでから受け取った音声 {job['received']:,} サンプル ＝ 頭の無音 {head:,} ＋ "
@@ -5875,6 +5912,7 @@ class RecordWindow:
         lines.append(f"書き込み待ちの最大: {r['vmax']} コマ（{LiveFeed.VQ_MAX} を超えると、録画をそこで止めます）"
                      + ("  ※超えたので、録画は途中までです" if r["overflow"] else "")
                      + ("  ※書く側の ffmpeg が途中で止まりました" if r.get("failed") else ""))
+        lines.extend(write_log_lines(r))
         lines.append(f"取得側が落としたコマ（前のコマをもう1回入れて、長さを保った）: {len(fills)} コマ"
                      + ("（" + "、".join(at(n) for n in fills[:24]) + ("…" if len(fills) > 24 else "") + "）" if fills else ""))
         lines.append(f"乱れた可能性のあるコマ（大きさが違う・USB のエラー）: {len(bads)} コマ"
@@ -5893,7 +5931,7 @@ class RecordWindow:
             "avs_maker": APP_VERSION, "started": job["started"], "seconds": round(el, 1),
             "video_device": job["video"], "audio_device": job["audio"], "input_pin": job["pin"],
             "codec": job["codec"], "size": REC_SIZE, "fps": REC_FPS, "field_order": "TFF（機器のまま。解除していない）",
-            "preview": job["preview"], "stopped_by_button": job["stopping"], "ffmpeg_exit": code,
+            "preview": job["preview"], "stopped_by_button": bool(job["stopping"] and not job.get("stop_reason")), "ffmpeg_exit": code,
             "frames": to_int(p.get("frame")), "dup_frames": to_int(p.get("dup_frames")) or 0,
             "drop_frames": to_int(p.get("drop_frames")) or 0, "buffer_warnings": job["overflow"],
             "file_frames": info["frames"] if info else None,
@@ -5917,7 +5955,10 @@ class RecordWindow:
             r = job["r"]
             data.update({"capture_command": job["capture_cmd"], "live_start_frame": r["N"], "live_frames_sent": r["vsent"],
                          "live_samples_sent": r["asent"], "live_head_pad_samples": r["pad"],
-                         "live_drift_at_start": round(job["drift0"], 4), "live_queue_max": r["vmax"],
+                         "live_drift_at_start": round(job["drift0"], 4), "live_queue_max": r["vmax"], "live_queue_limit": LiveFeed.VQ_MAX,
+                         "live_write_slowest_seconds": round(r.get("wslow", 0.0), 3),
+                         "live_audio_send_slowest_seconds": round(r.get("aslow", 0.0), 3),
+                         "live_audio_queue_max": r.get("amax", 0), "live_write_log": list(r.get("wlog", [])),
                          "audio_start": job["head"], "live_overflow": r["overflow"],
                          "live_received_samples": job.get("received"), "live_untouched": job.get("untouched"),
                          "session_short_list": list(job["idle"]["clock"].short_list),
