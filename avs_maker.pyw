@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.24.2"
+APP_VERSION = "1.25.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2888,7 +2888,9 @@ REC_SIZE = "720x480"
 REC_FPS = "30000/1001"
 REC_RTBUF = "1024M"          # ffmpeg が機器から受け取ったコマをためておく量（アマレコの「書込みバッファ」にあたる）
 REC_PV_W, REC_PV_H = 480, 360    # プレビューの大きさ（4:3）。純正ドライバのとき、ffmpeg から受け取る絵の大きさ
-REC_SHOW_W, REC_SHOW_H = 640, 480  # 画面に出す大きさ（受け取った絵が小さければ、引きのばして出す）
+REC_SHOW_W, REC_SHOW_H = 640, 480  # 画面に出す絵の、もとの大きさ（窓の大きさに合わせて、伸び縮みさせて出す）
+REC_SHOW_MAX_W = 960               # プレビューを広げる上限（幅）。これより大きい窓でも、絵はここまで
+REC_SIDE_W = 480                   # 録画タブの右の列（録り方・設定）の幅
 REC_METER_RATE = 48000           # 音量メーターと、音を出すために送ってもらう音声の周波数（2ch・16bit）
 REC_SOUND_LEAD = 0.25            # 音を出し始める前に、これだけ（秒）ためてから ffplay に渡す。
                                  # ためずに渡すと、届くのが少し遅れただけで音が途切れて、ブツブツ聞こえる
@@ -4013,14 +4015,13 @@ def import_report(paths, out, meta, an, cut, delay_ms, info, avi_frames):
 
 
 class RecordWindow:
-    """録画の窓"""
+    """録画の画面（メインの窓の「録画」タブの中身。v1.24.2 までは別の窓だった）"""
 
-    def __init__(self, app):
+    def __init__(self, app, parent):
         self.app = app
-        self.win = tk.Toplevel(app.root)
-        self.win.title("録画")
-        self.win.geometry("1200x870")
-        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.win = parent            # タブの枠（名前は、別の窓だったころのまま）
+        self.show_w, self.show_h, self.show_x, self.show_y = REC_SHOW_W, REC_SHOW_H, 0, 0
+        self.show_geom = None
         self.devices = []            # [(名前, "video" か "audio")]
         self.pins = {}               # 映像の機器の名前 → 入力端子の一覧
         self.job = None              # 録画中の情報
@@ -4050,16 +4051,28 @@ class RecordWindow:
     def build(self):
         w = self.win
         # 左：プレビューと録画（主役）。右：録り方と設定（ふだんは触らない）
+        # 窓の大きさを変えたとき：プレビューだけが伸び縮みする。録画のボタンの枠は高さを変えない（切れない）。
+        # 右の列は幅を変えず、収まらないときは縦にスクロールする
         body = ttk.Frame(w)
         body.pack(fill="both", expand=True, pady=(8, 0))
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
         main = ttk.Frame(body)
-        main.pack(side="left", fill="y", padx=(10, 6))
-        right = ttk.Frame(main)          # プレビュー
-        right.pack(fill="x")
-        left2 = ttk.Frame(main)          # 録画のボタンと様子
-        left2.pack(fill="both", expand=True)
-        left = ttk.Frame(body)           # 録り方と設定
-        left.pack(side="left", fill="both", expand=True, padx=(0, 10))
+        main.grid(row=0, column=0, sticky="nsew", padx=(10, 6))
+        main.columnconfigure(0, weight=1)
+        main.rowconfigure(0, weight=1)
+        right = ttk.Frame(main)          # プレビュー（伸び縮みする）
+        right.grid(row=0, column=0, sticky="nsew")
+        left2 = ttk.Frame(main)          # 録画のボタンと様子（高さは中身のまま）
+        left2.grid(row=1, column=0, sticky="ew")
+        try:
+            bg = ttk.Style().lookup("TFrame", "background") or "#f0f0f0"
+        except Exception:
+            bg = "#f0f0f0"
+        self.scol = ScrollColumn(body, bg, fill_width=False)
+        self.scol.outer.grid(row=0, column=1, sticky="ns", padx=(0, 10))
+        left = self.scol.inner           # 録り方と設定
+        ttk.Frame(left, width=REC_SIDE_W, height=1).pack()      # 列の幅を決めるだけの、見えない枠
 
         fm = ttk.LabelFrame(left, text="録り方")
         fm.pack(fill="x", pady=4)
@@ -4202,7 +4215,7 @@ class RecordWindow:
                              "機器から音声を1回に受け取る大きさ（ffmpeg の -audio_buffer_size）を変えます。\n"
                              "音声の値は変えません。「音声の少ないかたまり」の出方が、この大きさで変わるかを見るためのものです。\n"
                              "変えると、機器につなぎ直します（つないでからの時間と数は 0 に戻ります）。\n"
-                             "この欄は保存しません。窓を開くたびに「（指定なし）」に戻ります。\n"
+                             "この欄は保存しません。アプリを起動するたびに「（指定なし）」に戻ります。\n"
                              "指定した値は、録画の結果と記録（.json）に残ります。")
         ToolTip(self.c_detail, "録画ファイルの横に、機器から届いた音声の「時刻」と「サンプルの数」の一覧（.音声の時刻.csv）も残します。\n"
                                "機器の時刻の付け方や、音声のずれ方を、あとでくわしく調べるためのものです（純正ドライバのとき）。\n"
@@ -4220,7 +4233,7 @@ class RecordWindow:
                                "1つの AVI にまとめます。映像はそのまま写し、音声は値を変えません。\n"
                                "頭の位置を記録から合わせ、上の「○ ミリ秒 遅らせる」の分だけ音声を後ろへずらします。\n"
                                "もとの3つのファイルは変えません。\n"
-                               "この窓の「ドライバを通さずに録る」で録るときは、使いません。")
+                               "「ドライバを通さずに録る」で録るときは、使いません。")
         mrow = ttk.Frame(fm)
         mrow.pack(fill="x", padx=8, pady=(6, 2))
         self.c_direct = ttk.Radiobutton(mrow, text="ドライバを通さずに録る", variable=self.v_direct, value=True,
@@ -4246,7 +4259,7 @@ class RecordWindow:
                                "「設定」の「純正ドライバの機器」で選んだ機器から録ります。")
         self.show_direct_path()
         f2 = ttk.LabelFrame(left2, text="録画")
-        f2.pack(fill="both", expand=True, pady=4)
+        f2.pack(fill="x", pady=4)
         r2 = ttk.Frame(f2)
         r2.pack(fill="x", padx=8, pady=8)
         self.b_start = ttk.Button(r2, text="● 録画を始める", command=self.start)
@@ -4273,22 +4286,26 @@ class RecordWindow:
         self.s_limit.pack(side="left", padx=(6, 0))
         ttk.Label(lrow, text="分（0 なら、止めるまで録り続けます）").pack(side="left", padx=6)
         ToolTip(self.s_limit, "分数を入れておくと、その長さで自動で止まります（テープの長さが分かっているときに）。\n"
-                              "0 なら、「■ 止める」を押すまで録り続けます。窓を開くたびに 0 に戻ります。")
+                              "0 なら、「■ 止める」を押すまで録り続けます。アプリを起動するたびに 0 に戻ります。")
         self.stat = ttk.Label(f2, text="", justify="left", font=("Consolas", 11) if os.name == "nt" else None)
         self.stat.pack(anchor="w", padx=10)
         self.health = ttk.Label(f2, text="", wraplength=620, justify="left")
         self.health.pack(anchor="w", padx=10)
         self.msg = ttk.Label(f2, text="", wraplength=620, justify="left")
         self.msg.pack(anchor="w", padx=10, pady=(6, 8))
+        f2.bind("<Configure>", lambda e: self.fit_wrap(e.width), add="+")
 
         f3 = ttk.LabelFrame(right, text="プレビュー（映像と音量）")
-        f3.pack(fill="x", pady=4)
-        self.canvas = tk.Canvas(f3, width=REC_SHOW_W, height=REC_SHOW_H, bg="#101010", highlightthickness=0)
-        self.canvas.pack(padx=8, pady=(8, 4))
-        self.meter = tk.Canvas(f3, width=REC_SHOW_W, height=34, bg="#202020", highlightthickness=0)
-        self.meter.pack(padx=8, pady=(0, 4))
+        f3.pack(fill="both", expand=True, pady=4)
+        # 下の行（チェックとボタン）と音量を先に置く：窓が低いときに縮むのは、映像だけ
         prow = ttk.Frame(f3)
-        prow.pack(fill="x", padx=8, pady=(0, 8))
+        prow.pack(side="bottom", fill="x", padx=8, pady=(0, 8))
+        self.meter = tk.Canvas(f3, width=320, height=34, bg="#202020", highlightthickness=0)
+        self.meter.pack(side="bottom", fill="x", padx=8, pady=(0, 4))
+        self.canvas = tk.Canvas(f3, width=320, height=240, bg="#101010", highlightthickness=0)
+        self.canvas.pack(side="top", fill="both", expand=True, padx=8, pady=(8, 4))
+        self.canvas.bind("<Configure>", lambda e: self.fit_canvas(), add="+")
+        self.meter.bind("<Configure>", lambda e: self.draw_meter(), add="+")
         self.c_preview = ttk.Checkbutton(prow, text="録画中もプレビューを出す", variable=self.v_preview)
         self.c_preview.pack(side="left")
         self.c_sound = ttk.Checkbutton(prow, text="音を出す", variable=self.v_sound)
@@ -4311,7 +4328,7 @@ class RecordWindow:
         ToolTip(self.b_stop, "録画を止めて、ファイルを閉じます（数秒かかることがあります）。")
         ToolTip(self.b_copy, "録画の結果（コマ数・足したコマ・捨てたコマ・映像と音声の長さなど）を、貼り付けられる文字にしてコピーします。")
         ToolTip(self.b_idle, "録画していない間の映像と音量の表示を、止める／出し直すボタンです。\n"
-                             "この窓を開くと、何もしなくても機器の映像が出ます（テープの頭出しや、入力端子の確認に使えます）。\n"
+                             "このタブを開くと、何もしなくても機器の映像が出ます（テープの頭出しや、入力端子の確認に使えます）。\n"
                              "録画を始めると録画中のプレビューに切り替わり、録画が終わると、また自動で映像が出ます。\n"
                              "ここで止めたときは、もう一度押すまで出しません。")
         ToolTip(self.c_sound, "機器から来ている音を、パソコンのスピーカーから出します（プレビューを出しているときだけ）。\n"
@@ -4335,6 +4352,43 @@ class RecordWindow:
         self.update_summary()
         self.draw_meter()
         self.update_space()
+
+    def fit_canvas(self):
+        """プレビューの枠の大きさに合わせて、絵の大きさ（4:3 のまま）と置く位置を決め直す"""
+        try:
+            cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+        except tk.TclError:
+            return
+        if cw < 20 or ch < 20:
+            return
+        w = max(160, min(cw, int(ch * 4 / 3), REC_SHOW_MAX_W))
+        w -= w % 4
+        h = w * 3 // 4
+        geom = (w, h, cw, ch)
+        if geom == self.show_geom:
+            return
+        self.show_geom = geom
+        self.show_w, self.show_h = w, h
+        self.show_x, self.show_y = max(0, (cw - w) // 2), max(0, (ch - h) // 2)
+        self.tkimg = None                # 大きさが変わった：絵を作り直す
+        self.pv_shown = None
+        self.canvas.delete("all")
+
+    def fit_wrap(self, width):
+        """録画の枠の幅に合わせて、文の折り返しの幅を変える（窓を狭くしても、文が切れないように）"""
+        try:
+            wl = max(300, int(width) - 24)
+            self.health.config(wraplength=wl)
+            self.msg.config(wraplength=wl)
+        except tk.TclError:
+            pass
+
+    def visible(self):
+        """録画タブが、いま表に出ているか（裏にあるときは、絵を描かない。録画や機器との接続は続ける）"""
+        try:
+            return self.app.pages.select() == str(self.win)
+        except (tk.TclError, AttributeError):
+            return True
 
     def toggle_settings(self):
         """設定（機器・形式・保存先など）を、出す／しまう"""
@@ -4661,7 +4715,7 @@ class RecordWindow:
         c = self.meter
         try:
             c.delete("all")
-            w = REC_SHOW_W
+            w = max(200, c.winfo_width())
             fresh = time.time() - self.level_time < 1.5
             for i, name in enumerate(("左", "右")):
                 y = 3 + i * 16
@@ -4690,12 +4744,12 @@ class RecordWindow:
                         return
                 self.pv_shown = frame
                 img = Image.frombytes("RGB", dim, frame)
-                if dim != (REC_SHOW_W, REC_SHOW_H):
-                    img = img.resize((REC_SHOW_W, REC_SHOW_H), Image.BILINEAR)
+                if dim != (self.show_w, self.show_h):
+                    img = img.resize((self.show_w, self.show_h), Image.BILINEAR)
                 if first:
                     self.tkimg = ImageTk.PhotoImage(img)
                     self.canvas.delete("all")
-                    self.canvas.create_image(0, 0, anchor="nw", image=self.tkimg, tags="pv")
+                    self.canvas.create_image(self.show_x, self.show_y, anchor="nw", image=self.tkimg, tags="pv")
                 else:
                     self.tkimg.paste(img)             # 画像を作り直さず、中身だけ入れ替える（毎秒30回でも軽い）
                     self.canvas.delete("note")
@@ -4704,9 +4758,10 @@ class RecordWindow:
                 self.canvas.delete("all")
             if active and self.pv_frame is None:
                 self.canvas.delete("all")
-                self.canvas.create_text(REC_SHOW_W // 2, REC_SHOW_H // 2, fill="#cccccc", text="映像を待っています…")
+                self.canvas.create_text(self.show_x + self.show_w // 2, self.show_y + self.show_h // 2, fill="#cccccc",
+                                        text="映像を待っています…")
             elif active and time.time() - self.pv_time > 3 and not self.canvas.find_withtag("note"):
-                self.canvas.create_text(REC_SHOW_W // 2, REC_SHOW_H - 14, fill="#ffd24d", tags="note",
+                self.canvas.create_text(self.show_x + self.show_w // 2, self.show_y + self.show_h - 14, fill="#ffd24d", tags="note",
                                         text="プレビューが止まっています（録画は続いています）" if self.job else "映像が来ていません")
         except tk.TclError:
             pass
@@ -5274,7 +5329,7 @@ class RecordWindow:
             delay = 0
         data = {"audio_delay_ms": delay, "live": bool(self.v_live.get()), "folder": self.v_dir.get().strip(), "codec": self.v_codec.get(),
                 "direct": bool(self.v_direct.get()), "direct_script": self.direct_script, "direct_input": self.direct_input,
-                "auto_add": bool(self.v_auto_add.get())}
+                "auto_add": bool(self.v_auto_add.get()), "last_tab": self.app.tab_name()}
         try:
             with open(REC_SETTINGS_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -5640,8 +5695,10 @@ class RecordWindow:
                 if self.job:
                     el = time.time() - self.job["t0"]
                     lim = self.job.get("limit")
-                    self.canvas.create_rectangle(8, 8, 372 if lim else 196, 38, fill="#000000", outline="", stipple="gray50", tags="rec")
-                    self.canvas.create_text(16, 23, anchor="w", fill="#ff3b30", tags="rec", font=self.app.font_bold,
+                    x0, y0 = self.show_x + 8, self.show_y + 8
+                    self.canvas.create_rectangle(x0, y0, x0 + (364 if lim else 188), y0 + 30, fill="#000000", outline="",
+                                                 stipple="gray50", tags="rec")
+                    self.canvas.create_text(x0 + 8, y0 + 15, anchor="w", fill="#ff3b30", tags="rec", font=self.app.font_bold,
                                             text=f"● 録画中 {fmt_clock(el)}" + (f" ／ {lim:g} 分で止まります" if lim else ""))
             if self.tick % 200 == 0 and not self.job:
                 self.update_space()
@@ -5655,9 +5712,12 @@ class RecordWindow:
                 note = getattr(self, "sound_note", "")
                 if note and (self.job or self.idle) and note not in self.pv_note.cget("text"):
                     self.pv_note.config(text=(self.pv_note.cget("text") + "\n" + note).strip())
-            if self.tick % 4 == 0:
-                self.draw_meter()
-            self.show_preview()
+            if self.tick % 20 == 0:
+                self.app.mark_recording(bool(self.job))     # タブの名前に、録画中の印を付ける
+            if self.visible():                              # 裏にあるときは描かない（録画・機器との接続は続いている）
+                if self.tick % 4 == 0:
+                    self.draw_meter()
+                self.show_preview()
             self.win.after(15, self.poll)                   # プレビューを滑らかにするため、細かく見に行く
         except tk.TclError:
             pass
@@ -6144,7 +6204,7 @@ class RecordWindow:
 
     def close(self):
         if self.job:
-            if not messagebox.askyesno(APP_TITLE, "録画中です。録画を止めて、この窓を閉じますか？", parent=self.win):
+            if not messagebox.askyesno(APP_TITLE, "録画中です。録画を止めますか？", parent=self.win):
                 return
             proc = self.job["proc"]
             preview = self.job["preview"]
@@ -6164,8 +6224,6 @@ class RecordWindow:
         self.stop_idle()
         self.stop_player()
         self.save_settings()
-        self.app.recorder = None
-        self.win.destroy()
 
 
 class AssistWindow:
@@ -7485,7 +7543,7 @@ class App:
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         ww, wh = min(1720, sw - 30), min(980, sh - 110)   # 左の列（設定）と右の列（プレビュー）が並んで収まる幅
         root.geometry(f"{ww}x{wh}+10+10")
-        root.minsize(min(1000, ww), min(600, wh))
+        root.minsize(min(1060, ww), min(600, wh))        # 録画タブのボタンが切れない幅（v1.24.2 までは 1000）
         PREVIEW_MAX_H = max(200, min(360, wh - 640))      # 低い画面では、プレビュー画像を小さくする
         PREVIEW_MAX_W = int(PREVIEW_MAX_H * 4 / 3)
 
@@ -7527,11 +7585,21 @@ class App:
         self.cur_tmp = None       # エンコード中の、途中のファイル名
         self.q = queue.Queue()
 
+        self.recorder = None       # 録画タブの中身（タブを初めて開いたときに作る。機器につなぐのも、そのとき）
+        self._tab_saved = None
+        self._rec_mark = False
         self.build_ui()
         self.add_tooltips()
         self.update_edit_label()
         self.update_states()
         self.refresh_preview()
+        # 前回使っていたタブで開く（はじめては、エンコード）
+        want = load_rec_settings().get("last_tab")
+        self._tab_saved = "rec" if want == "rec" else "enc"
+        self.pages.select(self.tab_rec if want == "rec" else self.tab_enc)
+        self.pages.bind("<<NotebookTabChanged>>", lambda e: self.on_tab())
+        if want == "rec":
+            root.after(100, self.on_tab)
 
         for key, var in self.vars.items():
             var.trace_add("write", lambda *a, k=key: self.on_var(k))
@@ -7664,6 +7732,8 @@ class App:
                        "Treeview", "Listbox", "TScale", "Scale"):
                 return
             cols = [self.lcol, self.rcol]
+            if self.recorder is not None:           # 録画タブの右の列
+                cols.append(self.recorder.scol)
             if self.assistant is not None:          # 補正アシスタントの右の列
                 cols.append(self.assistant.scol)
             for col in cols:
@@ -7681,6 +7751,17 @@ class App:
         self.font_bold.configure(weight="bold")
         pad = {"padx": 10, "pady": 5}
         v = self.vars
+
+        # 上にタブ：「録画」と「エンコード」（v1.25.0 から。エンコードのタブの中身は、今までのメインの画面のまま）
+        st = ttk.Style()
+        st.configure("Main.TNotebook.Tab", padding=(22, 7), font=self.font_bold)
+        self.pages = ttk.Notebook(self.root, style="Main.TNotebook")
+        self.pages.pack(fill="both", expand=True)
+        self.tab_rec = ttk.Frame(self.pages)
+        self.tab_enc = ttk.Frame(self.pages)
+        self.pages.add(self.tab_rec, text="録画")
+        self.pages.add(self.tab_enc, text="エンコード")
+        root = self.tab_enc           # ここから下は、エンコードのタブの中に作る
 
         # 一番下の実行ボタンは、画面が低くても必ず見えるよう、ウィンドウの下に固定する
         bottom = ttk.Frame(root)
@@ -7976,11 +8057,7 @@ class App:
         self.b_update = ttk.Button(brow, text="更新を確認", command=self.check_update)
         self.b_update.pack(side="left", padx=(8, 4))
         ttk.Button(brow, text="使い方", command=self.open_help).pack(side="left", padx=(0, 4))
-        self.b_dshow = ttk.Button(brow, text="録画…", command=self.open_recorder)
-        self.b_dshow.pack(side="left", padx=(0, 8))
-        ToolTip(self.b_dshow, "キャプチャー機器（ビデオデッキをつなぐ機器など）から録画する窓を開きます。\n"
-                              "録れた動画は、そのまま一覧に追加できます。\n"
-                              "設定・avs・エンコードには影響しません。")
+        self.b_dshow = ttk.Button(brow, text="録画…", command=self.open_recorder)      # 録画はタブになったので、置かない（参照だけ残す）
         self.ver_label = ttk.Label(brow, text=f"v{APP_VERSION}", foreground="#888")
         self.ver_label.pack(side="left")
         self.b_enc = ttk.Button(brow, text="avsを作成してエンコード",
@@ -9365,6 +9442,7 @@ class App:
         if rec is not None:
             rec.stop_idle()
             rec.stop_player()
+            rec.save_settings()
         self.save_settings()
         self.root.destroy()
 
@@ -9377,13 +9455,42 @@ class App:
             messagebox.showinfo(APP_TITLE, f"ブラウザを開けませんでした。次のページを開いてください。\n{HELP_PAGE}")
 
     def open_recorder(self):
-        if getattr(self, "recorder", None) is not None:
+        """録画タブを表に出す（中身がまだなら、ここで作る）"""
+        self.pages.select(self.tab_rec)
+        if self.recorder is None:
+            self.recorder = RecordWindow(self, self.tab_rec)
+
+    def tab_name(self):
+        try:
+            return "rec" if self.pages.select() == str(self.tab_rec) else "enc"
+        except tk.TclError:
+            return self._tab_saved or "enc"
+
+    def on_tab(self):
+        """タブを切り替えた：録画タブを初めて開いたら中身を作る。どちらのタブだったかを覚える"""
+        name = self.tab_name()
+        if name == "rec" and self.recorder is None:
+            self.recorder = RecordWindow(self, self.tab_rec)
+        if name == "enc":
+            self.schedule_fit_preview()
+        if name != self._tab_saved:
+            self._tab_saved = name
+            data = load_rec_settings()          # 録画用の設定ファイルに、タブの名前だけ足す（ほかの値はそのまま）
+            data["last_tab"] = name
             try:
-                self.recorder.win.lift()
-                return
+                with open(REC_SETTINGS_FILE, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+            except OSError:
+                pass
+
+    def mark_recording(self, on):
+        """録画中は、タブの名前に印を付ける（エンコードのタブにいても、録画中だと分かるように）"""
+        if on != self._rec_mark:
+            self._rec_mark = on
+            try:
+                self.pages.tab(self.tab_rec, text="録画 ●" if on else "録画")
             except tk.TclError:
-                self.recorder = None
-        self.recorder = RecordWindow(self)
+                pass
 
     def check_capture_devices(self):
         """キャプチャー機器を ffmpeg が読めるか調べて、結果を別の窓に表示する（調べるだけ。録画はしない）"""
@@ -9560,6 +9667,10 @@ class App:
             return
         if not self.files:
             messagebox.showinfo(APP_TITLE, "先に動画ファイルを追加してください。")
+            return
+        if encode and self.recorder is not None and self.recorder.job and not messagebox.askyesno(
+                APP_TITLE, "録画中です。\n\nエンコードを同時に動かすと、録画の書き込みが遅れるおそれがあります。\n"
+                           "エンコードを始めますか？", icon="warning", default="no"):
             return
         o = self.options()
         if o["out_mode"] == "folder":
