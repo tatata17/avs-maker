@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.22.0"
+APP_VERSION = "1.23.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -4181,6 +4181,13 @@ class RecordWindow:
         self.c_vendor = ttk.Radiobutton(mrow2, text="純正ドライバで録る（「設定」の機器から）", variable=self.v_direct,
                                         value=False, command=self.on_direct)
         self.c_vendor.pack(side="left")
+        self.b_switch = ttk.Button(mrow2, text="ドライバを切り替える…", command=self.open_switcher)
+        self.b_switch.pack(side="left", padx=6)
+        self.switcher = None             # 動かしている切り替えの画面
+        ToolTip(self.b_switch, "GV-USB2 のドライバを、libusbK（ドライバを通さずに録る用）と純正の間で切り替える画面を開きます。\n"
+                               "取得プログラムと同じフォルダにある gvusb2_gui.pyw を動かします（切り替えは、その画面で行います）。\n"
+                               "切り替えの間は機器を使えないので、ここで出している映像は止めます。画面を閉じると、また映像を出します。\n"
+                               "はじめて libusbK にするときは、先に Zadig で 1回切り替えておく必要があります（使い方ページの 8-2）。")
         ToolTip(self.c_direct, "純正のドライバを通さず、別の取得プログラム（gvusb2_capture.py）が USB から直接読んだ映像と音声を録ります。\n"
                                "機器のドライバを libusbK に切り替えてあるときだけ使えます（切り替えは、取得プログラムの側の画面で行います）。\n"
                                "音声は、届いたものを切り出すだけで、値は変えません。取得側が落としたコマは、前のコマで埋めて、位置を記録します。\n"
@@ -4665,7 +4672,8 @@ class RecordWindow:
     def auto_idle(self):
         """録画していない間は、何もしなくても機器の映像を出しておく（窓を開いたとき・録画が終わったとき・機器を選び直したとき）"""
         try:
-            if self.want_idle and HAS_PREVIEW and not self.job and not self.idle and os.name == "nt":
+            if self.want_idle and HAS_PREVIEW and not self.job and not self.idle and os.name == "nt" \
+                    and not (self.switcher is not None and self.switcher.poll() is None):
                 self.start_idle(quiet=True)
         except tk.TclError:
             pass
@@ -4732,6 +4740,33 @@ class RecordWindow:
             return
         self.stop_idle(wait=True)
         self.win.after(400, self.auto_idle)
+
+    def open_switcher(self):
+        """ドライバの切り替えの画面（取得プログラムと同じフォルダの gvusb2_gui.pyw）を開く。切り替えそのものは、その画面が行う"""
+        if self.job:
+            return
+        if self.switcher is not None and self.switcher.poll() is None:
+            messagebox.showinfo(APP_TITLE, "切り替えの画面は、もう開いています。", parent=self.win)
+            return
+        if not os.path.isfile(self.direct_script):
+            messagebox.showinfo(APP_TITLE, "先に「取得プログラムを選ぶ…」で gvusb2_capture.py を選んでください。\n"
+                                "切り替えの画面（gvusb2_gui.pyw）は、同じフォルダのものを使います。", parent=self.win)
+            return
+        gui = os.path.join(os.path.dirname(self.direct_script), "gvusb2_gui.pyw")
+        if not os.path.isfile(gui):
+            messagebox.showwarning(APP_TITLE, "取得プログラムと同じフォルダに gvusb2_gui.pyw がありません。\n\n"
+                                   "使い方ページの 8-2 の入手先からダウンロードして、同じフォルダに置いてください。\n"
+                                   "Zadig で切り替えることもできます（同じ 8-2 に手順があります）。", parent=self.win)
+            return
+        self.stop_idle(wait=True)        # 切り替えの間は、機器を放しておく
+        try:
+            self.switcher = subprocess.Popen([sys.executable or "python", gui], cwd=os.path.dirname(gui))
+        except OSError as e:
+            self.switcher = None
+            messagebox.showwarning(APP_TITLE, f"切り替えの画面を開けませんでした。\n\n{e}", parent=self.win)
+            return
+        self.pv_note.config(text="ドライバの切り替えの画面を開いています。切り替えの間は、映像を止めています。\n"
+                                 "切り替えが終わったら、その画面を閉じてください（閉じると、また映像を出します）。")
 
     def start_direct_idle(self, quiet=False):
         """取得プログラムを動かして、映像と音声を受け取り始める（録画はしない）"""
@@ -4860,6 +4895,9 @@ class RecordWindow:
 
     def start_idle(self, quiet=False):
         if self.job or self.idle:
+            return
+        if self.switcher is not None and self.switcher.poll() is None:
+            self.pv_note.config(text="ドライバの切り替えの画面を開いている間は、映像を出せません。切り替えの画面を閉じてください。")
             return
         if self.v_direct.get():
             self.start_direct_idle(quiet)
@@ -5261,6 +5299,7 @@ class RecordWindow:
         self.c_live.config(state="disabled" if busy else "normal")
         self.c_direct.config(state="disabled" if busy else "normal")
         self.e_name.config(state="disabled" if busy else "normal")
+        self.b_switch.config(state="disabled" if busy else "normal")
         self.b_direct.config(state="disabled" if busy else "normal")
         self.s_delay.config(state="disabled" if busy else "normal")
         self.c_vendor.config(state="disabled" if busy else "normal")
@@ -5527,6 +5566,12 @@ class RecordWindow:
             self.tick += 1
             self.v_sound_on = bool(self.v_sound.get())      # 別スレッドから tkinter の変数を読まないように、ここで写しておく
             self.v_verbose_on = bool(self.v_verbose.get())
+            if self.switcher is not None and self.tick % 20 == 0 and self.switcher.poll() is not None:
+                self.switcher = None                        # 切り替えの画面が閉じた：機器を読み直して、映像を出し直す
+                self.pv_note.config(text="")
+                self.want_idle = True
+                self.load_devices()
+                self.win.after(1500, self.auto_idle)
             if self.tick % 7 == 0:                          # 録画中は、プレビューの上に赤く出す
                 self.canvas.delete("rec")
                 if self.job:

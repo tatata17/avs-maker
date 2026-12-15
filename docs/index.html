@@ -547,14 +547,17 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
 <div class="note"><b class="lb">なぜ用意したか</b>手元の GV-USB2 と純正ドライバ(1.1.0.193 と 1.1.0.199)で調べたところ、機器を開いてから約 3 分たつと、音声が 4 サンプル(約 0.08 ミリ秒)ずつ欠けることがありました(小さく「プツッ」と鳴ることがあります)。ほかの録画ソフトでも同じでした。USB には全部の音声が届いていて、ドライバの中で時刻を合わせるために捨てていると見られます。録画ソフトの側では直せないので、ドライバを通さずに読む方法を用意しました。</div>
 <h4>準備</h4>
 <ol class="steps">
-  <li><strong>取得プログラムを入手する</strong><a href="https://github.com/tatata17/avs-maker/tree/main/gvusb2" target="_blank" rel="noopener">リポジトリの gvusb2 フォルダ</a>から、<code>gvusb2_capture.py</code> と <code>gvusb2_serve.py</code> をダウンロードして、同じフォルダに置きます。くわしい説明は、同じ場所の README にあります。</li>
+  <li><strong>取得プログラムを入手する</strong><a href="https://github.com/tatata17/avs-maker/tree/main/gvusb2" target="_blank" rel="noopener">リポジトリの gvusb2 フォルダ</a>から、<code>gvusb2_capture.py</code>・<code>gvusb2_serve.py</code>・<code>gvusb2_gui.pyw</code> をダウンロードして、同じフォルダに置きます。くわしい説明は、同じ場所の README にあります。</li>
   <li><strong>Zadig を入手する</strong><a href="https://zadig.akeo.ie/" target="_blank" rel="noopener">Zadig</a> をダウンロードします(ドライバを切り替える道具です)。</li>
   <li><strong>ドライバを libusbK に切り替える</strong>GV-USB2 をつなぎ、録画ソフトを全部閉じてから Zadig を起動します。メニューの Options → List All Devices にチェックを入れ、一覧から GV-USB2 を選びます。USB ID が <code>04BB 0532</code> であることを確かめ、右の欄で libusbK を選んで「Replace Driver」を押します。</li>
   <li><strong>録り方を選ぶ</strong>録画の窓で「ドライバを通さずに録る」を選び、「取得プログラムを選ぶ…」で <code>gvusb2_capture.py</code> を選びます(1回選べば覚えます)。数秒でプレビューが出ます。</li>
 </ol>
 <p>あとの操作は同じです。取得側が落としたコマや乱れたコマがあれば、結果に位置が出ます。</p>
 <div class="warn"><b class="lb">注意</b>Zadig でちがう機器を選ぶと、その機器(マウス・キーボードなど)が動かなくなります。必ず、名前と USB ID を確かめてから押してください。ドライバを libusbK に切り替えている間は、純正ドライバを使うほかの録画ソフトと、このツールの「純正ドライバで録る」は使えません。</div>
-<h4>純正ドライバに戻す</h4>
+<h4>2回目からの切り替え</h4>
+<p>一度 Zadig で切り替えたあとは、録画の窓の「ドライバを切り替える…」で、切り替えの画面(<code>gvusb2_gui.pyw</code>)を開けます。「libusbK に切り替え」「純正に戻す」のどちらかを押すと、管理者として実行してよいかを Windows が聞いてきます。切り替えの間は、録画の窓の映像は止まります。切り替えの画面を閉じると、また映像が出ます。</p>
+<div class="note"><b class="lb">戻したあとに認識されないとき</b>「純正に戻す」のあと、機器が認識されないときは、GV-USB2 を抜き差しするか、PC を再起動してください。それでも戻らないときは、下の手順を使います。</div>
+<h4>純正ドライバに戻す(手でやる方法)</h4>
 <ol class="steps">
   <li><strong>アンインストールする</strong>デバイス マネージャーで、「libusbK USB Devices」の下の GV-USB2 を右クリックして「デバイスのアンインストール」を選びます。ドライバーを削除するチェックを入れて、アンインストールします。</li>
   <li><strong>挿し直す</strong>GV-USB2 を USB から抜いて、挿し直します。</li>
