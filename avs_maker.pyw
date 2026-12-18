@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.31.0"
+APP_VERSION = "1.31.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1336,9 +1336,16 @@ def build_script(path, o, cuts=None, nframes=0):
         # 24p化する区間は、SRestoreで24pにしたあと、59.94pに戻して（コマの複製）つなぐ。
         L += ["", "# アニメ部分：24pに間引いてから59.94に戻す",
               "function Anime24(clip c) {",
-              ("    return c.AssumeFPS(60000, 1001)." if rate else "    return c.")
+              ("    v = c.AssumeFPS(60000, 1001)." if rate else "    v = c.")
               + "SRestore(frate=24000.0/1001).AssumeFPS(24000, 1001)"
               ".RequestLinear(rlim=100, clim=100).ChangeFPS(60000, 1001)" + (".AssumeFPS(c)" if rate else ""),
+              # 24p にして戻すと、コマ数が元の区間と 1コマ違うことがある。そのままつなぐと、AviSynth が音声の終わりに
+              # 無音を足したり、音声を切ったりする（v1.31.0 まで）。コマ数を元の区間にそろえ、音声は切り出したままを使う
+              "    # コマ数を、切り出した区間と同じにそろえる（違うままつなぐと、音声に無音が足されたり、音声が切られたりする）",
+              "    n = c.FrameCount()",
+              "    m = v.FrameCount()",
+              "    v = (m > n) ? v.Trim(0, -n) : (m < n) ? v.Loop(n - m + 1, m - 1, m - 1) : v",
+              "    return AudioDub(v, c)      # 音声は、切り出したままのものを使う（変えない）",
               "}", "",
               f"src = {src}(srcfile).ConvertToYV12(interlaced=true).Assume{o['field']}()"]
         if sync:
