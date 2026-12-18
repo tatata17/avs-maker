@@ -351,7 +351,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
       <div class="pv">画像プレビュー<br>(押している間は補正前)</div>
       <div><span class="b">◀◀ 1秒</span><span class="b">◀ 1コマ</span><span class="b">1コマ ▶</span><span class="b">1秒 ▶▶</span> 移動先 <span class="b">&nbsp;18743&nbsp;</span></div>
       <div>
-        <div class="tabs"><span class="on">チェックする場面</span><span>カット編集(残す区間)</span></div>
+        <div class="tabs"><span class="on">チェックする場面</span><span>カット編集(残す区間)</span><span>スコープ</span></div>
         <div class="tabbody">
           <span class="b">この場面を覚える</span><span class="b">選んだ場面を忘れる</span><br>
           <span class="muted">1. 0:07:32.8(フレーム 13569)</span><br>
@@ -503,6 +503,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
   <li><strong>場面を選ぶ</strong>一番明るい場面(白い紙・雲・窓・クレジットの文字)、一番暗い場面(夜・黒い服)、人物の顔のアップを探します。</li>
   <li><strong>明るさ(Levels)</strong>一番明るい場面で白が上限に張り付かない(白飛びしない)ところまで「入力 白」を下げ、暗い場面で影が潰れないところまで「入力 黒」を上げます。クレジットの白い文字の中が上限に届くのは問題ありません。</li>
   <li><strong>色(Tweak)</strong>顔のアップで肌の色を見ます。肌がピンク〜赤っぽいテープだけ色相を −5〜−10。もともと自然なら色補正はしません(回しすぎると赤い物がオレンジに、肌が黄色っぽくなります)。白い雲などの「色かぶり」は色相では直りません。</li>
+  <li><strong>スコープで確かめる(任意)</strong>右の「スコープ」タブに、今の 1コマの波形(明るさ)とベクトルスコープ(色)が、補正前と補正後で並んで出ます。波形が点線の 16〜235 の間に、はみ出さずに収まっているかを見ます。補正前は、ファイルに入っている値をそのまま測っています。</li>
   <li><strong>補正アシスタントで詰める(任意)</strong>覚えた場面の白飛び・黒潰れ・色の張り付きの判定と、明るさ・彩度・肌の色のおすすめ値を出せます。暗い／明るいのが演出の場面は ☑ で外します。</li>
   <li><strong>比較画像で確認</strong>1で探した場面を「この場面を覚える」で登録しておき、設定を変えるたびに「まとめてコピー」。全部の場面の補正前／補正後が1枚にそろうので、チャットに貼って相談すると早いです。</li>
   <li><strong>使い回す</strong>同じシリーズ・同じ取り込み方なら、1本目の設定をプリセットにして使い回し、巻ごとに肌の色だけ確認します。</li>

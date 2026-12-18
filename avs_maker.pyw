@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.26.0"
+APP_VERSION = "1.27.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1765,6 +1765,95 @@ def probe_video(ffprobe, path):
         return {"fps": float(fps), "nframes": max(n, 1)}
     except Exception:
         return None
+
+
+SCOPE_W, SCOPE_H = 360, 240       # スコープ用に取り出す絵の大きさ（間の画素を選ぶだけ。値はならさない）
+
+
+def grab_yuv(ffmpeg, path, t):
+    """動画の t 秒付近の 1コマを、ファイルに入っている値のまま（Y・U・V）取り出す。スコープ用。
+    RGB に直すと 16 未満・235 超えが切り捨てられるので、直さない。戻り値は (Y, U, V)。U・V は中心 0"""
+    cmd = [ffmpeg, "-v", "error", "-ss", f"{t:.3f}", "-i", path, "-frames:v", "1",
+           "-vf", f"scale={SCOPE_W}:{SCOPE_H}:flags=neighbor:in_range=tv:out_range=tv,format=yuv444p",
+           "-f", "rawvideo", "-"]
+    r = subprocess.run(cmd, capture_output=True, timeout=40, creationflags=NOCONSOLE)
+    n = SCOPE_W * SCOPE_H
+    if r.returncode != 0 or len(r.stdout) < n * 3:
+        msg = r.stderr.decode(errors="replace").strip().splitlines()
+        raise RuntimeError(msg[-1] if msg else "ffmpegが画像を返しませんでした")
+    a = np.frombuffer(r.stdout[:n * 3], dtype=np.uint8).reshape(3, SCOPE_H, SCOPE_W).astype(np.float32)
+    return a[0], a[1] - 128.0, a[2] - 128.0
+
+
+def scope_after(Y, U, V, c):
+    """スコープ用：avs と同じ順番（Levels → Tweak → 色かぶり補正）を、映像の値のままで計算する"""
+    Y, U, V = apply_yuv(Y, U, V, c)
+    if "cast" in c:
+        Yf = (Y - 16) * (255 / 219)
+        Cb, Cr = U * (255 / 224), V * (255 / 224)
+        R = Yf + 1.402 * Cr
+        B = Yf + 1.772 * Cb
+        G = (Yf - 0.299 * R - 0.114 * B) / 0.587
+        g = c["cast"]
+        R, G, B = np.clip(R, 0, 255) * g[0], np.clip(G, 0, 255) * g[1], np.clip(B, 0, 255) * g[2]
+        R, G, B = np.clip(R, 0, 255), np.clip(G, 0, 255), np.clip(B, 0, 255)
+        Yf = 0.299 * R + 0.587 * G + 0.114 * B
+        Y = 16 + Yf * (219 / 255)
+        U = (B - Yf) / 1.772 * (224 / 255)
+        V = (R - Yf) / 1.402 * (224 / 255)
+    return Y, U, V
+
+
+def scope_stats(Y, U, V):
+    """スコープの下に出す数字。黒・白は、ごく少ない点（ノイズ）を除いた 0.5%・99.5% の所の明るさ"""
+    lo, hi = np.percentile(Y, [0.5, 99.5])
+    return {"lo": float(lo), "hi": float(hi), "under": float((Y < 15.5).mean() * 100), "over": float((Y > 235.5).mean() * 100),
+            "sat": float(np.sqrt(U * U + V * V).mean())}
+
+
+SCOPE_PW, SCOPE_WH, SCOPE_VS = 200, 128, 160      # 1枚の幅・波形の高さ・ベクトルスコープの大きさ
+
+
+def scope_image(before, after):
+    """波形（上）とベクトルスコープ（下）を、補正前（左）・補正後（右）で並べた画像を作る"""
+    from PIL import ImageDraw
+    img = Image.new("RGB", (SCOPE_PW * 2 + 10, SCOPE_WH + 8 + SCOPE_VS), "#181818")
+    d = ImageDraw.Draw(img)
+    cols = (np.arange(SCOPE_W) * SCOPE_PW // SCOPE_W)[None, :].repeat(SCOPE_H, 0)
+    for k, (Y, U, V) in enumerate((before, after)):
+        x0 = k * (SCOPE_PW + 10)
+        # 波形：横は画面の横の位置、縦は明るさ（下が 0、上が 255）
+        rows = (SCOPE_WH - 1 - np.clip(Y, 0, 255) * (SCOPE_WH - 1) / 255).astype(np.intp)
+        h = np.zeros((SCOPE_WH, SCOPE_PW), dtype=np.float32)
+        np.add.at(h, (rows, cols), 1.0)
+        v = 1.0 - np.exp(-h / 2.5)
+        wf = np.stack([v * 110 + 16, v * 235 + 16, v * 130 + 16], axis=-1).astype(np.uint8)
+        img.paste(Image.fromarray(wf), (x0, 0))
+        for val in (16, 235):                      # 基準の線（黒 16・白 235）
+            y = int(SCOPE_WH - 1 - val * (SCOPE_WH - 1) / 255)
+            for x in range(x0, x0 + SCOPE_PW, 6):
+                d.line([(x, y), (x + 2, y)], fill="#d9a441")
+            d.text((x0 + 2, y - 11 if val == 16 else y + 1), str(val), fill="#d9a441")
+        # ベクトルスコープ：横が U（青↔黄）、縦が V（赤↔緑）。まん中が無彩色、外へ行くほど色が濃い
+        half = SCOPE_VS // 2
+        sc = (half - 2) / 128.0
+        xs = np.clip(half + U * sc, 0, SCOPE_VS - 1).astype(np.intp)
+        ys = np.clip(half - V * sc, 0, SCOPE_VS - 1).astype(np.intp)
+        h = np.zeros((SCOPE_VS, SCOPE_VS), dtype=np.float32)
+        np.add.at(h, (ys, xs), 1.0)
+        v = 1.0 - np.exp(-h / 4.0)
+        vs = np.stack([v * 235 + 16, v * 235 + 16, v * 235 + 16], axis=-1).astype(np.uint8)
+        vx, vy = x0 + (SCOPE_PW - SCOPE_VS) // 2, SCOPE_WH + 8
+        im = Image.fromarray(vs)
+        dd = ImageDraw.Draw(im)
+        dd.line([(half, 0), (half, SCOPE_VS)], fill="#444444")
+        dd.line([(0, half), (SCOPE_VS, half)], fill="#444444")
+        dd.ellipse([2, 2, SCOPE_VS - 3, SCOPE_VS - 3], outline="#444444")
+        th = math.radians(123)                     # 肌色のおおよその向き（目安の線）
+        dd.line([(half, half), (half + math.cos(th) * (half - 2), half - math.sin(th) * (half - 2))], fill="#b0703a")
+        im2 = Image.fromarray(np.maximum(np.asarray(im), vs))      # 線の上にも、点が見えるように
+        img.paste(im2, (vx, vy))
+    return img
 
 
 def grab_frame(ffmpeg, path, t, deint, field):
@@ -4316,10 +4405,13 @@ class RecordWindow:
         prow = ttk.Frame(f3)
         prow.pack(side="bottom", fill="x", padx=8, pady=(0, 8))
         self.meter = tk.Canvas(f3, width=320, height=34, bg="#202020", highlightthickness=0)
-        self.meter.pack(side="bottom", fill="x", padx=8, pady=(0, 4))
-        self.canvas = tk.Canvas(f3, width=320, height=240, bg="#101010", highlightthickness=0)
-        self.canvas.pack(side="top", fill="both", expand=True, padx=8, pady=(8, 4))
-        self.canvas.bind("<Configure>", lambda e: self.fit_canvas(), add="+")
+        self.meter.pack(side="bottom", padx=8, pady=(0, 4))
+        # 映像の枠は、いつも 4:3。空いた所は窓の地の色のまま（v1.26.0 までは、横長の黒い枠の中に絵を置いていた）
+        self.pv_box = ttk.Frame(f3, width=320, height=240)
+        self.pv_box.pack(side="top", fill="both", expand=True, padx=8, pady=(8, 4))
+        self.canvas = tk.Canvas(self.pv_box, bg="#101010", highlightthickness=0)
+        self.canvas.place(relx=0.5, rely=0.5, anchor="center", width=320, height=240)
+        self.pv_box.bind("<Configure>", lambda e: self.fit_canvas(), add="+")
         self.meter.bind("<Configure>", lambda e: self.draw_meter(), add="+")
         self.c_preview = ttk.Checkbutton(prow, text="録画中もプレビューを出す", variable=self.v_preview)
         self.c_preview.pack(side="left")
@@ -4371,7 +4463,7 @@ class RecordWindow:
     def fit_canvas(self):
         """プレビューの枠の大きさに合わせて、絵の大きさ（4:3 のまま）と置く位置を決め直す"""
         try:
-            cw, ch = self.canvas.winfo_width(), self.canvas.winfo_height()
+            cw, ch = self.pv_box.winfo_width(), self.pv_box.winfo_height()
         except tk.TclError:
             return
         if cw < 20 or ch < 20:
@@ -4379,12 +4471,14 @@ class RecordWindow:
         w = max(160, min(cw, int(ch * 4 / 3), REC_SHOW_MAX_W))
         w -= w % 4
         h = w * 3 // 4
-        geom = (w, h, cw, ch)
+        geom = (w, h)
         if geom == self.show_geom:
             return
         self.show_geom = geom
         self.show_w, self.show_h = w, h
-        self.show_x, self.show_y = max(0, (cw - w) // 2), max(0, (ch - h) // 2)
+        self.show_x, self.show_y = 0, 0
+        self.canvas.place_configure(width=w, height=h)
+        self.meter.config(width=w)
         self.tkimg = None                # 大きさが変わった：絵を作り直す
         self.pv_shown = None
         self.canvas.delete("all")
@@ -8068,6 +8162,7 @@ class App:
         self.tabs.pack(fill="both", expand=True, pady=(8, 0))
         self.build_marks_panel()
         self.build_cut_panel()
+        self.build_scope_panel()
 
     def build_bottom(self, bottom):
         """進捗バーと実行ボタン（画面が狭くても隠れないよう、一番下に固定）"""
@@ -8203,6 +8298,82 @@ class App:
                 b.config(state="disabled")
         elif os.name != "nt":
             self.b_mcopy.config(state="disabled")
+
+    # ---------- スコープ（v1.27.0 から。見るだけ。設定・avs・エンコードには関係しない）
+    def build_scope_panel(self):
+        f = ttk.Frame(self.tabs)
+        self.scope_tab = f
+        self.tabs.add(f, text="スコープ")
+        self.scope_cache = {}          # (動画, コマ, ffmpeg) → (Y, U, V)
+        self.scope_img = None
+        ttk.Label(f, text="左：補正前（ファイルに入っている値）　　右：補正後（今の設定の見本）", foreground="#444").pack(
+            anchor="w", padx=8, pady=(6, 2))
+        self.scope_blank = (ImageTk.PhotoImage(Image.new("RGB", (SCOPE_PW * 2 + 10, SCOPE_WH + 8 + SCOPE_VS), "#181818"))
+                            if HAS_PREVIEW else "")
+        self.scope_label = tk.Label(f, bg="#181818", image=self.scope_blank, bd=0)
+        self.scope_label.pack(padx=8, anchor="w")
+        self.scope_text = ttk.Label(f, text="", justify="left", font=("Consolas", 10) if os.name == "nt" else None)
+        self.scope_text.pack(anchor="w", padx=8, pady=(4, 0))
+        ttk.Label(f, foreground="#666", justify="left", wraplength=SCOPE_PW * 2 + 10, text=(
+            "上：波形（縦が明るさ。点線は基準の黒 16 と白 235）。下：ベクトルスコープ（まん中が無彩色。"
+            "外へ行くほど色が濃い。茶色の線は、肌色のおおよその向き）。\n"
+            "今出している 1コマだけの様子です（目安）。暗い場面・明るい場面をいくつか見てから決めてください。"
+        )).pack(anchor="w", padx=8, pady=(2, 6))
+        ToolTip(self.scope_label, "補正前は、動画のファイルに入っている値をそのまま測っています（16 より下・235 より上も見えます）。\n"
+                                  "補正後は、今の「明るさ補正」「色相・彩度」「色かぶり補正」を掛けた見本です。\n"
+                                  "波形が点線の 16〜235 の間に、すき間なく・はみ出さずに収まるのが、明るさ補正の目安です。")
+        self.tabs.bind("<<NotebookTabChanged>>", lambda e: self.update_scope(), add="+")
+
+    def scope_visible(self):
+        try:
+            return self.tabs.select() == str(self.scope_tab)
+        except (tk.TclError, AttributeError):
+            return False
+
+    def update_scope(self):
+        """スコープのタブが表に出ているときだけ、今のコマのスコープを描く"""
+        if not HAS_PREVIEW or not self.scope_visible():
+            return
+        path, key = self.cur_path, self.frame_key
+        if not path or key is None or self.raw is None:
+            self.scope_label.config(image=self.scope_blank)
+            self.scope_img = None
+            self.scope_text.config(text="動画を選ぶと、ここにスコープが出ます。")
+            return
+        ffmpeg, n = key[4], key[1]
+        ck = (path, n, ffmpeg)
+        try:
+            if ck not in self.scope_cache:
+                info = self.cur_info()
+                t = max(0.0, (n - 0.3) / info["fps"]) if info else 0.0
+                self.root.config(cursor="watch")
+                self.root.update_idletasks()
+                try:
+                    yuv = grab_yuv(ffmpeg, path, t)
+                finally:
+                    self.root.config(cursor="")
+                self.scope_cache[ck] = yuv
+                while len(self.scope_cache) > 24:
+                    self.scope_cache.pop(next(iter(self.scope_cache)))
+            before = self.scope_cache[ck]
+        except Exception as e:
+            self.scope_label.config(image=self.scope_blank)
+            self.scope_img = None
+            self.scope_text.config(text=f"スコープ用の 1コマを取り出せませんでした。\n{e}")
+            return
+        try:
+            c = parse_color(self.options())
+        except ValueError:
+            c = {}
+        after = scope_after(*before, c) if c else before
+        self.scope_img = ImageTk.PhotoImage(scope_image(before, after))
+        self.scope_label.config(image=self.scope_img)
+        a, b = scope_stats(*before), scope_stats(*after)
+
+        def line(name, s_):
+            return (f"{name}  黒 {s_['lo']:5.1f} ／ 白 {s_['hi']:5.1f} ／ 16 未満 {s_['under']:4.1f}% ／ "
+                    f"235 超え {s_['over']:4.1f}% ／ 色の濃さ {s_['sat']:4.1f}")
+        self.scope_text.config(text=line("補正前", a) + "\n" + line("補正後", b))
 
     def build_cut_panel(self):
         f = ttk.Frame(self.tabs)
@@ -8953,6 +9124,7 @@ class App:
                           "#b00020")
         self.note.config(text=msg, foreground=color)
         self.show_after()
+        self.update_scope()
 
     def _show(self, img, label):
         if img is None:
