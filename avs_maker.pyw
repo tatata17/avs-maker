@@ -53,8 +53,8 @@ except Exception:
     HAS_TKIMG = False
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
-APP_TITLE = "AVS かんたん作成ツール"
-APP_VERSION = "1.25.0"
+APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
+APP_VERSION = "1.26.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3232,6 +3232,8 @@ class LiveFeed:
 
 # ---- ドライバを通さない取り込み（v1.20.0 から。別のプログラムが USB から直接読み、このパソコン内の通信で渡してくれる） ----
 DIRECT_NAME = "GV-USB2（ドライバを通さない取り込み）"
+# 取得プログラムの入力端子の値（Muse から。2026-12-18）。コンポジットは、実機では未確認
+DIRECT_INPUTS = [("S端子", "0x14"), ("コンポジット（未確認）", "0x00")]
 DIRECT_INPUT = "0x14"                 # 取得プログラムに渡す入力の指定（録画の設定ファイルの direct_input で変えられる）
 DIRECT_VHEAD = "<4sIdIIII"            # 映像の頭 32 バイト：印 GVF1・通し番号・届き終わった時刻・受け取ったバイト数・USB のエラー数・USB のフレーム番号・予備
 DIRECT_AHEAD = "<4sdQII"              # 音声の頭 28 バイト：印 GVA1・届いた時刻・このかたまりより前のサンプル数・中身のバイト数・USB のフレーム番号
@@ -4134,6 +4136,19 @@ class RecordWindow:
         self.l_direct.grid(row=1, column=1, sticky="w", padx=(0, 8), pady=(0, 4))
         ToolTip(self.b_direct, "取得プログラム（gvusb2_capture.py）の場所を選びます。1回選ぶと、覚えます。\n"
                                "gvusb2_serve.py も、同じフォルダに置いてください。")
+        ttk.Label(self.g_direct, text="入力端子").grid(row=2, column=0, sticky="w", padx=8, pady=3)
+        names = [n for n, v in DIRECT_INPUTS]
+        known = {v.lower(): n for n, v in DIRECT_INPUTS}
+        cur = known.get(self.direct_input.lower())
+        if cur is None:                  # 設定ファイルに、一覧に無い値が入っている：そのまま使えるように、選択肢に足す
+            cur = f"その他（{self.direct_input}）"
+            names.append(cur)
+        self.v_dinput = tk.StringVar(value=cur)
+        self.c_dinput = ttk.Combobox(self.g_direct, textvariable=self.v_dinput, state="readonly", values=names, width=22)
+        self.c_dinput.grid(row=2, column=1, sticky="w", pady=3)
+        self.c_dinput.bind("<<ComboboxSelected>>", lambda e: self.on_dinput())
+        ToolTip(self.c_dinput, "デッキをつないでいる端子を選びます。変えると、取得プログラムを動かし直します。\n"
+                               "コンポジットは、まだ実機で確かめていません。映像が出ない・色がおかしいときは、S端子に戻してください。")
         ttk.Label(f, text="録画の形式").grid(row=3, column=0, sticky="w", padx=8, pady=3)
         cb = ttk.Combobox(f, textvariable=self.v_codec, state="readonly")
         cb.grid(row=3, column=1, sticky="ew", padx=(0, 8), pady=3)
@@ -4817,6 +4832,16 @@ class RecordWindow:
             self.on_direct()
         return True
 
+    def on_dinput(self):
+        """ドライバを通さないときの入力端子を変えた：値を覚えて、取得プログラムを動かし直す"""
+        val = dict(DIRECT_INPUTS).get(self.v_dinput.get())
+        if val is None or val == self.direct_input or self.job:
+            return
+        self.direct_input = val
+        self.save_settings()
+        if self.v_direct.get():
+            self.on_direct()
+
     def toggle_more(self):
         """くわしい設定・調べる道具を、出す／しまう"""
         show = not self.v_more.get()
@@ -5418,6 +5443,7 @@ class RecordWindow:
         self.s_limit.config(state="disabled" if busy else "normal")
         self.b_switch.config(state="disabled" if busy else "normal")
         self.b_direct.config(state="disabled" if busy else "normal")
+        self.c_dinput.config(state="disabled" if busy else "readonly")
         self.s_delay.config(state="disabled" if busy else "normal")
         self.c_vendor.config(state="disabled" if busy else "normal")
         for key, cb in self.combos.items():

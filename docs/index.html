@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AVS かんたん作成ツール 使い方</title>
+<title>テープ工房 使い方</title>
 <meta name="description" content="VHS の取り込み動画から avs を作り、ffmpeg(HEVC / NVENC)でエンコードする avs_maker.pyw の使い方">
 <link rel="canonical" href="https://tatata17.github.io/avs-maker/">
 <meta name="google-site-verification" content="Pi65-uiIU0ISBp1qHya2CkI0P9VJkaeJJZdWbtwPaOc">
 <meta property="og:type" content="website">
 <meta property="og:locale" content="ja_JP">
-<meta property="og:title" content="AVS かんたん作成ツール 使い方">
+<meta property="og:title" content="テープ工房 使い方">
 <meta property="og:description" content="VHS の取り込み動画から avs を作り、ffmpeg(HEVC / NVENC)でエンコードする avs_maker.pyw の使い方">
 <meta property="og:url" content="https://tatata17.github.io/avs-maker/">
 <script>try{var t=localStorage.getItem("theme");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}</script>
@@ -206,7 +206,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
   <div class="top-in">
     <button class="toc-btn" id="tocBtn" type="button" aria-expanded="false" aria-controls="toc">目次</button>
     <span class="logo" aria-hidden="true">avs</span>
-    <div class="brand">AVS かんたん作成ツール<small>使い方ガイド</small></div>
+    <div class="brand">テープ工房<small>使い方ガイド</small></div>
     <div class="spacer"></div>
     <a class="btn ghost" href="https://github.com/tatata17/avs-maker">GitHub</a>
     <button class="icon-btn" id="theme" type="button" aria-label="ライト/ダークを切り替え" title="ライト/ダークを切り替え">暗い表示</button>
@@ -234,8 +234,8 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
 
 <main>
 <section class="hero" id="about">
-  <h1>AVS かんたん作成ツール</h1>
-  <p>VHS などの取り込み動画から AviSynth のスクリプト(.avs)を作り、そのまま ffmpeg(HEVC / NVENC)で mp4 にエンコードする Windows 用のツール <code>avs_maker.pyw</code> の説明です。</p>
+  <h1>テープ工房</h1>
+  <p>ビデオテープをキャプチャー機器から録画し、AviSynth のスクリプト(.avs)を作って、そのまま ffmpeg(HEVC / NVENC)で mp4 にエンコードする Windows 用のツール <code>avs_maker.pyw</code> の説明です(前の名前は「AVS かんたん作成ツール」。ファイルの名前は変わっていません)。</p>
   <ul class="feat">
     <li>KFMDeint / QTGMC+SRestore でインターレース解除・24p 化</li>
     <li>Levels・Tweak・CCD で明るさ・色・色ノイズを補正</li>
@@ -325,7 +325,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
 
 <h3>画面の配置</h3>
 <div class="mock" role="img" aria-label="ツール画面のイメージ図。左の列に①動画ファイル・②設定・③④保存先とエンコード、右の列に画像プレビューと「チェックする場面」「カット編集」のタブ、いちばん下に更新・使い方・作成のボタン">
-  <div class="bar">AVS かんたん作成ツール — 画面のイメージ</div>
+  <div class="bar">テープ工房 — 画面のイメージ</div>
   <div class="mbody">
     <div class="mcol">
       <fieldset><legend>① 動画ファイル</legend>
@@ -538,7 +538,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
 <tr><td>録画中の表示</td><td>プレビューの左上に、赤い字で録画時間が出ます(長さを指定したときは「○ 分で止まります」も)。下には、ファイルの大きさとディスクの空き、「問題は起きていません」(何か起きたら、赤字で内容)が出ます。空きが 2GB を切ると、ファイルを閉じて自動で止まります</td></tr>
 <tr><td>テープの名前</td><td>録画するファイルの名前になります。同じ名前のファイルがあるときは、後ろに番号を付けます(上書きしません)</td></tr>
 <tr><td>結果をコピー</td><td>録画の結果(コマ数、映像と音声の長さ、確かめ算など)をコピーします。うまく録れなかったときに、内容を貼って相談できます</td></tr>
-<tr><td>設定</td><td>録画の形式・保存するフォルダ・音声を遅らせる量などです。録り方に合わせて、使う欄だけが出ます(純正ドライバのときは機器と入力端子、ドライバを通さないときは取得プログラムの場所)</td></tr>
+<tr><td>設定</td><td>録画の形式・保存するフォルダ・音声を遅らせる量などです。録り方に合わせて、使う欄だけが出ます(純正ドライバのときは機器と入力端子、ドライバを通さないときは取得プログラムの場所と入力端子。ドライバを通さないときのコンポジットは、まだ実機で確かめていません)</td></tr>
 <tr><td>くわしい設定・調べる道具</td><td>「設定」の中にあります。ふだんは使いません。録画中にくわしい数字を出す、録画した動画から音声だけを取り出す、機器をくわしく調べる、などの道具が入っています</td></tr>
 </table></div>
 <p>録画ファイルの横には、<code>(名前).録画の記録.json</code>(コマ数や、映像と音声のずれの記録)が残ります。メインの画面の「映像を音声に合わせる(試験)」は、この記録を使います。</p>

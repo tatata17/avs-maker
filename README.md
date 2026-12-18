@@ -1,4 +1,4 @@
-# avs-maker AVS かんたん作成ツール
+# テープ工房(avs-maker)
 
 VHS などのアナログ取り込み動画から AviSynth のスクリプト(.avs)を作り、そのまま ffmpeg(HEVC / NVENC)で mp4 にエンコードする Windows 用の GUI ツールです。ファイルは `avs_maker.pyw` 1つだけです。
 
