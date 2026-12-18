@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.28.1"
+APP_VERSION = "1.28.2"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -4128,7 +4128,7 @@ class RecordWindow:
         self.hold = [[0.0, 0.0], [0.0, 0.0]]   # ピークの印（値, 時刻）
         self.phase, self.phase_time, self.full_time = None, 0.0, 0.0
         self.mstat = {"job": object()}   # 録画中にメーターで見た音声のまとめ（記録に残す。目安）
-        self.saver, self.saver_fonts = None, None
+        self.saver, self.saver_imgs = None, {}
         self.level_time = 0.0
         self.tkimg = None
         self.v_sound_on = True
@@ -4924,10 +4924,57 @@ class RecordWindow:
             pass
 
     # ----- 機器がつながっていない間のお遊び：「VHS」の文字が、枠の中を跳ね返る
+    def saver_image(self, big, col):
+        """文字・線・「V I D E O」を、地が透けた 1枚の絵にする（色ごとに 1回だけ作る）。
+        1枚の絵なので、動かしたあとに跡が残らず、後ろにある文字（「映像を待っています…」など）も隠さない"""
+        key = (big, col)
+        if key in self.saver_imgs:
+            return self.saver_imgs[key]
+        from PIL import ImageDraw, ImageFont
+        fdir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+
+        def font(names, size):
+            for n in names:
+                for q in (os.path.join(fdir, n), n):
+                    try:
+                        return ImageFont.truetype(q, size)
+                    except OSError:
+                        pass
+            try:
+                return ImageFont.load_default(size=size)
+            except TypeError:                               # 古い Pillow
+                return ImageFont.load_default()
+        small = max(9, big // 4)
+        fb = font(("impact.ttf", "ariblk.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"), big)
+        fs = font(("consolab.ttf", "consola.ttf", "DejaVuSansMono-Bold.ttf"), small)
+        probe = ImageDraw.Draw(Image.new("L", (8, 8)))
+        l, t, r, b = probe.textbbox((0, 0), "VHS", font=fb)
+        cw, ch = r - l, b - t
+        lean = 0.22                                         # 字の傾き（自分で傾ける。書体の斜体は使わない）
+        pad = 6
+        w0 = cw + int(ch * lean) + pad * 2 + 4
+        mask = Image.new("L", (w0, ch + pad * 2), 0)
+        ImageDraw.Draw(mask).text((pad - l, pad - t), "VHS", font=fb, fill=255)
+        mask = mask.transform(mask.size, Image.AFFINE, (1, lean, -lean * (ch + pad), 0, 1, 0), Image.BICUBIC)
+        gap = max(3, big // 14)
+        tw, th = w0 + 4, ch + pad * 2 + gap * 4 + small + 10
+        img = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
+        img.paste((0, 0, 0, 255), (3, 3), mask)             # 影
+        img.paste(SAVER_COLORS[col], (0, 0), mask)
+        d = ImageDraw.Draw(img)
+        y0 = ch + pad * 2
+        for k in range(3):                                  # 文字の下の 3本の線（色ちがい）
+            d.rectangle((4, y0 + k * gap, tw - 6, y0 + k * gap + 1), fill=SAVER_COLORS[(col + k + 1) % len(SAVER_COLORS)])
+        sub = "V I D E O"
+        sl, st, sr, sb = d.textbbox((0, 0), sub, font=fs)
+        d.text(((tw - (sr - sl)) // 2 - sl, y0 + gap * 3 + 4 - st), sub, font=fs, fill="#dddddd")
+        self.saver_imgs[key] = (ImageTk.PhotoImage(img), tw, th)
+        return self.saver_imgs[key]
+
     def saver_tick(self):
         """録画も映像の表示もしていない間だけ動かす。文字は、ふつうの書体で自分で組んだもの"""
         c = self.canvas
-        on = bool(self.v_saver.get()) and not self.job and not self.idle
+        on = bool(self.v_saver.get()) and not self.job and not self.idle and HAS_PREVIEW
         if not on:
             if self.saver:
                 c.delete("saver")
@@ -4938,28 +4985,15 @@ class RecordWindow:
         if sv is None or sv["size"] != (w, h) or not c.find_withtag("saver"):
             c.delete("saver")
             big = max(18, h // 6)
-            if self.saver_fonts is None or self.saver_fonts[0] != big:
-                fams = set(tkfont.families())
-                fam = next((f for f in ("Impact", "Arial Black", "Haettenschweiler", "DejaVu Sans") if f in fams), None)
-                kw = {"family": fam} if fam else {}
-                self.saver_fonts = (big, tkfont.Font(size=-big, weight="bold", slant="italic", **kw),
-                                    tkfont.Font(size=-max(9, big // 4), weight="bold", **({"family": "Consolas"} if "Consolas" in fams else {})))
-            fb, fs = self.saver_fonts[1], self.saver_fonts[2]
-            tw, th = fb.measure("VHS") + big // 3, int(big * 1.55)
-            sv = self.saver = {"size": (w, h), "tw": tw, "th": th, "x": float((w - tw) * 0.3), "y": float((h - th) * 0.4),
-                               "dx": 1.7, "dy": 1.2, "col": 0, "t": time.time()} if sv is None or sv["size"] != (w, h) else dict(sv, tw=tw, th=th)
-            cx = tw // 2
-            # 下敷き（枠と同じ色）：斜体の字は、字の枠より外へはみ出して描かれる。下敷きが無いと、動いたあとに
-            # はみ出した分が消されずに残る（v1.28.0 の実機で、字と線の跡が残った）。下敷きごと動かして、広めに描き直させる
-            c.create_rectangle(-big, -big // 2, tw + big, th + big // 2, fill="#101010", outline="", tags=("saver", "sv_bg"))
-            c.create_text(cx + 3, big // 2 + 4, text="VHS", font=fb, fill="#000000", tags=("saver", "sv_sh"))
-            c.create_text(cx, big // 2 + 1, text="VHS", font=fb, fill=SAVER_COLORS[sv["col"]], tags=("saver", "sv_main"))
-            for k in range(3):                              # 文字の下の 3本の線（色ちがい）
-                yy = big + 6 + k * 4
-                c.create_line(4, yy, tw - 4, yy, width=2, fill=SAVER_COLORS[(sv["col"] + k + 1) % len(SAVER_COLORS)],
-                              tags=("saver", f"sv_l{k}"))
-            c.create_text(cx, big + 20 + max(9, big // 4) // 2, text="V I D E O", font=fs, fill="#dddddd", tags=("saver", "sv_sub"))
-            c.move("saver", sv["x"], sv["y"])
+            if any(k[0] != big for k in self.saver_imgs):   # 枠の大きさが変わったら、作り直す
+                self.saver_imgs = {}
+            col = sv["col"] if sv else 0
+            im, tw, th = self.saver_image(big, col)
+            if sv is None or sv["size"] != (w, h):
+                sv = {"size": (w, h), "x": float((w - tw) * 0.3), "y": float((h - th) * 0.4),
+                      "dx": 1.7, "dy": 1.2, "col": col, "t": time.time()}
+            sv = self.saver = dict(sv, tw=tw, th=th, big=big)
+            c.create_image(self.show_x + int(sv["x"]), self.show_y + int(sv["y"]), anchor="nw", image=im, tags="saver")
         now = time.time()
         k = min(3.0, (now - sv["t"]) / 0.033)               # 止まっていた分は、少しだけまとめて進める
         sv["t"] = now
@@ -4970,13 +5004,12 @@ class RecordWindow:
         if ny < 0 or ny + sv["th"] > h:
             sv["dy"], hit = -sv["dy"], True
             ny = max(0.0, min(float(h - sv["th"]), ny))
-        c.move("saver", nx - sv["x"], ny - sv["y"])
         sv["x"], sv["y"] = nx, ny
+        c.coords("saver", self.show_x + int(nx), self.show_y + int(ny))
+        c.tag_raise("saver")                                # 後ろの文字（「映像を待っています…」など）より手前に
         if hit:                                             # 壁に当たるたびに、色が変わる
             sv["col"] = (sv["col"] + 1) % len(SAVER_COLORS)
-            c.itemconfigure("sv_main", fill=SAVER_COLORS[sv["col"]])
-            for j in range(3):
-                c.itemconfigure(f"sv_l{j}", fill=SAVER_COLORS[(sv["col"] + j + 1) % len(SAVER_COLORS)])
+            c.itemconfigure("saver", image=self.saver_image(sv["big"], sv["col"])[0])
 
     def show_preview(self):
         active = bool(self.idle) or bool(self.job and self.job.get("preview"))
