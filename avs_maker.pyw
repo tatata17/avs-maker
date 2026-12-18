@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.28.0"
+APP_VERSION = "1.28.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -4949,6 +4949,9 @@ class RecordWindow:
             sv = self.saver = {"size": (w, h), "tw": tw, "th": th, "x": float((w - tw) * 0.3), "y": float((h - th) * 0.4),
                                "dx": 1.7, "dy": 1.2, "col": 0, "t": time.time()} if sv is None or sv["size"] != (w, h) else dict(sv, tw=tw, th=th)
             cx = tw // 2
+            # 下敷き（枠と同じ色）：斜体の字は、字の枠より外へはみ出して描かれる。下敷きが無いと、動いたあとに
+            # はみ出した分が消されずに残る（v1.28.0 の実機で、字と線の跡が残った）。下敷きごと動かして、広めに描き直させる
+            c.create_rectangle(-big, -big // 2, tw + big, th + big // 2, fill="#101010", outline="", tags=("saver", "sv_bg"))
             c.create_text(cx + 3, big // 2 + 4, text="VHS", font=fb, fill="#000000", tags=("saver", "sv_sh"))
             c.create_text(cx, big // 2 + 1, text="VHS", font=fb, fill=SAVER_COLORS[sv["col"]], tags=("saver", "sv_main"))
             for k in range(3):                              # 文字の下の 3本の線（色ちがい）
