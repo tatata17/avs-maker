@@ -92,6 +92,14 @@ def main():
         py_compile.compile(str(src), doraise=True)
     except py_compile.PyCompileError as e:
         sys.exit(f"{APP_FILE}: 構文エラーがあります(何も変えていません)\n{e.msg}")
+    # 取得プログラム(gvusb2 フォルダ)と、本体に書いてある版・SHA-256 が合っているか(食い違ったまま配ると、置きかえが働かない)
+    m = re.search(r"^CAPTURE_FILES = \{\n(.*?)^\}", raw.decode("utf-8"), re.M | re.S)
+    if m:
+        for name, ver, digest in re.findall(r'"([^"]+)": \((\d+), "([0-9a-f]{64})"\)', m.group(1)):
+            body = (ROOT / "gvusb2" / name).read_bytes().replace(b"\r\n", b"\n")
+            v = re.search(rb"\bv(\d+)\b", body[:400])
+            if hashlib.sha256(body).hexdigest() != digest or not v or int(v.group(1)) != int(ver):
+                sys.exit(f"gvusb2/{name}: 本体の CAPTURE_FILES に書いてある版・SHA-256 と合いません。CAPTURE_FILES を直してください(何も変えていません)")
     if len(raw) < MIN_SIZE:
         sys.exit(f"{APP_FILE}: 小さすぎます ({len(raw)} バイト)。アプリ側の確認に通りません(何も変えていません)")
     m = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', raw.decode("utf-8"), re.M)   # アプリ側の確認と同じ読み方

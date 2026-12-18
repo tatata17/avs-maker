@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.32.0"
+APP_VERSION = "1.33.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3473,6 +3473,73 @@ def direct_python():
     return exe
 
 
+# ---- 取得プログラムの置きかえ（v1.33.0 から）
+# 取得プログラム（リポジトリの gvusb2 フォルダ）の、この版の本体と組になる版。 名前: (版の番号, 改行を LF にそろえた中身の SHA-256)
+# 取得プログラムを選んであるフォルダのファイルが、これより古い版なら、置きかえるかを聞く（勝手には置きかえない）。
+# gvusb2 フォルダのファイルを入れ替えたら、ここも直す（tools/release.py が、食い違っていたら止める）
+CAPTURE_FILES = {
+    "gvusb2_capture.py": (23, "f846d528f1ff0ba2d05b34be64a449857a9e714358fa24ff195b936d973a9be2"),
+    "gvusb2_serve.py": (2, "125728f7461bc443dfadac70c3a7598768732dd15cd1838888f026da3898bc01"),
+    "gvusb2_gui.pyw": (8, "3308d8cdf69058dbfa900686bcdc41342a3b8251cf761a902866ba7fe50f9815"),
+}
+CAPTURE_NEED = ("gvusb2_capture.py", "gvusb2_serve.py")     # 無いと動かないもの（gvusb2_gui.pyw は、あれば置きかえる）
+
+
+def capture_file_version(data):
+    """取得プログラムの頭の説明から、版の番号を読む（「v23」の 23）。読めなければ None"""
+    m = re.search(rb"\bv(\d+)\b", data[:400])
+    return int(m.group(1)) if m else None
+
+
+def capture_updates(folder):
+    """取得プログラムのフォルダを見て、置きかえる候補を返す [(名前, 今の版か None, 新しい版)]。
+    古い版と分かるものと、無いと動かないのに無いものだけ。同じ版・新しい版・版が読めないものには触らない"""
+    out = []
+    for name, (ver, digest) in CAPTURE_FILES.items():
+        path = os.path.join(folder, name)
+        try:
+            with open(path, "rb") as f:
+                data = f.read().replace(b"\r\n", b"\n")
+        except OSError:
+            if name in CAPTURE_NEED:
+                out.append((name, None, ver))
+            continue
+        if hashlib.sha256(data).hexdigest() == digest:
+            continue
+        have = capture_file_version(data)
+        if have is not None and have < ver:
+            out.append((name, have, ver))
+    return out
+
+
+def capture_fetch(name):
+    """取得プログラムを 1つ取ってくる。中身が、この本体に書いてある SHA-256 と同じときだけ返す（改行を LF にそろえた bytes）"""
+    data = _http_get(UPDATE_RAW + "gvusb2/" + name, timeout=30).replace(b"\r\n", b"\n")
+    if hashlib.sha256(data).hexdigest() != CAPTURE_FILES[name][1]:
+        raise UpdateMismatch("取ってきたファイルが、この版のテープ工房と組になる版ではありません"
+                             "（配る側が先に進んでいるか、途中で壊れています）。先に「更新を確認」で本体を新しくしてください")
+    return data
+
+
+def capture_replace(folder, todo, fetch=None):
+    """候補を全部取ってきてから、置きかえる（1つでも取れなければ、何も変えない）。今のファイルは「(名前).old-v(版)」で残す。
+    戻り値：置きかえた名前の一覧"""
+    fetch = fetch or capture_fetch
+    got = [(name, have, fetch(name)) for name, have, _ in todo]
+    done = []
+    for name, have, data in got:
+        path = os.path.join(folder, name)
+        if os.path.exists(path):
+            keep = f"{path}.old-v{have}" if have is not None else path + ".old"
+            if os.path.exists(keep):
+                keep += time.strftime("-%Y%m%d-%H%M%S")
+            os.replace(path, keep)
+        with open(path, "wb") as f:
+            f.write(data)
+        done.append(name)
+    return done
+
+
 def signal_summary(sig):
     """信号の乱れを、ひとことで（回数と、合わせた長さ）"""
     sec = sum(b - a for a, b, _ in sig) / LiveFeed.FPS
@@ -5472,6 +5539,31 @@ class RecordWindow:
         self.pv_note.config(text="ドライバの切り替えの画面を開いています。切り替えの間は、映像を止めています。\n"
                                  "切り替えが終わったら、その画面を閉じてください（閉じると、また映像を出します）。")
 
+    def offer_capture_update(self, script):
+        """取得プログラムが古い版なら、置きかえるかを聞く（アプリを起動してから 1回だけ）。取得プログラムを動かす前に呼ぶ"""
+        if getattr(self, "capture_asked", False):
+            return
+        self.capture_asked = True
+        folder = os.path.dirname(os.path.abspath(script))
+        try:
+            todo = capture_updates(folder)
+        except OSError:
+            return
+        if not todo:
+            return
+        rows = "\n".join(f"・{name}：" + (f"v{have} → v{ver}" if have is not None else f"（無い）→ v{ver}") for name, have, ver in todo)
+        if not messagebox.askyesno(APP_TITLE, "取得プログラムに、新しい版があります。置きかえますか？\n\n" + rows
+                                   + f"\n\nフォルダ：{folder}\n\n"
+                                   "・今のファイルは、「(名前).old-v(版)」という名前で、同じフォルダに残します\n"
+                                   "・配っている場所（GitHub）から取ってきて、中身を確かめてから置きかえます\n\n"
+                                   "「いいえ」なら、今のまま使います（新しい機能の一部は、古い版では働きません）。", parent=self.win):
+            return
+        try:
+            done = capture_replace(folder, todo)
+            self.pv_note.config(text="取得プログラムを置きかえました：" + "・".join(done))
+        except Exception as e:
+            messagebox.showwarning(APP_TITLE, f"取得プログラムを置きかえられませんでした（今のまま使います）。\n\n{e}", parent=self.win)
+
     def start_direct_idle(self, quiet=False):
         """取得プログラムを動かして、映像と音声を受け取り始める（録画はしない）"""
         script = self.direct_script
@@ -5484,6 +5576,7 @@ class RecordWindow:
         if not HAS_IMG:
             self.pv_note.config(text="ドライバを通さない取り込みには、numpy と Pillow が必要です。")
             return
+        self.offer_capture_update(script)
         try:
             feed = DirectFeed()
         except OSError as e:
