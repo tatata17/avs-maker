@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.27.0"
+APP_VERSION = "1.28.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2979,6 +2979,7 @@ REC_RTBUF = "1024M"          # ffmpeg が機器から受け取ったコマをた
 REC_PV_W, REC_PV_H = 480, 360    # プレビューの大きさ（4:3）。純正ドライバのとき、ffmpeg から受け取る絵の大きさ
 REC_SHOW_W, REC_SHOW_H = 640, 480  # 画面に出す絵の、もとの大きさ（窓の大きさに合わせて、伸び縮みさせて出す）
 REC_SHOW_MAX_W = 960               # プレビューを広げる上限（幅）。これより大きい窓でも、絵はここまで
+SAVER_COLORS = ("#ff5a4d", "#ffb02e", "#f7e04a", "#5fd35f", "#4dc3ff", "#b08cff", "#ff7ad1")   # 跳ね返る文字の色
 REC_SIDE_W = 480                   # 録画タブの右の列（録り方・設定）の幅
 REC_METER_RATE = 48000           # 音量メーターと、音を出すために送ってもらう音声の周波数（2ch・16bit）
 REC_SOUND_LEAD = 0.25            # 音を出し始める前に、これだけ（秒）ためてから ffplay に渡す。
@@ -4124,6 +4125,10 @@ class RecordWindow:
         self.pv_shown = None
         self.pv_time = 0.0
         self.level = [0.0, 0.0]      # 音量（左・右。0〜1）
+        self.hold = [[0.0, 0.0], [0.0, 0.0]]   # ピークの印（値, 時刻）
+        self.phase, self.phase_time, self.full_time = None, 0.0, 0.0
+        self.mstat = {"job": object()}   # 録画中にメーターで見た音声のまとめ（記録に残す。目安）
+        self.saver, self.saver_fonts = None, None
         self.level_time = 0.0
         self.tkimg = None
         self.v_sound_on = True
@@ -4272,6 +4277,12 @@ class RecordWindow:
         self.v_auto_add = tk.BooleanVar(value=bool(saved.get("auto_add", False)))
         self.c_auto_add = ttk.Checkbutton(f, text="録り終わったら、メインの一覧に追加する", variable=self.v_auto_add)
         self.c_auto_add.grid(row=8, column=1, sticky="w", pady=3)
+        ttk.Label(f, text="デッキ").grid(row=9, column=0, sticky="w", padx=8, pady=3)
+        self.v_deck = tk.StringVar(value=saved.get("deck") if isinstance(saved.get("deck"), str) else "")
+        self.e_deck = ttk.Entry(f, textvariable=self.v_deck)
+        self.e_deck.grid(row=9, column=1, sticky="ew", padx=(0, 8), pady=3)
+        ToolTip(self.e_deck, "再生に使っているビデオデッキの名前（型番など）を入れておくと、録画ごとの記録に残ります。\n"
+                             "空のままでも録画できます。")
         ToolTip(self.c_auto_add, "録画がきちんと終わったら、メインの画面の一覧に、録れた動画を自動で追加します。")
 
         brow = ttk.Frame(f)
@@ -4299,6 +4310,13 @@ class RecordWindow:
         m1c.pack(fill="x", pady=(0, 4))
         self.c_verbose = ttk.Checkbutton(m1c, text="録画中に、くわしい数字を出す", variable=self.v_verbose)
         self.c_verbose.pack(side="left")
+        self.v_saver = tk.BooleanVar(value=bool(saved.get("saver", True)))
+        m1d = ttk.Frame(self.more_common)
+        m1d.pack(fill="x", pady=(0, 4))
+        self.c_saver = ttk.Checkbutton(m1d, text="映像が出ていない間、「VHS」の文字を動かす", variable=self.v_saver)
+        self.c_saver.pack(side="left")
+        ToolTip(self.c_saver, "機器がつながっていない・映像を止めている間、プレビューの枠の中で「VHS」の文字が跳ね返ります（お遊びです）。\n"
+                              "録画中や、映像が出ている間は出ません。")
         ToolTip(self.c_verbose, "録画中の表示を、コマ数・足したコマ・捨てたコマ・書き込み待ちなどの、くわしい数字にします。\n"
                                 "ふだんは外したままで構いません（同じ数字は「結果をコピー」に入ります）。")
         ToolTip(self.c_live, "純正ドライバで録るときの設定です。ふだんは入れたままにしてください。\n"
@@ -4383,6 +4401,12 @@ class RecordWindow:
         ToolTip(self.e_name, "入れておくと、録画するファイルの名前になります（例：運動会 1本目）。\n"
                              "空のままなら、今までどおり「録画_日付_時刻」になります。\n"
                              "同じ名前のファイルがあるときは、後ろに番号を付けます（上書きしません）。")
+        ttk.Label(nrow, text="メモ").pack(side="left")
+        self.v_memo = tk.StringVar()
+        self.e_memo = ttk.Entry(nrow, textvariable=self.v_memo, width=20)
+        self.e_memo.pack(side="left", padx=(6, 0), fill="x", expand=True)
+        ToolTip(self.e_memo, "このテープについてのメモ（ラベルの文字、テープの状態、気づいたことなど）。録画ごとの記録に残ります。\n"
+                             "録画中にも書き足せます（録画が終わった時の文字が残ります）。")
         lrow = ttk.Frame(f2)
         lrow.pack(fill="x", padx=8, pady=(0, 6))
         ttk.Label(lrow, text="録画する長さ").pack(side="left")
@@ -4404,7 +4428,7 @@ class RecordWindow:
         # 下の行（チェックとボタン）と音量を先に置く：窓が低いときに縮むのは、映像だけ
         prow = ttk.Frame(f3)
         prow.pack(side="bottom", fill="x", padx=8, pady=(0, 8))
-        self.meter = tk.Canvas(f3, width=320, height=34, bg="#202020", highlightthickness=0)
+        self.meter = tk.Canvas(f3, width=320, height=52, bg="#202020", highlightthickness=0)
         self.meter.pack(side="bottom", padx=8, pady=(0, 4))
         # 映像の枠は、いつも 4:3。空いた所は窓の地の色のまま（v1.26.0 までは、横長の黒い枠の中に絵を置いていた）
         self.pv_box = ttk.Frame(f3, width=320, height=240)
@@ -4423,6 +4447,10 @@ class RecordWindow:
         self.live_note.pack(side="bottom", anchor="w", pady=(0, 8))
         self.pv_note = ttk.Label(left, text="", foreground="#666", wraplength=460, justify="left")
         self.pv_note.pack(side="bottom", anchor="w", pady=(0, 2))
+        ToolTip(self.meter, "左・右：音量です。白い線は、直前のいちばん大きかった所（ピーク）。数字が赤いときは、ほぼ最大（0 dB）に届いています。\n"
+                            "位相：左右の音の似かたです。右いっぱい（+1）＝ 左右が同じ音（モノラルのテープ）、まん中（0）＝ ばらばら、\n"
+                            "左（マイナス）＝ 左右が逆さま。ずっとマイナスなら、配線やテープの録音に問題があるかもしれません（目安）。\n"
+                            "見るためだけのもので、録画する音声は変えません。")
         ToolTip(self.live_note, "「つなぎっぱなしで録る」のとき、機器につないでからの時間と、\n"
                                 "機器から届いた音声が少し足りなかった回数（音がプツッとなりうる所）を出します。\n"
                                 "録画していなくても数えています。つないでから 3 分ごろに出始めて、数分で収まることが多いので、\n"
@@ -4794,10 +4822,7 @@ class RecordWindow:
                         a.frombytes(chunk)
                         if sys.byteorder == "big":
                             a.byteswap()
-                        left = max(abs(x) for x in a[0::8]) / 32768.0       # 4サンプルおき（メーターには十分）
-                        right = max(abs(x) for x in a[1::8]) / 32768.0
-                        self.level = [max(left, self.level[0] * 0.93), max(right, self.level[1] * 0.93)]
-                        self.level_time = time.time()
+                        self.meter_feed(a, 0.93)
             except (OSError, ValueError):
                 pass
             finally:
@@ -4820,12 +4845,49 @@ class RecordWindow:
         if srv is not None:
             threading.Thread(target=read_audio, daemon=True).start()
 
+    def meter_feed(self, a, decay):
+        """音量メーター用に届いた音声（左右が交互に並んだ 16bit）から、音量・ピーク・左右の位相を出す。
+        見るためだけの計算で、録画する音声には関係しない。別スレッドから呼ばれる"""
+        if len(a) < 8:
+            return
+        now = time.time()
+        left = max(abs(x) for x in a[0::8]) / 32768.0       # 4サンプルおき（メーターには十分）
+        right = max(abs(x) for x in a[1::8]) / 32768.0
+        self.level = [max(left, self.level[0] * decay), max(right, self.level[1] * decay)]
+        self.level_time = now
+        for i, v in enumerate((left, right)):               # ピークの印：2 秒そのまま残す
+            if v >= self.hold[i][0] or now - self.hold[i][1] > 2.0:
+                self.hold[i] = [v, now]
+        st = self.mstat
+        if st.get("job") is not self.job:                   # 録画が始まった／終わった：数え直す（終わった分は、記録用にとっておく）
+            self.mstat_last = st
+            st = self.mstat = {"job": self.job, "peak": [0.0, 0.0], "full": 0, "csum": 0.0, "cn": 0, "anti": 0}
+        st["peak"] = [max(st["peak"][0], left), max(st["peak"][1], right)]
+        if max(left, right) >= 0.998:                       # ほぼ最大（0 dB）に届いた
+            st["full"] += 1
+            self.full_time = now
+        if HAS_IMG:
+            x = np.frombuffer(a, dtype=np.int16).astype(np.float32)
+            L, R = x[0::2], x[1::2]
+            n = min(len(L), len(R))
+            L, R = L[:n], R[:n]
+            pl, pr = float((L * L).sum()), float((R * R).sum())
+            if n and pl > n * 900 and pr > n * 900:         # 両方に音があるときだけ（−60 dB より小さい音は見ない）
+                cor = float((L * R).sum()) / math.sqrt(pl * pr)
+                self.phase = cor if self.phase is None or now - self.phase_time > 1.5 else self.phase * 0.85 + cor * 0.15
+                self.phase_time = now
+                st["csum"] += cor
+                st["cn"] += 1
+                if cor < -0.3:
+                    st["anti"] += 1
+
     def draw_meter(self):
         c = self.meter
         try:
             c.delete("all")
             w = max(200, c.winfo_width())
-            fresh = time.time() - self.level_time < 1.5
+            now = time.time()
+            fresh = now - self.level_time < 1.5
             for i, name in enumerate(("左", "右")):
                 y = 3 + i * 16
                 c.create_text(4, y + 6, text=name, fill="#bbbbbb", anchor="w")
@@ -4836,10 +4898,82 @@ class RecordWindow:
                 col = "#e04040" if db >= -1.0 else ("#e0c040" if db >= -9.0 else "#40c060")
                 if frac > 0:
                     c.create_rectangle(25, y + 1, 25 + (w - 86) * frac, y + 11, fill=col, outline="")
-                c.create_text(w - 4, y + 6, anchor="e", fill="#bbbbbb",
+                hv = self.hold[i][0] if fresh and now - self.hold[i][1] <= 2.0 else 0.0
+                if hv > 1e-3:                               # ピークの印
+                    hx = 25 + (w - 86) * max(0.0, min(1.0, (20 * math.log10(hv) + 60) / 60))
+                    c.create_line(hx, y + 1, hx, y + 11, fill="#ffffff", width=2)
+                full = fresh and hv >= 0.998                # この側が、ほぼ最大に届いた
+                c.create_text(w - 4, y + 6, anchor="e", fill="#ff6b5e" if full else "#bbbbbb",
                               text=(f"{db:+.0f} dB" if fresh and db > -80 else "---"))
+            # 位相（左右の音の似かた）：右端 +1 = 同じ音（モノラル）、まん中 0 = ばらばら、左端 −1 = 逆さま
+            y = 36
+            c.create_text(4, y + 6, text="位相", fill="#bbbbbb", anchor="w")
+            x0, x1 = 40, w - 60
+            c.create_rectangle(x0, y, x1, y + 12, outline="#555555")
+            mid = (x0 + x1) / 2
+            c.create_line(mid, y, mid, y + 12, fill="#555555")
+            ph = self.phase if (fresh and self.phase is not None and now - self.phase_time < 1.5) else None
+            if ph is not None:
+                px = mid + (x1 - x0 - 4) / 2 * max(-1.0, min(1.0, ph))
+                col = "#e04040" if ph < -0.3 else ("#e0c040" if ph < 0.0 else "#40c060")
+                c.create_rectangle(min(mid, px), y + 2, max(mid, px), y + 10, fill=col, outline="")
+                c.create_line(px, y + 1, px, y + 11, fill="#ffffff", width=2)
+            c.create_text(w - 4, y + 6, anchor="e", fill="#ff6b5e" if (ph is not None and ph < -0.3) else "#bbbbbb",
+                          text=(f"{ph:+.2f}" if ph is not None else "---"))
         except tk.TclError:
             pass
+
+    # ----- 機器がつながっていない間のお遊び：「VHS」の文字が、枠の中を跳ね返る
+    def saver_tick(self):
+        """録画も映像の表示もしていない間だけ動かす。文字は、ふつうの書体で自分で組んだもの"""
+        c = self.canvas
+        on = bool(self.v_saver.get()) and not self.job and not self.idle
+        if not on:
+            if self.saver:
+                c.delete("saver")
+                self.saver = None
+            return
+        w, h = self.show_w, self.show_h
+        sv = self.saver
+        if sv is None or sv["size"] != (w, h) or not c.find_withtag("saver"):
+            c.delete("saver")
+            big = max(18, h // 6)
+            if self.saver_fonts is None or self.saver_fonts[0] != big:
+                fams = set(tkfont.families())
+                fam = next((f for f in ("Impact", "Arial Black", "Haettenschweiler", "DejaVu Sans") if f in fams), None)
+                kw = {"family": fam} if fam else {}
+                self.saver_fonts = (big, tkfont.Font(size=-big, weight="bold", slant="italic", **kw),
+                                    tkfont.Font(size=-max(9, big // 4), weight="bold", **({"family": "Consolas"} if "Consolas" in fams else {})))
+            fb, fs = self.saver_fonts[1], self.saver_fonts[2]
+            tw, th = fb.measure("VHS") + big // 3, int(big * 1.55)
+            sv = self.saver = {"size": (w, h), "tw": tw, "th": th, "x": float((w - tw) * 0.3), "y": float((h - th) * 0.4),
+                               "dx": 1.7, "dy": 1.2, "col": 0, "t": time.time()} if sv is None or sv["size"] != (w, h) else dict(sv, tw=tw, th=th)
+            cx = tw // 2
+            c.create_text(cx + 3, big // 2 + 4, text="VHS", font=fb, fill="#000000", tags=("saver", "sv_sh"))
+            c.create_text(cx, big // 2 + 1, text="VHS", font=fb, fill=SAVER_COLORS[sv["col"]], tags=("saver", "sv_main"))
+            for k in range(3):                              # 文字の下の 3本の線（色ちがい）
+                yy = big + 6 + k * 4
+                c.create_line(4, yy, tw - 4, yy, width=2, fill=SAVER_COLORS[(sv["col"] + k + 1) % len(SAVER_COLORS)],
+                              tags=("saver", f"sv_l{k}"))
+            c.create_text(cx, big + 20 + max(9, big // 4) // 2, text="V I D E O", font=fs, fill="#dddddd", tags=("saver", "sv_sub"))
+            c.move("saver", sv["x"], sv["y"])
+        now = time.time()
+        k = min(3.0, (now - sv["t"]) / 0.033)               # 止まっていた分は、少しだけまとめて進める
+        sv["t"] = now
+        nx, ny, hit = sv["x"] + sv["dx"] * k, sv["y"] + sv["dy"] * k, False
+        if nx < 0 or nx + sv["tw"] > w:
+            sv["dx"], hit = -sv["dx"], True
+            nx = max(0.0, min(float(w - sv["tw"]), nx))
+        if ny < 0 or ny + sv["th"] > h:
+            sv["dy"], hit = -sv["dy"], True
+            ny = max(0.0, min(float(h - sv["th"]), ny))
+        c.move("saver", nx - sv["x"], ny - sv["y"])
+        sv["x"], sv["y"] = nx, ny
+        if hit:                                             # 壁に当たるたびに、色が変わる
+            sv["col"] = (sv["col"] + 1) % len(SAVER_COLORS)
+            c.itemconfigure("sv_main", fill=SAVER_COLORS[sv["col"]])
+            for j in range(3):
+                c.itemconfigure(f"sv_l{j}", fill=SAVER_COLORS[(sv["col"] + j + 1) % len(SAVER_COLORS)])
 
     def show_preview(self):
         active = bool(self.idle) or bool(self.job and self.job.get("preview"))
@@ -5097,11 +5231,7 @@ class RecordWindow:
                 a.frombytes(chunk)
                 if sys.byteorder == "big":
                     a.byteswap()
-                if len(a) >= 8:
-                    left = max(abs(x) for x in a[0::8]) / 32768.0
-                    right = max(abs(x) for x in a[1::8]) / 32768.0
-                    self.level = [max(left, self.level[0] * 0.985), max(right, self.level[1] * 0.985)]
-                    self.level_time = time.time()
+                self.meter_feed(a, 0.985)
         threading.Thread(target=read_out, daemon=True).start()
         threading.Thread(target=read_meter, daemon=True).start()
         self.b_idle.config(text="映像を止める")
@@ -5448,7 +5578,8 @@ class RecordWindow:
             delay = 0
         data = {"audio_delay_ms": delay, "live": bool(self.v_live.get()), "folder": self.v_dir.get().strip(), "codec": self.v_codec.get(),
                 "direct": bool(self.v_direct.get()), "direct_script": self.direct_script, "direct_input": self.direct_input,
-                "auto_add": bool(self.v_auto_add.get()), "last_tab": self.app.tab_name()}
+                "auto_add": bool(self.v_auto_add.get()), "last_tab": self.app.tab_name(),
+                "deck": self.v_deck.get().strip(), "saver": bool(self.v_saver.get())}
         try:
             with open(REC_SETTINGS_FILE, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -5838,6 +5969,8 @@ class RecordWindow:
                 if self.tick % 4 == 0:
                     self.draw_meter()
                 self.show_preview()
+                if self.tick % 2 == 0:
+                    self.saver_tick()
             self.win.after(15, self.poll)                   # プレビューを滑らかにするため、細かく見に行く
         except tk.TclError:
             pass
@@ -5928,6 +6061,15 @@ class RecordWindow:
             if el > 30:
                 self.rate_seen[job["codec"]] = size / el / 1024 ** 2
             lines.append(f"ファイル: {os.path.basename(job['out'])}（{size / 1024 ** 2:,.1f} MB・毎秒 {size / max(el, 1) / 1024 ** 2:.1f} MB）")
+            tn = self.tape_note(job)
+            if tn["tape_name"] or tn["deck"] or tn["memo"]:
+                lines.append(f"テープ: {tn['tape_name'] or '-'} ／ デッキ: {tn['deck'] or '-'} ／ メモ: {tn['memo'] or '-'}")
+            if tn["meter_peak_db"][0] is not None or tn["meter_peak_db"][1] is not None:
+                lines.append("音量（メーターで見た目安）: ピーク 左 " + ("-" if tn["meter_peak_db"][0] is None else f"{tn['meter_peak_db'][0]:+.1f} dB")
+                             + "・右 " + ("-" if tn["meter_peak_db"][1] is None else f"{tn['meter_peak_db'][1]:+.1f} dB")
+                             + f" ／ ほぼ最大に届いた回数 {tn['meter_full_scale_hits']}"
+                             + ("" if tn["meter_phase_mean"] is None else f" ／ 位相の平均 {tn['meter_phase_mean']:+.2f}"
+                                f"（マイナスだった割合 {tn['meter_phase_negative_ratio'] * 100:.1f}%）"))
             fp = find_tool("ffprobe", self.app.vars["ffmpeg"].get()) or self.app.tool("ffprobe")
             if fp:
                 info = probe_recording(fp, job["out"])
@@ -6098,6 +6240,42 @@ class RecordWindow:
         lines.append(f"乱れた可能性のあるコマ（大きさが違う・USB のエラー）: {len(bads)} コマ"
                      + ("（" + "、".join(at(n) for n in bads[:24]) + ("…" if len(bads) > 24 else "") + "）" if bads else ""))
 
+    def tape_note(self, job):
+        """テープごとの記録に足す分：テープの名前・デッキ・メモと、メーターで見た音声のまとめ（目安）"""
+        st = next((x for x in (self.mstat, getattr(self, "mstat_last", {})) if x.get("job") is job), {})
+
+        def db(v):
+            return round(20 * math.log10(v), 1) if v and v > 1e-5 else None
+        peak = st.get("peak", [0.0, 0.0])
+        return {"tape_name": self.v_name.get().strip(), "deck": self.v_deck.get().strip(), "memo": self.v_memo.get().strip(),
+                "input": (self.v_dinput.get() if job.get("direct") else job.get("pin")),
+                "meter_peak_db": [db(peak[0]), db(peak[1])], "meter_full_scale_hits": st.get("full", 0),
+                "meter_phase_mean": round(st["csum"] / st["cn"], 3) if st.get("cn") else None,
+                "meter_phase_negative_ratio": round(st["anti"] / st["cn"], 4) if st.get("cn") else None}
+
+    def append_tape_list(self, job, data):
+        """保存するフォルダの「録画の一覧.csv」に、1行足す（表計算ソフトで開ける。無ければ作る）"""
+        try:
+            path = os.path.join(os.path.dirname(job["out"]), "録画の一覧.csv")
+            new = not os.path.exists(path)
+            import csv
+            with open(path, "a", encoding="utf-8-sig" if new else "utf-8", newline="") as f:
+                wr = csv.writer(f)
+                if new:
+                    wr.writerow(["録画した日時", "テープの名前", "ファイル", "長さ", "デッキ", "録り方", "入力端子", "形式",
+                                 "音声を遅らせた量(ミリ秒)", "足したコマ", "捨てたコマ", "音量のピーク(dB 左/右)", "位相の平均", "メモ", "テープ工房の版"])
+                sec = data.get("video_seconds") or data.get("seconds") or 0
+                pk = data.get("meter_peak_db") or [None, None]
+                wr.writerow([data.get("started", ""), data.get("tape_name", ""), os.path.basename(job["out"]), fmt_clock(sec),
+                             data.get("deck", ""), "ドライバを通さない" if data.get("direct") else "純正ドライバ", data.get("input", ""),
+                             str(data.get("codec", "")).split("（")[0], data.get("audio_delay_ms", ""),
+                             data.get("dup_frames", ""), data.get("drop_frames", ""),
+                             " / ".join("-" if v is None else f"{v:+.1f}" for v in pk),
+                             "" if data.get("meter_phase_mean") is None else f"{data['meter_phase_mean']:+.2f}",
+                             data.get("memo", ""), APP_VERSION])
+        except Exception:
+            pass
+
     def write_sidecar(self, job, code, el, info):
         """録画ファイルの横に、小さな記録（.json）を残す。あとで音ずれやコマ落ちを調べるときの手がかりにする"""
         ck, p = job["clock"], job["prog"]
@@ -6150,10 +6328,12 @@ class RecordWindow:
                          "live_untouched": None, "direct_offset_known": bool(job.get("off_known")),
                          "direct_filled_frames": job.get("direct_fills", []), "direct_bad_frames": job.get("direct_bads", []),
                          "direct_audio_count_mismatch": job.get("direct_agaps", []), "drivers": []})
+        data.update(self.tape_note(job))
         try:
             path = os.path.splitext(job["out"])[0] + ".録画の記録.json"
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
+            self.append_tape_list(job, data)
             if job.get("detail") and ck.rows:
                 with open(os.path.splitext(job["out"])[0] + ".音声の時刻.csv", "w", encoding="utf-8", newline="\n") as f:
                     f.write("pts_time,nb_samples\n")
