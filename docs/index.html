@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>テープ工房 使い方</title>
-<meta name="description" content="VHS の取り込み動画から avs を作り、ffmpeg(HEVC / NVENC)でエンコードする avs_maker.pyw の使い方">
+<meta name="description" content="ビデオテープ(VHS など)を録画し、画質を補正して mp4 に変換するツール「テープ工房」(avs_maker.pyw)の使い方">
 <link rel="canonical" href="https://tatata17.github.io/avs-maker/">
 <meta name="google-site-verification" content="Pi65-uiIU0ISBp1qHya2CkI0P9VJkaeJJZdWbtwPaOc">
 <meta property="og:type" content="website">
 <meta property="og:locale" content="ja_JP">
 <meta property="og:title" content="テープ工房 使い方">
-<meta property="og:description" content="VHS の取り込み動画から avs を作り、ffmpeg(HEVC / NVENC)でエンコードする avs_maker.pyw の使い方">
+<meta property="og:description" content="ビデオテープ(VHS など)を録画し、画質を補正して mp4 に変換するツール「テープ工房」(avs_maker.pyw)の使い方">
 <meta property="og:url" content="https://tatata17.github.io/avs-maker/">
 <script>try{var t=localStorage.getItem("theme");if(t)document.documentElement.setAttribute("data-theme",t);}catch(e){}</script>
 <style>
@@ -235,17 +235,25 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
 <main>
 <section class="hero" id="about">
   <h1>テープ工房</h1>
-  <p>ビデオテープをキャプチャー機器から録画し、AviSynth のスクリプト(.avs)を作って、そのまま ffmpeg(HEVC / NVENC)で mp4 にエンコードする Windows 用のツール <code>avs_maker.pyw</code> の説明です(前の名前は「AVS かんたん作成ツール」。ファイルの名前は変わっていません)。</p>
+  <p><b>ビデオテープ(VHS など)</b>を、<b>録画 → 画質の補正 → mp4 への変換</b>まで、1つでできる Windows 用のツールです。ファイルは <code>avs_maker.pyw</code> 1つだけです。</p>
   <ul class="feat">
-    <li>KFMDeint / QTGMC+SRestore でインターレース解除・24p 化</li>
-    <li>Levels・Tweak・CCD で明るさ・色・色ノイズを補正</li>
-    <li>比較画像をワンクリックでコピー</li>
+    <li>キャプチャー機器から、そのまま録画(音声は加工しません)</li>
+    <li>インターレース(横じま)を解除。アニメは 24p に戻せます(KFMDeint / QTGMC+SRestore)</li>
+    <li>明るさ・色・色ノイズを補正(Levels・Tweak・CCD)</li>
+    <li>補正前と補正後の比較画像を、ワンクリックでコピー</li>
     <li>チェックする場面をまとめて比較</li>
     <li>補正アシスタントで白飛び・黒潰れを確認</li>
     <li>動画ごとの設定・プリセット</li>
-    <li>キャプチャー機器からの録画</li>
     <li>ボタンひとつで更新</li>
   </ul>
+  <div class="quick"><b>まずはこの3ステップ</b>
+    <ol>
+      <li>下のボタンから <code>avs_maker.pyw</code> を保存して、「<a href="#need">必要なもの</a>」と「<a href="#setup">はじめての準備</a>」に沿って準備(AviSynth と ffmpeg を使います)</li>
+      <li>動画をドラッグ&amp;ドロップ(テープから録るときは「<a href="#record">録画</a>」タブ)</li>
+      <li>プレビューを見ながら補正して、「avsを作成してエンコード」</li>
+    </ol>
+    <span class="muted">しくみ: AviSynth のスクリプト(.avs)を作り、そのまま ffmpeg(HEVC / NVENC)で mp4 にエンコードします。前の名前は「AVS かんたん作成ツール」です(ファイルの名前は変わっていません)。</span>
+  </div>
   <div class="row">
     <a class="btn" id="dl" href="https://github.com/tatata17/avs-maker/raw/main/avs_maker.pyw">⬇ avs_maker.pyw をダウンロード</a>
     <span class="ver" id="ver"></span>
@@ -526,7 +534,12 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
   <li><strong>機器と形式を選ぶ</strong>「設定」を開き、「純正ドライバの機器」の「映像の機器」「音声の機器」「入力端子」(コンポジットか S端子)を選びます。「録画の形式」は、初期の「Ut Video」のままで構いません。</li>
   <li><strong>保存先を決める</strong>「保存するフォルダ」を選びます。下に、空き容量と「あと何時間録れるか」の目安が出ます(Ut Video は 1時間で約 26GB)。一度決めたら、「設定」はしまっておけます(今の設定は、ボタンの横に 1行で出ます)。</li>
   <li><strong>映像を確かめる</strong>「録画」タブを開くと、左側に機器の映像と音量が出ます。出ないときは、「設定」の「機器を読み込み直す」を押します。</li>
-  <li><strong>録画する</strong>「テープの名前」を入れておくと、ファイルの名前になります(空なら日付と時刻)。テープを再生して「● 録画を始める」、終わったら「■ 止める」を押します。録画中は、映像の上に赤く「● 録画中」と時間が出ます。ボタンの下の「録画する長さ」に分数を入れておくと、その長さで自動で止まります(初期は 0 = 止めるまで)。録画を始めて 5 分より後に、黒い画面(か、青などの単色の画面)と小さい音が 3 分続くと、「テープが終わったようです」と知らせます(目安です)。「テープが終わったら、自動で止める」にチェックを入れておくと、そこで止まります。どちらでもファイルは切らず、終わりの候補の位置を録画の記録に残します。</li>
+  <li><strong>録画する</strong>「テープの名前」を入れておくと、ファイルの名前になります(空なら日付と時刻)。テープを再生して「● 録画を始める」、終わったら「■ 止める」を押します。録画中は、映像の上に赤く「● 録画中」と時間が出ます。
+    <ul>
+      <li><b>長さを決めて止める:</b> ボタンの下の「録画する長さ」に分数を入れておくと、その長さで自動で止まります(初期は 0 = 止めるまで)。</li>
+      <li><b>テープの終わりを知らせる:</b> 録画を始めて 5 分より後に、黒い画面(か、青などの単色の画面)と小さい音が 3 分続くと、「テープが終わったようです」と知らせます(目安です)。</li>
+      <li><b>テープの終わりで止める:</b> 「テープが終わったら、自動で止める」にチェックを入れておくと、そこで止まります。どちらでもファイルは切らず、終わりの候補の位置を録画の記録に残します。</li>
+    </ul></li>
   <li><strong>一覧に追加する</strong>「録れた動画を一覧に追加」を押すと、メインの画面の一覧に入ります。「設定」の「録り終わったら、メインの一覧に追加する」に ☑ を入れておくと、自動で入ります。</li>
 </ol>
 <div class="note"><b class="lb">音声は加工しません</b>音声は、機器から届いたまま保存します。伸び縮みや、途中の無音の追加はしません。</div>
