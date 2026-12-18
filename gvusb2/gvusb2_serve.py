@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
-"""GV-USB2 取得サーバ v1 (avs-maker連携)
+"""GV-USB2 取得サーバ v2 (avs-maker連携)
 使い方: python gvusb2_capture.py --serve --video-port V --audio-port A [--input 0x14]
+        [--status-log]
 映像: 頭32バイト(GVF1, 通し番号u32, 時刻f64, バイト数u32, エラー数u32,
       USBフレーム番号u32, 予備u32) + 691200バイト
+--status-log を付けたときだけ、TW9910 の状態(0x01番)を 0.2 秒おきに読み、
+いちばん新しい値を映像の頭の「予備」に入れる。付けなければ予備は 0 のまま。
+  予備 = 0            状態を読んでいない（--status-log なし、またはまだ読めていない）
+  予備 = 0x100 | 値   読めた（下位8ビットが TW9910 の 0x01番の値）
+  予備 = 0x200        読もうとしたが読めなかった
 音声: 頭28バイト(GVA1, 時刻f64, 前サンプル数u64, バイト数u32,
       USBフレーム番号u32) + PCM
 """
@@ -48,7 +54,37 @@ def open_device():
     return handle, handle2
 
 
+STATUS_INTERVAL = 0.2     # 状態を読む間隔(秒)
+
+
+def tw_read(handle, reg):
+    """TW9910 のレジスタを1つ読む。失敗は None。"""
+    cap.write_reg(handle, 0x0203, (0x44 << 1) | 1)
+    cap.write_reg(handle, 0x0208, reg)
+    cap.write_reg(handle, 0x0200, 0x60)
+    for _ in range(100):
+        if cap.read_reg(handle, 0x0201) & 0x01:
+            return cap.read_reg(handle, 0x0209)
+    return None
+
+
+def open_status_handle():
+    """状態を読むための、映像・音声とは別の取っ手。開けなければ None。"""
+    lst = ctypes.c_void_p()
+    if not lib.LstK_Init(ctypes.byref(lst), 0):
+        return None
+    dev_info = ctypes.c_void_p()
+    if not lib.LstK_FindByVidPid(lst, cap.VID, cap.PID,
+                                 ctypes.byref(dev_info)):
+        return None
+    h = ctypes.c_void_p()
+    if not lib.UsbK_Init(ctypes.byref(h), dev_info):
+        return None
+    return h
+
+
 def serve(argv):
+    status_log = "--status-log" in argv
     args = {}
     i = 0
     while i < len(argv):
@@ -105,7 +141,8 @@ def serve(argv):
 
     frame = bytearray(W * H * 2)
     state = {"buf_pos": 0, "line_pos": 0, "frames": 0, "field": 0,
-             "fields_seen": 0, "cur_bytes": 0, "cur_errors": 0}
+             "fields_seen": 0, "cur_bytes": 0, "cur_errors": 0,
+             "tw": 0}
 
     def copy_video(data):
         bpl = W * 2
@@ -131,7 +168,7 @@ def serve(argv):
         if state["fields_seen"] < 3:
             return
         header = struct.pack("<4sIdIIII", b"GVF1", state["frames"],
-                             now, stats[0], stats[1], 0, 0)
+                             now, stats[0], stats[1], 0, state["tw"])
         state["frames"] += 1
         try:
             vq.put_nowait(header + bytes(frame))
@@ -193,11 +230,37 @@ def serve(argv):
                     stop[0] = True
                     return
 
+    def status_loop():
+        h3 = open_status_handle()
+        h = h3 if h3 is not None else handle
+        try:
+            while not stop[0]:
+                t0 = time.monotonic()
+                try:
+                    st = tw_read(h, 0x01)
+                except OSError:
+                    st = None
+                state["tw"] = 0x200 if st is None else (0x100 | st)
+                rest = STATUS_INTERVAL - (time.monotonic() - t0)
+                while rest > 0 and not stop[0]:
+                    time.sleep(min(rest, 0.05))
+                    rest -= 0.05
+        finally:
+            if h3 is not None:
+                lib.UsbK_Free(h3)
+
     vt = threading.Thread(target=video_loop, daemon=True)
     at = threading.Thread(target=audio_loop, daemon=True)
     vt.start()
     at.start()
+    st_thread = None
+    if status_log:
+        cap.log("状態記録あり（TW9910 の状態を映像の頭の予備に入れます）")
+        st_thread = threading.Thread(target=status_loop, daemon=True)
+        st_thread.start()
     while not stop[0]:
         time.sleep(0.2)
+    if st_thread is not None:
+        st_thread.join(timeout=2)
     cap.write_reg(handle, 0x0100, 0x33)
     return 0

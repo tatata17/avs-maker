@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.31.1"
+APP_VERSION = "1.32.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3447,6 +3447,19 @@ DIRECT_INPUTS = [("S端子", "0x14"), ("コンポジット（未確認）", "0x0
 DIRECT_INPUT = "0x14"                 # 取得プログラムに渡す入力の指定（録画の設定ファイルの direct_input で変えられる）
 DIRECT_VHEAD = "<4sIdIIII"            # 映像の頭 32 バイト：印 GVF1・通し番号・届き終わった時刻・受け取ったバイト数・USB のエラー数・USB のフレーム番号・予備
 DIRECT_AHEAD = "<4sdQII"              # 音声の頭 28 バイト：印 GVA1・届いた時刻・このかたまりより前のサンプル数・中身のバイト数・USB のフレーム番号
+# 予備には、取得プログラムに --status-log を付けたときだけ、映像の信号の状態が入る（v1.32.0 から。0.2 秒おきに読んだ、いちばん新しい値）
+#   0 ＝ 状態なし（古い取得プログラム・まだ読めていない） ／ 0x100 | 値 ＝ 読めた（値は TW9910 の 0x01 番） ／ 0x200 ＝ 読めなかった
+# 値の見方（実機で確かめた分だけ使う）：0x80 が立つ ＝ 信号なし ／ 0x08 が落ちる ＝ 垂直の同期が外れている。
+# 0x20（色の同期）は白黒の映像でも落ちるので、乱れとは数えない。0x10 は毎回変わる。0x40 は信号が切れても立ったまま
+DIRECT_STATUS = True                  # 信号の状態を見るか（録画の設定ファイルの direct_status を false にすると、見ない）
+SIG_NAMES = {1: "同期の外れ", 2: "信号なし"}
+
+
+def signal_kind(r):
+    """映像の頭の「予備」から、信号の様子を出す。None ＝ 分からない ／ 0 ＝ ふつう ／ 1 ＝ 同期の外れ ／ 2 ＝ 信号なし"""
+    if not r & 0x100:
+        return None
+    return 2 if r & 0x80 else (0 if r & 0x08 else 1)
 
 
 def direct_python():
@@ -3460,9 +3473,16 @@ def direct_python():
     return exe
 
 
-def build_direct_cmd(python, script, vport, aport, inp=DIRECT_INPUT):
+def signal_summary(sig):
+    """信号の乱れを、ひとことで（回数と、合わせた長さ）"""
+    sec = sum(b - a for a, b, _ in sig) / LiveFeed.FPS
+    return f"映像の信号の乱れ {len(sig)} 回（合わせて {sec:.1f} 秒）"
+
+
+def build_direct_cmd(python, script, vport, aport, inp=DIRECT_INPUT, status=DIRECT_STATUS):
+    # --status-log は、古い取得プログラムでは読み飛ばされる（そのときは、信号の状態は「見ていない」になるだけ）
     return [python, "-X", "utf8", "-u", script, "--serve", "--video-port", str(vport), "--audio-port", str(aport),
-            "--input", str(inp)]
+            "--input", str(inp)] + (["--status-log"] if status else [])
 
 
 def yuyv_preview(buf, size=None):
@@ -3492,6 +3512,11 @@ class DirectFeed(LiveFeed):
         self.fill_log = []           # その位置（こちらのコマ番号）
         self.bad_log = []            # 乱れた可能性のあるコマ（大きさが違う・USB のエラー）
         self.bad = 0
+        self.sig_known = False       # 取得側から、映像の信号の状態が届いているか
+        self.sig_fail = False        # 取得側が、状態を読もうとして読めなかったことがあるか
+        self.sig_now = None          # 今の信号の様子（signal_kind の値）
+        self.sig_open = None         # 続いている乱れ（sig_log の中の1つ）
+        self.sig_log = []            # 信号の乱れ [始まりのコマ, 終わりのコマ（続いていれば None）, 種類]。コマはこちらの番号
         self.agaps = []              # 取得側の数え方と合わなかった所 (こちらのサンプル番号, 差)
         self.sent_samples = None     # 取得側が数えた、ここまでのサンプル数
         self.mlock = threading.Lock()
@@ -3525,6 +3550,37 @@ class DirectFeed(LiveFeed):
     def take_blocks(self):
         with self.mlock:
             out, self.blocks = self.blocks, []
+        return out
+
+    def _signal(self, n, r):
+        """コマ n に付いてきた信号の状態を覚える。乱れが続いている間は、1つの区間にまとめる"""
+        kind = signal_kind(r)
+        if kind is None:                 # 状態なし・読めなかった：前の様子のまま（区間は切らない）
+            if r & 0x200:
+                self.sig_fail = True
+            return
+        self.sig_known = True
+        self.sig_now = kind
+        ev = self.sig_open
+        if kind:
+            if ev is None:
+                ev = self.sig_open = [n, None, kind]
+                if len(self.sig_log) < 5000:
+                    self.sig_log.append(ev)
+            elif kind > ev[2]:
+                ev[2] = kind
+        elif ev is not None:
+            ev[1] = n
+            self.sig_open = None
+
+    def signal_events(self, N, M):
+        """コマ N から M の手前までにかかる信号の乱れを、N からの番号で返す [(始まり, 終わりの次, 種類)]"""
+        out = []
+        for a, b, kind in list(self.sig_log):
+            b = M if b is None else min(b, M)
+            a = max(a, N)
+            if a < b:
+                out.append((a - N, b - N, kind))
         return out
 
     def _preview_loop(self):
@@ -3581,7 +3637,7 @@ class DirectFeed(LiveFeed):
             conn.settimeout(None)
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * self.FRAME)
             while True:
-                mark, idx, t, nbytes, errs, _usb, _r = struct.unpack(DIRECT_VHEAD, self._recv(conn, hsize))
+                mark, idx, t, nbytes, errs, _usb, sig = struct.unpack(DIRECT_VHEAD, self._recv(conn, hsize))
                 if mark != b"GVF1":
                     raise ValueError(f"映像の頭の印が違います（{bytes(mark)!r}）")
                 buf = self._recv(conn, self.FRAME)
@@ -3597,6 +3653,8 @@ class DirectFeed(LiveFeed):
                     self.bad += 1
                     if len(self.bad_log) < 5000:
                         self.bad_log.append(n)
+                if sig:
+                    self._signal(n, sig)
                 with self.mlock:
                     self.vmin = min(self.vmin, t - n * T)
                 self._deliver(buf)
@@ -4417,6 +4475,7 @@ class RecordWindow:
         self.v_direct = tk.BooleanVar(value=bool(saved.get("direct", False)))
         self.direct_script = saved.get("direct_script") if isinstance(saved.get("direct_script"), str) else ""
         self.direct_input = saved.get("direct_input") if isinstance(saved.get("direct_input"), str) else DIRECT_INPUT
+        self.direct_status = DIRECT_STATUS and saved.get("direct_status") is not False
         if isinstance(saved.get("folder"), str) and os.path.isdir(saved["folder"]):
             self.v_dir.set(saved["folder"])
         if saved.get("codec") in [c[0] for c in REC_CODECS]:
@@ -4814,7 +4873,10 @@ class RecordWindow:
                 notes.append(f"音声の数え方の食い違い {gaps} 回")
             if r["vmax"] >= 60:
                 notes.append(f"書き込み待ち 最大 {r['vmax']} コマ")
-            bad = bool(fills or bads or gaps or r["vmax"] >= 60)
+            sig = feed.signal_events(r["N"], r["M"] if r["M"] is not None else r["N"] + r["vsent"])
+            if sig:
+                notes.append(signal_summary(sig))
+            bad = bool(fills or bads or gaps or sig or r["vmax"] >= 60)
         else:
             dup, drop = num("dup_frames"), num("drop_frames")
             if drop:
@@ -5431,7 +5493,7 @@ class RecordWindow:
         os.close(fd)
         fd, log_path = tempfile.mkstemp(prefix="avs_maker_direct_", suffix=".log")
         logf = os.fdopen(fd, "wb")
-        cmd = build_direct_cmd(direct_python(), script, feed.vport, feed.aport, self.direct_input)
+        cmd = build_direct_cmd(direct_python(), script, feed.vport, feed.aport, self.direct_input, self.direct_status)
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logf,
                                     cwd=os.path.dirname(script) or None, creationflags=NOCONSOLE)
@@ -5851,6 +5913,7 @@ class RecordWindow:
             delay = 0
         data = {"audio_delay_ms": delay, "live": bool(self.v_live.get()), "folder": self.v_dir.get().strip(), "codec": self.v_codec.get(),
                 "direct": bool(self.v_direct.get()), "direct_script": self.direct_script, "direct_input": self.direct_input,
+                "direct_status": self.direct_status,
                 "auto_add": bool(self.v_auto_add.get()), "auto_end": bool(self.v_auto_end.get()), "last_tab": self.app.tab_name(),
                 "deck": self.v_deck.get().strip(), "saver": bool(self.v_saver.get())}
         try:
@@ -6002,6 +6065,9 @@ class RecordWindow:
                     f"乱れたコマ {feed.bad:,}\n音声の数え方の食い違い {len(feed.agaps)} 回 ／ 映像と音声の位置の差 "
                     + (f"{-off * 1000:+.1f} ミリ秒（音声が先なら ＋）" if off is not None else "（測っています…）")
                     + (f" ／ つないでからの変わり方 {ck.drift * 1000:+.1f} ミリ秒" if ck.count > 1 else ""))
+            if feed.sig_now:
+                text = ("※今、映像の信号が来ていません（デッキとケーブルを見てください）\n" if feed.sig_now == 2 else
+                        "※今、映像の同期が外れています\n") + text
             if not idle.get("ready") and not feed.vframes:
                 text = "取得プログラムの準備を待っています…"
             if self.live_note.cget("text") != text:
@@ -6465,6 +6531,8 @@ class RecordWindow:
                 (f"{job['stop_reason']}。\n" if job.get("stop_reason") else "")
                 + f"録画が終わりました（{fmt_dur(took)}）：{job['out']}\n"
                 + ("一覧に追加しました。" if added else "「録れた動画を一覧に追加」で、一覧に入れられます。")
+                + (f"\n※{signal_summary(job['direct_signal'])}がありました。「結果をコピー」で位置を見られます。"
+                   if job.get("direct_signal") else "")
                 + ("\n※プレビュー付きでは始まらなかったので、プレビューなしで録画しました。" if job["retried"] else "") if ok else
                 "録画できませんでした。「結果をコピー」を押して、内容を貼り付けてください。\n" + "\n".join(job["err"][-3:])))
         except tk.TclError:
@@ -6478,6 +6546,8 @@ class RecordWindow:
         bads = [n - N for n in feed.bad_log if N <= n < M]
         agaps = feed.agaps[job.get("agap0", 0):]
         job["direct_fills"], job["direct_bads"], job["direct_agaps"] = fills, bads, agaps
+        sig = feed.signal_events(N, M)
+        job["direct_signal"], job["direct_signal_known"] = sig, feed.sig_known
 
         def at(n):
             return fmt_clock(n / LiveFeed.FPS)
@@ -6520,6 +6590,18 @@ class RecordWindow:
                      + ("（" + "、".join(at(n) for n in fills[:24]) + ("…" if len(fills) > 24 else "") + "）" if fills else ""))
         lines.append(f"乱れた可能性のあるコマ（大きさが違う・USB のエラー）: {len(bads)} コマ"
                      + ("（" + "、".join(at(n) for n in bads[:24]) + ("…" if len(bads) > 24 else "") + "）" if bads else ""))
+        if not feed.sig_known:
+            lines.append("映像の信号の乱れ（信号なし・同期の外れ）: 見ていません（"
+                         + ("取得プログラムが、機器から状態を読めませんでした" if feed.sig_fail else
+                            "設定で切ってあります" if not self.direct_status else
+                            "取得プログラムが古いようです。gvusb2_serve.py を新しいものに置きかえると、見られます") + "）")
+        elif not sig:
+            lines.append("映像の信号の乱れ（信号なし・同期の外れ）: 0 回（0.2 秒おきに見ました）")
+        else:
+            lines.append(f"【注意】{signal_summary(sig)}。その間も、コマは途切れずに録れています（機器が代わりの絵を出します）。"
+                         "位置は 0.2 秒おきに見た目安: "
+                         + "、".join(f"{at(a)}〜{at(b)}（{SIG_NAMES[k]}・{(b - a) / LiveFeed.FPS:.1f} 秒）" for a, b, k in sig[:24])
+                         + ("…" if len(sig) > 24 else ""))
 
     def end_watch(self):
         """テープの終わりを見つける（目安）。1 秒に 1回、プレビューの絵と音量メーターを見るだけ。録画する中身には触らない"""
@@ -6646,6 +6728,9 @@ class RecordWindow:
                          "audio_packet_samples": None, "audio_packet_sizes": {}, "session_short_list": [], "session_packet_sizes": {},
                          "live_untouched": None, "direct_offset_known": bool(job.get("off_known")),
                          "direct_filled_frames": job.get("direct_fills", []), "direct_bad_frames": job.get("direct_bads", []),
+                         "direct_signal_watched": bool(job.get("direct_signal_known")),
+                         "direct_signal_events": [{"start_frame": a, "end_frame": b, "kind": SIG_NAMES[k]}
+                                                  for a, b, k in job.get("direct_signal", [])],
                          "direct_audio_count_mismatch": job.get("direct_agaps", []), "drivers": []})
         data.update(self.tape_note(job))
         try:
