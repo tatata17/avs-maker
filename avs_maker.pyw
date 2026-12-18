@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.30.0"
+APP_VERSION = "1.31.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -89,6 +89,7 @@ DEFAULTS = {
     "anime24": False,     # アニメを24pにする（QTGMC+SRestore）。区間なし＝全体／区間あり＝新しい区間の初期値
     "plug24": r"C:\avs_srestore",   # 24p化に使うプラグインのフォルダ（空ならなし）
     "av_sync": False,     # 映像を音声に合わせる（録画の記録を使って、コマを抜く・足す）。初期はオフ
+    "av_sync_mode": "コマを抜く・足す",   # 合わせ方。もう1つは「速さを合わせる（コマはそのまま）」（v1.31.0 から）
     "ccd": False,         # 色ノイズ除去（CCD）も初期はオフ
     "ccd_th": "30",       # VirtualDubのCCDの初期値と同じ
     "resize": True,
@@ -108,7 +109,7 @@ DEFAULTS = {
 # 動画ごとに別々に持つ設定（それ以外の ffmpeg の場所・保存先・画質などは全部の動画で共通）
 FILE_KEYS = ["source", "deint", "field", "anime24", "levels", "in_low", "gamma", "in_high",
              "out_low", "out_high", "tweak", "hue", "sat", "ccd", "ccd_th",
-             "resize", "width", "height", "color", "cast", "cast_by", "cast_gm", "av_sync"]
+             "resize", "width", "height", "color", "cast", "cast_by", "cast_gm", "av_sync", "av_sync_mode"]
 
 # 動画を追加したとき、色相・彩度が前の動画から引き継いだまま（この動画では決めていない）という印
 INHERIT_KEY = "tweak_inherited"
@@ -977,8 +978,8 @@ def sync_plan_from_curve(curve, fps, nframes=0):
     return sorted(plan)
 
 
-def load_sync_plan(path, nframes=0):
-    """動画の横の録画の記録から、調整の一覧を作る。戻り値：(一覧, fps, 使えない理由)。使えるときの理由は空文字"""
+def load_sync_curve(path, nframes=0):
+    """動画の横の録画の記録から、ずれの変わり方を読む。戻り値：(ずれの変わり方, fps, 使えない理由)。使えるときの理由は空文字"""
     fps = 30000 / 1001
     try:
         with open(os.path.splitext(path)[0] + SYNC_SUFFIX, encoding="utf-8") as f:
@@ -995,7 +996,79 @@ def load_sync_plan(path, nframes=0):
         fps = float(Fraction(str(data.get("fps") or "30000/1001")))
     except (ValueError, ZeroDivisionError):
         pass
+    return curve, fps, ""
+
+
+def load_sync_plan(path, nframes=0):
+    """動画の横の録画の記録から、調整の一覧を作る。戻り値：(一覧, fps, 使えない理由)。使えるときの理由は空文字"""
+    curve, fps, why = load_sync_curve(path, nframes)
+    if why:
+        return [], fps, why
     return sync_plan_from_curve(curve, fps, nframes), fps, ""
+
+
+# ---- 速さを合わせる（v1.31.0 から）：コマを抜かず・足さず、映像の「速さの表示」だけを、実際に測った値にする
+# 機器の中で、映像と音声は別々の時計で進む。1コマあたりの音声は、きっちり 1601.6 個ではない（実機で 1601.592 個）。
+# 映像を「毎秒 29.97003 コマ」ではなく、測った速さ（たとえば 29.97015）として扱えば、コマも音声も変えずに合う。
+SYNC_MODE_RATE = "速さを合わせる（コマはそのまま）"
+SYNC_MODES = ["コマを抜く・足す", SYNC_MODE_RATE]
+SYNC_RATE_MIN_SEC = 60.0      # これより短い録画では、速さを決めない（測った値が当てにならない）
+SYNC_RATE_RESID = 0.5         # 速さを合わせたあとに残るずれが、このコマ数を超える録画には使わない（ずれが一定の速さで増えていない）
+
+
+def sync_rate_from_curve(curve):
+    """ずれの変わり方 [(時刻, ずれの秒数)…] から、ずれが増える速さ（1 秒あたりの秒数）と、合わせたあとに残るずれの最大（秒）を出す。
+    戻り値：(速さ, 残るずれ, 録画の長さ)。点が足りなければ (0, 0, 0)"""
+    pts = []
+    for item in curve or []:
+        try:
+            pts.append((float(item[0]), float(item[1])))
+        except (TypeError, ValueError, IndexError):
+            continue
+    if len(pts) < 2:
+        return 0.0, 0.0, 0.0
+    n = len(pts)
+    mt, my = sum(t for t, _ in pts) / n, sum(y for _, y in pts) / n
+    var = sum((t - mt) ** 2 for t, _ in pts)
+    span = max(t for t, _ in pts) - min(t for t, _ in pts)
+    if var <= 0 or span <= 0:
+        return 0.0, 0.0, 0.0
+    rate = sum((t - mt) * (y - my) for t, y in pts) / var
+    return rate, max(abs(y - rate * t) for t, y in pts), span
+
+
+def load_sync_rate(path, nframes=0):
+    """動画の横の録画の記録から、映像の速さの直し方を決める。戻り値：(速さ, 残るずれの秒数, fps, 使えない理由)"""
+    curve, fps, why = load_sync_curve(path, nframes)
+    if why:
+        return 0.0, 0.0, fps, why
+    rate, resid, span = sync_rate_from_curve(curve)
+    if span < SYNC_RATE_MIN_SEC:
+        return 0.0, 0.0, fps, "録画が短いので、速さを決められません（1 分より長い録画で使えます）"
+    if resid * fps > SYNC_RATE_RESID:
+        return 0.0, resid, fps, (f"この録画は、ずれが一定の速さで増えていません（速さを合わせても、最大 {resid * 1000:.0f} ミリ秒 残ります）。"
+                                 "純正ドライバの録画に多い形です。「コマを抜く・足す」のほうを使ってください")
+    return rate, resid, fps, ""
+
+
+def sync_rate_num(rate, num=30000):
+    """速さの表示の分子（分母は 1001000）。AviSynth の中の式と同じ計算"""
+    return num * 1000 + int(math.floor(num * (rate * 1000) + 0.5))
+
+
+def sync_rate_expr(rate, clip=""):
+    """avs に入れる式：今の速さの表示を、(1 + rate) 倍にする。コマも音声も変えない"""
+    p = clip + "." if clip else ""
+    return (f"AssumeFPS({p}FrameRateNumerator() * 1000 + Round({p}FrameRateNumerator() * {rate * 1000:.6f}), "
+            f"{p}FrameRateDenominator() * 1000)")
+
+
+def sync_rate_summary(rate, resid, fps):
+    """速さの直し方を、人が読める1行にする"""
+    if not sync_rate_num(rate) - 30000000:
+        return "調整なし（ずれは、ほとんど増えていません）"
+    return (f"映像の速さの表示を 毎秒 {fps:.5f} → {fps * (1 + rate):.5f} コマにします"
+            f"（1 時間で {rate * 3600 * 1000:+.1f} ミリ秒ぶん）。コマも音声も変えません。合わせたあとに残るずれ：最大 {resid * 1000:.1f} ミリ秒")
 
 
 def sync_map(frame, plan):
@@ -1242,9 +1315,16 @@ def build_script(path, o, cuts=None, nframes=0):
         src = "AviSource" if os.path.splitext(path)[1].lower() == ".avi" else "LWLibavVideoSource"
 
     # 映像を音声に合わせる（オンで、録画の記録があるときだけ。無ければ sync は空で、avs は今までと1文字も変わらない）
-    sync, sync_fps = [], 30000 / 1001
+    sync, sync_fps, rate = [], 30000 / 1001, 0.0
     if o.get("av_sync"):
-        sync, sync_fps, _ = load_sync_plan(path, nframes)
+        if str(o.get("av_sync_mode", "")).startswith("速さ"):
+            # 速さを合わせる：コマを抜かず・足さず、速さの表示だけを直す（使えない録画では rate は 0 で、avs は今までと変わらない）
+            rate, _, _, why_rate = load_sync_rate(path, nframes)
+            if why_rate or sync_rate_num(rate) == 30000000:
+                rate = 0.0
+        else:
+            sync, sync_fps, _ = load_sync_plan(path, nframes)
+    rate_note = "# 映像を音声に合わせる（速さの表示だけを、録画の記録で測った値にする。コマも音声も変えない）"
 
     # SRestoreのあとに AssumeFPS で正確に 24000/1001 にそろえる（長い動画での音ズレ防止）
     qtgmc = ["QTGMC(Preset=\"Slower\", TR2=3)", "SRestore(frate=24000.0/1001)",
@@ -1256,13 +1336,17 @@ def build_script(path, o, cuts=None, nframes=0):
         # 24p化する区間は、SRestoreで24pにしたあと、59.94pに戻して（コマの複製）つなぐ。
         L += ["", "# アニメ部分：24pに間引いてから59.94に戻す",
               "function Anime24(clip c) {",
-              "    return c.SRestore(frate=24000.0/1001).AssumeFPS(24000, 1001)"
-              ".RequestLinear(rlim=100, clim=100).ChangeFPS(60000, 1001)",
+              ("    return c.AssumeFPS(60000, 1001)." if rate else "    return c.")
+              + "SRestore(frate=24000.0/1001).AssumeFPS(24000, 1001)"
+              ".RequestLinear(rlim=100, clim=100).ChangeFPS(60000, 1001)" + (".AssumeFPS(c)" if rate else ""),
               "}", "",
               f"src = {src}(srcfile).ConvertToYV12(interlaced=true).Assume{o['field']}()"]
         if sync:
             L += sync_lines(sync, sync_fps, "src = src.")[:-1]
-        L += ['bob = src.QTGMC(Preset="Slower", TR2=3)       # 2倍のコマ数（59.94p）になる',
+        L += ['bob = src.QTGMC(Preset="Slower", TR2=3)       # 2倍のコマ数（59.94p）になる']
+        if rate:
+            L += ["", rate_note, "# 区間を切る前に直す（音声を、正しい位置で切るため）", "bob = bob." + sync_rate_expr(rate, "bob")]
+        L += [
               "", "# 残す区間（カット編集）。コマ番号は、取り込んだままのコマ数の2倍で切る"
               + ("（音声に合わせて抜いた・足した分は、読みかえてある）" if sync else ""),
               ]
@@ -1290,7 +1374,13 @@ def build_script(path, o, cuts=None, nframes=0):
                 L.append("")
         else:
             expr = cut_expression(cuts, nframes)
-            if expr:   # 取り込んだままのフレーム番号で切る（インターレース解除の前）
+            if expr and rate:
+                # 区間を切るときだけ、先に速さを直す（音声を、正しい位置で切るため）。切ったあとは元の表示に戻して、
+                # フィルターには今までと同じ速さで渡す。最後にもう一度、測った速さにする
+                L += ["", rate_note, "sync_n = FrameRateNumerator()", "sync_d = FrameRateDenominator()", sync_rate_expr(rate),
+                      "", "# 残す区間（カット編集）", expr, "",
+                      "AssumeFPS(sync_n, sync_d)      # フィルターには、いつもの速さで渡す（最後に、測った速さに直す）", ""]
+            elif expr:   # 取り込んだままのフレーム番号で切る（インターレース解除の前）
                 L += ["", "# 残す区間（カット編集）", expr, ""]
         if all24:
             L += ["# アニメを24pにする（QTGMC + SRestore）", "ConvertToYV12(interlaced=true)",
@@ -1380,6 +1470,9 @@ def build_script(path, o, cuts=None, nframes=0):
               f'LoadVirtualDubPlugin("{ccd_vdf_path()}", "CCD", 1)',
               f"CCD({th}, 1)",
               f'ConvertToYV12(matrix="{matrix}"{il})']
+
+    if rate and not mixed:      # 区間ごとに 24p化を切り替えるとき（mixed）は、区間を切る前に直してある
+        L += ["", rate_note, sync_rate_expr(rate)]
 
     return "\n".join(L) + "\n"
 
@@ -8496,7 +8589,16 @@ class App:
         r += 1
         self.c_sync = ttk.Checkbutton(f2, text="映像を音声に合わせる（試験）", variable=v["av_sync"])
         self.c_sync.grid(row=r, column=0, sticky="w", padx=8, pady=4)
-        self.sync_note = ttk.Label(f2, text="", foreground="#666", wraplength=390, justify="left")
+        self.c_sync_mode = ttk.Combobox(f2, textvariable=v["av_sync_mode"], values=SYNC_MODES, state="readonly", width=30)
+        self.c_sync_mode.grid(row=r, column=1, columnspan=2, sticky="w")
+        ToolTip(self.c_sync_mode, "合わせ方を選びます。どちらも、音声は変えません。録ったファイルも変えません。\n"
+                                  "・コマを抜く・足す：ずれが 4 分の 3 コマを超えた所で、映像を 1 コマ抜きます（足します）。\n"
+                                  "　できあがりの速さの表示は、ふつうの値（29.97 など）のままです\n"
+                                  "・速さを合わせる：コマは 1 つも抜かず・足さず、映像の速さの表示を、録画のときに測った値にします\n"
+                                  "　（たとえば 毎秒 29.97003 → 29.97015 コマ）。ずれが一定の速さで増える録画\n"
+                                  "　（「ドライバを通さずに録る」の録画）に向いています。できあがりの速さの表示が、半端な値になります")
+        r += 1
+        self.sync_note = ttk.Label(f2, text="", foreground="#666", wraplength=560, justify="left")
         self.sync_note.grid(row=r, column=1, columnspan=2, sticky="w")
         ToolTip(self.c_sync, "「録画」で録った動画用です。録画ファイルの横にある録画の記録（.録画の記録.json）を使って、\n"
                              "映像と音声が少しずつずれていく分を、映像のコマを抜く・足すことで合わせます。\n"
@@ -9378,12 +9480,21 @@ class App:
             self.sync_note.config(text="")
             return
         info = self.finfo.get(path)
-        plan, fps, why = load_sync_plan(path, info["nframes"] if info else 0)
         on = bool(self.vars["av_sync"].get())
+        try:
+            self.c_sync_mode.config(state="readonly" if on else "disabled")
+        except (tk.TclError, AttributeError):
+            pass
+        if str(self.vars["av_sync_mode"].get()).startswith("速さ"):
+            rate, resid, fps, why = load_sync_rate(path, info["nframes"] if info else 0)
+            head = sync_rate_summary(rate, resid, fps)
+        else:
+            plan, fps, why = load_sync_plan(path, info["nframes"] if info else 0)
+            head = sync_summary(plan, fps)
         if why:
             text = why + ("（チェックを入れても、何もしません）" if on else "")
         else:
-            text = ("この動画では：" if on else "入れると：") + sync_summary(plan, fps)
+            text = ("この動画では：" if on else "入れると：") + head
         self.sync_note.config(text=text, foreground=WARN_COLOR if (on and why) else "#666")
 
     def selected_path(self):
