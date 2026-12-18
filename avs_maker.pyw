@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.28.2"
+APP_VERSION = "1.29.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2979,6 +2979,26 @@ REC_RTBUF = "1024M"          # ffmpeg が機器から受け取ったコマをた
 REC_PV_W, REC_PV_H = 480, 360    # プレビューの大きさ（4:3）。純正ドライバのとき、ffmpeg から受け取る絵の大きさ
 REC_SHOW_W, REC_SHOW_H = 640, 480  # 画面に出す絵の、もとの大きさ（窓の大きさに合わせて、伸び縮みさせて出す）
 REC_SHOW_MAX_W = 960               # プレビューを広げる上限（幅）。これより大きい窓でも、絵はここまで
+# テープの終わりを見つける（目安）：録画を始めて END_AFTER 秒より後で、「黒い画面か単色の画面」と「小さい音」が END_HOLD 秒続いたら
+END_AFTER, END_HOLD = 300, 180
+END_BLACK = 19            # プレビューの絵（0〜255 に広げたあと）での明るさ。元の値（16〜235）で 約 32 にあたる
+END_FRAC = 0.90           # 画面のこの割合より多くが、黒い（か、同じ色）
+END_FLAT = 16             # 単色の画面：画面のまん中の色から、この幅の中
+END_QUIET = 10 ** (-40 / 20)   # これより大きい音がしたら、終わりとは見ない（−40 dB）
+
+
+def blank_kind(rgb, dim):
+    """プレビューの 1コマが、黒い画面か単色の画面（デッキや安定装置が出す青い画面など）なら、その名前を返す。違えば None"""
+    a = np.frombuffer(rgb, dtype=np.uint8).reshape(dim[1], dim[0], 3)[4:-4:4, 4:-4:4].astype(np.int16)
+    luma = a[..., 0] * 0.299 + a[..., 1] * 0.587 + a[..., 2] * 0.114
+    if float((luma < END_BLACK).mean()) >= END_FRAC:
+        return "黒い画面"
+    med = np.median(a.reshape(-1, 3), axis=0)
+    if float((np.abs(a - med).max(axis=2) <= END_FLAT).mean()) >= END_FRAC:
+        return "単色の画面"
+    return None
+
+
 SAVER_COLORS = ("#ff5a4d", "#ffb02e", "#f7e04a", "#5fd35f", "#4dc3ff", "#b08cff", "#ff7ad1")   # 跳ね返る文字の色
 REC_SIDE_W = 480                   # 録画タブの右の列（録り方・設定）の幅
 REC_METER_RATE = 48000           # 音量メーターと、音を出すために送ってもらう音声の周波数（2ch・16bit）
@@ -4129,6 +4149,7 @@ class RecordWindow:
         self.phase, self.phase_time, self.full_time = None, 0.0, 0.0
         self.mstat = {"job": object()}   # 録画中にメーターで見た音声のまとめ（記録に残す。目安）
         self.saver, self.saver_imgs = None, {}
+        self.loud_time, self.endw_time = 0.0, 0.0
         self.level_time = 0.0
         self.tkimg = None
         self.v_sound_on = True
@@ -4275,6 +4296,7 @@ class RecordWindow:
                               "やるのは、頭の無音の長さを変えることだけです（音声そのものは変えません）。\n"
                               f"−{REC_DELAY_MAX}〜{REC_DELAY_MAX} の範囲で指定できます。プレビューの音には関係しません。")
         self.v_auto_add = tk.BooleanVar(value=bool(saved.get("auto_add", False)))
+        self.v_auto_end = tk.BooleanVar(value=bool(saved.get("auto_end", False)))
         self.c_auto_add = ttk.Checkbutton(f, text="録り終わったら、メインの一覧に追加する", variable=self.v_auto_add)
         self.c_auto_add.grid(row=8, column=1, sticky="w", pady=3)
         ttk.Label(f, text="デッキ").grid(row=9, column=0, sticky="w", padx=8, pady=3)
@@ -4415,6 +4437,16 @@ class RecordWindow:
         ttk.Label(lrow, text="分（0 なら、止めるまで録り続けます）").pack(side="left", padx=6)
         ToolTip(self.s_limit, "分数を入れておくと、その長さで自動で止まります（テープの長さが分かっているときに）。\n"
                               "0 なら、「■ 止める」を押すまで録り続けます。アプリを起動するたびに 0 に戻ります。")
+        erow = ttk.Frame(f2)
+        erow.pack(fill="x", padx=8, pady=(0, 6))
+        self.c_auto_end = ttk.Checkbutton(erow, text="テープが終わったら、自動で止める（黒い画面と小さい音が 3 分）", variable=self.v_auto_end)
+        self.c_auto_end.pack(side="left")
+        ToolTip(self.c_auto_end, "録画を始めて 5 分より後で、「画面の 9 割以上が黒い（か、青などの単色）」と「音が小さい（−40 dB 未満）」が\n"
+                                 "3 分続いたら、テープの終わりと見ます（目安です）。\n"
+                                 "・チェックなし：知らせるだけで、録画は続けます\n"
+                                 "・チェックあり：ファイルをきちんと閉じて止めます\n"
+                                 "どちらでも、ファイルは切りません。終わりの候補の位置（黒い画面が始まった所）を、録画の記録に残します。\n"
+                                 "プレビューと音量メーターが出ているときだけ働きます。")
         self.stat = ttk.Label(f2, text="", justify="left", font=("Consolas", 11) if os.name == "nt" else None)
         self.stat.pack(anchor="w", padx=10)
         self.health = ttk.Label(f2, text="", wraplength=620, justify="left")
@@ -4855,6 +4887,8 @@ class RecordWindow:
         right = max(abs(x) for x in a[1::8]) / 32768.0
         self.level = [max(left, self.level[0] * decay), max(right, self.level[1] * decay)]
         self.level_time = now
+        if max(left, right) >= END_QUIET:                   # テープの終わりを見つけるため：最後に音がした時刻
+            self.loud_time = now
         for i, v in enumerate((left, right)):               # ピークの印：2 秒そのまま残す
             if v >= self.hold[i][0] or now - self.hold[i][1] > 2.0:
                 self.hold[i] = [v, now]
@@ -5614,7 +5648,7 @@ class RecordWindow:
             delay = 0
         data = {"audio_delay_ms": delay, "live": bool(self.v_live.get()), "folder": self.v_dir.get().strip(), "codec": self.v_codec.get(),
                 "direct": bool(self.v_direct.get()), "direct_script": self.direct_script, "direct_input": self.direct_input,
-                "auto_add": bool(self.v_auto_add.get()), "last_tab": self.app.tab_name(),
+                "auto_add": bool(self.v_auto_add.get()), "auto_end": bool(self.v_auto_end.get()), "last_tab": self.app.tab_name(),
                 "deck": self.v_deck.get().strip(), "saver": bool(self.v_saver.get())}
         try:
             with open(REC_SETTINGS_FILE, "w", encoding="utf-8") as f:
@@ -5895,6 +5929,10 @@ class RecordWindow:
                      + (f" ／ 空き {free / 1024 ** 3:,.1f} GB {left}" if free is not None else "")]
         try:
             text, bad = self.health_text(job)
+            ew = job.get("endw")
+            if ew and ew["found"] is not None and not job["stopping"]:
+                text += (f"\nテープが終わったようです：{fmt_clock(ew['found'])} ごろから、{ew['kind']}と小さい音が続いています（目安）。"
+                         "よければ「■ 止める」を押してください。")
             self.stat.config(text="\n".join(lines))
             self.health.config(text=text, foreground="#b00020" if bad else "#2e7d32")
         except tk.TclError:
@@ -5996,6 +6034,7 @@ class RecordWindow:
                     self.read_progress(self.idle)
                     self.read_log(self.idle)
                 self.show_live_note()
+                self.end_watch()
                 note = getattr(self, "sound_note", "")
                 if note and (self.job or self.idle) and note not in self.pv_note.cget("text"):
                     self.pv_note.config(text=(self.pv_note.cget("text") + "\n" + note).strip())
@@ -6106,6 +6145,9 @@ class RecordWindow:
                              + f" ／ ほぼ最大に届いた回数 {tn['meter_full_scale_hits']}"
                              + ("" if tn["meter_phase_mean"] is None else f" ／ 位相の平均 {tn['meter_phase_mean']:+.2f}"
                                 f"（マイナスだった割合 {tn['meter_phase_negative_ratio'] * 100:.1f}%）"))
+            if tn["end_candidate_seconds"] is not None:
+                lines.append(f"終わりの候補: {fmt_clock(tn['end_candidate_seconds'])} ごろ（ここから、{tn['end_candidate_kind']}と小さい音が続いていました。"
+                             "目安です。ファイルは切っていません）")
             fp = find_tool("ffprobe", self.app.vars["ffmpeg"].get()) or self.app.tool("ffprobe")
             if fp:
                 info = probe_recording(fp, job["out"])
@@ -6276,6 +6318,40 @@ class RecordWindow:
         lines.append(f"乱れた可能性のあるコマ（大きさが違う・USB のエラー）: {len(bads)} コマ"
                      + ("（" + "、".join(at(n) for n in bads[:24]) + ("…" if len(bads) > 24 else "") + "）" if bads else ""))
 
+    def end_watch(self):
+        """テープの終わりを見つける（目安）。1 秒に 1回、プレビューの絵と音量メーターを見るだけ。録画する中身には触らない"""
+        job, now = self.job, time.time()
+        if not job or job["stopping"] or not HAS_IMG or now - self.endw_time < 1.0:
+            return
+        self.endw_time = now
+        ew = job.setdefault("endw", {"since": None, "miss": 0, "found": None, "kind": "", "auto": False})
+        frame, dim, kind = self.pv_frame, self.pv_dim, None
+        if frame is not None and now - self.pv_time < 3 and now - self.level_time < 3 and now - self.loud_time > 1.0:
+            if len(frame) != dim[0] * dim[1] * 3:
+                dim = (REC_PV_W, REC_PV_H) if len(frame) == REC_PV_W * REC_PV_H * 3 else (REC_SHOW_W, REC_SHOW_H)
+            if len(frame) == dim[0] * dim[1] * 3:
+                kind = blank_kind(frame, dim)
+        if kind:
+            if ew["since"] is None:
+                ew["since"], ew["kind"] = now, kind
+            ew["miss"] = 0
+        else:
+            ew["miss"] += 1
+            if ew["miss"] >= 5:                             # 5 秒続けて外れたら、数え直す（1コマだけの乱れでは数え直さない）
+                ew["since"] = ew["found"] = None
+        if ew["since"] and not ew["miss"] and ew["found"] is None and now - job["t0"] >= END_AFTER and now - ew["since"] >= END_HOLD:
+            ew["found"] = max(0.0, ew["since"] - job["t0"])
+            if self.v_auto_end.get():
+                ew["auto"] = True
+                job["stop_reason"] = (f"{ew['kind']}と小さい音が {END_HOLD // 60} 分続いたので、テープの終わりと見て止めました"
+                                      f"（終わりの候補 {fmt_clock(ew['found'])}）")
+                self.stop()
+            else:
+                try:
+                    self.win.bell()
+                except tk.TclError:
+                    pass
+
     def tape_note(self, job):
         """テープごとの記録に足す分：テープの名前・デッキ・メモと、メーターで見た音声のまとめ（目安）"""
         st = next((x for x in (self.mstat, getattr(self, "mstat_last", {})) if x.get("job") is job), {})
@@ -6283,11 +6359,15 @@ class RecordWindow:
         def db(v):
             return round(20 * math.log10(v), 1) if v and v > 1e-5 else None
         peak = st.get("peak", [0.0, 0.0])
+        ew = job.get("endw") or {}
         return {"tape_name": self.v_name.get().strip(), "deck": self.v_deck.get().strip(), "memo": self.v_memo.get().strip(),
                 "input": (self.v_dinput.get() if job.get("direct") else job.get("pin")),
                 "meter_peak_db": [db(peak[0]), db(peak[1])], "meter_full_scale_hits": st.get("full", 0),
                 "meter_phase_mean": round(st["csum"] / st["cn"], 3) if st.get("cn") else None,
-                "meter_phase_negative_ratio": round(st["anti"] / st["cn"], 4) if st.get("cn") else None}
+                "meter_phase_negative_ratio": round(st["anti"] / st["cn"], 4) if st.get("cn") else None,
+                "end_candidate_seconds": round(ew["found"], 1) if ew.get("found") is not None else None,
+                "end_candidate_kind": ew.get("kind", "") if ew.get("found") is not None else "",
+                "end_auto_stopped": bool(ew.get("auto"))}
 
     def append_tape_list(self, job, data):
         """保存するフォルダの「録画の一覧.csv」に、1行足す（表計算ソフトで開ける。無ければ作る）"""
