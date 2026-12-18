@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.29.0"
+APP_VERSION = "1.30.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3907,6 +3907,100 @@ def probe_recording(ffprobe, path):
     return out
 
 
+# ---- 録れた映像の乱れを探す（v1.30.0 から。見るだけ。目安） ----
+# 1本の横の筋：その行だけが、同じフィールドの上下の行・となりの行（もう片方のフィールド）・前後のコマのどれとも違う所が、横に続く
+STREAK_TH = 28           # 明るさの差（元の値で）
+STREAK_RUN = 14          # 横に続く画素の数
+STREAK_TOP, STREAK_BOT = 6, 14   # 上と下の端は見ない（下はヘッドの切り替えのノイズが入る）
+STREAK_FPS = 30000 / 1001
+STREAK_BIG = 10          # 1コマに筋のある行がこれ以上なら「大きな乱れ」（実機の録画で、絵の中の光や線は 6 行まで・乱れは 11 行以上だった）
+
+
+def streak_rows(P, F, N):
+    """前・今・次の 3コマ（720x480 の明るさ）から、今のコマで筋になっている行の番号を返す"""
+    H = F.shape[0]
+    G = F.astype(np.int16)
+    rows = []
+
+    def both(a, b):                # 両方に対して同じ向きにずれている分だけ
+        return np.where((a > 0) == (b > 0), np.minimum(np.abs(a), np.abs(b)), 0)
+    for par in (0, 1):
+        f, pp, nn = G[par::2], P[par::2].astype(np.int16), N[par::2].astype(np.int16)
+        c = f[1:-1]
+        y = np.arange(1, f.shape[0] - 1) * 2 + par
+        yc = np.clip(y, 1, H - 2)
+        hit = ((both(c - f[:-2], c - f[2:]) > STREAK_TH) & (both(c - pp[1:-1], c - nn[1:-1]) > STREAK_TH)
+               & (both(G[yc] - G[yc - 1], G[yc] - G[yc + 1]) > STREAK_TH)).astype(np.int16)
+        cs = np.cumsum(hit, axis=1)
+        run = ((cs[:, STREAK_RUN:] - cs[:, :-STREAK_RUN]) >= STREAK_RUN).any(axis=1)
+        rows += [int(v) for v in y[run] if STREAK_TOP <= v < H - STREAK_BOT]
+    return sorted(rows)
+
+
+def scan_streaks(ffmpeg, path, prog=None):
+    """動画を頭から終わりまで読んで、筋のあるコマを集める。動画は変えない。
+    戻り値: {"frames", "big": [[始めのコマ, 終わりのコマ, 行のいちばん多い数], …], "small": [[コマ, [行…]], …]}"""
+    W, H = 720, 480
+    proc = subprocess.Popen([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", path, "-an",
+                             "-vf", f"extractplanes=y,crop={W}:{H}:0:0", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NOCONSOLE)
+    buf, i, big, small = [], 0, [], []
+    try:
+        while True:
+            b = proc.stdout.read(W * H)
+            if len(b) < W * H:
+                break
+            buf.append(np.frombuffer(b, dtype=np.uint8).reshape(H, W))
+            if len(buf) == 3:
+                rows, n = streak_rows(*buf), i - 1               # 見ているのは、まん中のコマ
+                if len(rows) >= STREAK_BIG:
+                    if big and n - big[-1][1] <= 30:            # 1 秒以内に続くものは、ひとまとめ
+                        big[-1][1], big[-1][2] = n, max(big[-1][2], len(rows))
+                    else:
+                        big.append([n, n, len(rows)])
+                elif rows:
+                    small.append([n, rows])
+                buf.pop(0)
+            i += 1
+            if prog is not None:
+                prog["done"] = i
+                if prog.get("stop"):
+                    break
+    finally:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        err = proc.stderr.read().decode("utf-8", errors="replace")
+        proc.wait()
+    if i < 3:
+        raise RuntimeError(err.strip()[-300:] or "映像を読めませんでした（720x480 の録画だけ調べられます）")
+    return {"frames": i, "big": big, "small": small}
+
+
+def streak_report(path, res, fps=STREAK_FPS):
+    """調べた結果を、文にする"""
+    def at(n):
+        return f"{fmt_clock(n / fps)}（コマ {n:,}）"
+    lines = [f"avs-maker v{APP_VERSION} ／ 映像の乱れを調べた結果（目安）", f"ファイル: {path}",
+             f"調べたコマ: {res['frames']:,}（{fmt_clock(res['frames'] / fps)}）", ""]
+    big, small = res["big"], res["small"]
+    lines.append(f"■ 大きな乱れ（1コマに、横の筋が {STREAK_BIG} 行以上）: {len(big)} か所")
+    for a, b, k in big[:200]:
+        lines.append(f"  {at(a)}" + (f" 〜 {at(b)}" if b > a else "") + f"　筋 最大 {k} 行")
+    if len(big) > 200:
+        lines.append(f"  …ほか {len(big) - 200} か所（記録の .json に全部あります）")
+    lines += ["", f"■ 細い筋の候補（1コマに 1〜{STREAK_BIG - 1} 行）: {len(small)} コマ",
+              "  ※ アニメの光・キラキラ・細い横線・速い動きでも出ます（実機の録画で確かめたら、ほとんどが絵の側のものでした）。",
+              "     ドロップアウトかどうかは、その場面を目で見て確かめてください。"]
+    for n, rows in small[:40]:
+        lines.append(f"  {at(n)}　行 {', '.join(str(r) for r in rows[:6])}" + (" …" if len(rows) > 6 else ""))
+    if len(small) > 40:
+        lines.append(f"  …ほか {len(small) - 40} コマ（記録の .json に全部あります）")
+    lines += ["", "見ているのは明るさだけです。色だけの乱れ・画面全体のゆがみ・音の乱れは見つけられません。動画は変えていません。"]
+    return "\n".join(lines) + "\n"
+
+
 # ---- 外で取り込んだファイルをまとめる（v1.19.0 から。ドライバを通さない取り込みの .avi・.wav・.json を、1つの AVI にする） ----
 IMPORT_RATE = 48000
 IMPORT_SPF = IMPORT_RATE * 1001 / 30000      # 1コマあたりのサンプル数（1601.6）
@@ -4371,6 +4465,15 @@ class RecordWindow:
         ToolTip(self.b_wav, "録画した動画から、音声だけを .wav に取り出します（値はそのまま。動画は変えません）。\n"
                             "音のプツッという雑音が、録れたファイルに入っているのか、聞くときだけのものかを調べるのに使います。\n"
                             "動画と同じフォルダに「(名前).音声.wav」ができます。")
+        m4 = ttk.Frame(self.more_common)
+        m4.pack(fill="x", pady=(4, 0))
+        self.b_streak = ttk.Button(m4, text="映像の乱れを調べる…", command=self.find_streaks)
+        self.b_streak.pack(side="left")
+        ToolTip(self.b_streak, "録画した動画を頭から終わりまで読んで、横に走る筋（ドロップアウト・ノイズの帯）のある所を探します（目安）。\n"
+                               "・大きな乱れ（テープの頭・トラッキングのずれ・ノイズの帯）は、わりあい当てになります\n"
+                               "・細い筋は、アニメの光や細い線でも出るので、候補として並べるだけです\n"
+                               "動画は変えません。結果は「結果をコピー」と、動画の横の「(名前).乱れの記録.json」に残します。\n"
+                               "1時間の録画で 10 分ほどかかります（もう一度押すと、途中でやめます）。")
         self.b_import = ttk.Button(m3, text="外で取り込んだファイルをまとめる…", command=self.import_capture)
         self.b_import.pack(side="left", padx=6)
         ToolTip(self.b_import, "取得プログラムを単体で動かして作った .avi（映像）・.wav（音声）・.json（記録）を、\n"
@@ -6485,6 +6588,86 @@ class RecordWindow:
             except (tk.TclError, OSError):
                 pass
         self.app.run_in_background(work, done, lambda e: self.msg.config(foreground="#b00020", text=f"音声を取り出せませんでした：{e}"))
+
+    def find_streaks(self):
+        """録画した動画から、横に走る筋（乱れ）のある所を探す。見るだけ（動画は変えない）"""
+        job = getattr(self, "streak_job", None)
+        if job:                                             # 動いている途中でもう一度押した：やめる
+            job["stop"] = True
+            return
+        if not HAS_IMG:
+            messagebox.showinfo(APP_TITLE, "この機能には、Pillow と numpy が要ります。", parent=self.win)
+            return
+        ff = self.app.tool("ffmpeg")
+        if not ff:
+            return
+        start = self.last_file if (self.last_file and os.path.isfile(self.last_file)) else None
+        path = filedialog.askopenfilename(parent=self.win, title="乱れを調べる動画を選ぶ",
+                                          initialdir=os.path.dirname(start) if start else self.v_dir.get(),
+                                          initialfile=os.path.basename(start) if start else "",
+                                          filetypes=[("録画した動画", "*.avi"), ("すべて", "*.*")])
+        if not path:
+            return
+        info = probe_video(find_tool("ffprobe", self.app.vars["ffmpeg"].get()), path)
+        prog = self.streak_job = {"done": 0, "total": info["nframes"] if info else 0, "stop": False, "t0": time.time()}
+        self.b_streak.config(text="調べるのをやめる")
+
+        def tick():
+            if getattr(self, "streak_job", None) is not prog:
+                return
+            try:
+                pct = f"{prog['done'] * 100 // prog['total']}%・" if prog["total"] else ""
+                self.msg.config(foreground="", text=f"映像の乱れを調べています…（{pct}{prog['done']:,} コマ）　録画しながらでも動きますが、録画中は避けるのが安全です。")
+                self.win.after(500, tick)
+            except tk.TclError:
+                pass
+
+        def work():
+            res = scan_streaks(ff, path, prog)
+            res["stopped"] = bool(prog["stop"])
+            if not res["stopped"]:
+                try:
+                    with open(os.path.splitext(path)[0] + ".乱れの記録.json", "w", encoding="utf-8") as f:
+                        json.dump({"app_version": APP_VERSION, "file": os.path.basename(path), "frames": res["frames"],
+                                   "threshold": {"diff": STREAK_TH, "run": STREAK_RUN, "big_rows": STREAK_BIG},
+                                   "big": res["big"], "small": res["small"][:20000]}, f, ensure_ascii=False)
+                except OSError:
+                    pass
+            return res
+
+        def end():
+            self.streak_job = None
+            try:
+                self.b_streak.config(text="映像の乱れを調べる…")
+            except tk.TclError:
+                pass
+
+        def done(res):
+            end()
+            try:
+                if res["stopped"]:
+                    self.msg.config(foreground="", text=f"調べるのをやめました（{res['frames']:,} コマまで）。")
+                    return
+                if not self.job:
+                    self.report = streak_report(path, res)
+                    self.b_copy.config(state="normal")
+                self.msg.config(foreground="", text=(
+                    f"調べ終わりました（{time.time() - prog['t0']:.0f} 秒）：大きな乱れ {len(res['big'])} か所"
+                    + ("（" + "、".join(fmt_clock(a / STREAK_FPS) for a, _, _ in res["big"][:6]) + (" …" if len(res["big"]) > 6 else "") + "）"
+                       if res["big"] else "")
+                    + f" ／ 細い筋の候補 {len(res['small'])} コマ（絵の中の光や線でも出ます）。"
+                    + ("「結果をコピー」で、位置の一覧を見られます。" if not self.job else "一覧は、動画の横の「.乱れの記録.json」にあります。")))
+            except tk.TclError:
+                pass
+
+        def fail(e):
+            end()
+            try:
+                self.msg.config(foreground="#b00020", text=f"乱れを調べられませんでした：{e}")
+            except tk.TclError:
+                pass
+        tick()
+        self.app.run_in_background(work, done, fail)
 
     def import_capture(self):
         """外で取り込んだ .avi・.wav・.json を、1つの AVI にまとめる（映像はそのまま写す。音声は値を変えない）"""
