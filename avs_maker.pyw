@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.39.0"
+APP_VERSION = "1.40.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -99,6 +99,7 @@ DEFAULTS = {
     "out_mode": "same",   # same = 動画と同じ場所 / folder = 指定フォルダ
     "out_dir": "",
     "cq": "20",           # エンコードの画質（小さいほど高画質）
+    "encoder": "自動（使えるものを選ぶ）",   # 映像の圧縮に使うもの（v1.40.0 から。NVIDIA のときのコマンドは今までと同じ）
     "cut_disp": "both",   # 残す区間の表示（time = 時間 / frame = フレーム番号 / both = 両方）
     "show_enc": False,    # ③④（保存先・エンコード）の欄を開いておくか（ffmpeg が見つからないときは自動で開く）
     # ffmpegの場所の初期値（初回起動時だけ使う。変えると、次からは変えた場所が使われる）
@@ -2404,6 +2405,65 @@ def encoder_supports(ffmpeg, encoder, word):
         return None
 
 
+# ---------- 映像の圧縮に使うもの（エンコーダー）。v1.40.0 から。m2ts エンコーダーと同じ考え方
+# NVIDIA（hevc_nvenc）のときのコマンドは、v1.39.0 までと 1文字も変えない。
+# ほかの 3つは、こちらでは実機で確かめられていない（CPU だけ、Linux の ffmpeg で動かして確かめた）。
+ENCODERS = [("auto", "自動（使えるものを選ぶ）"), ("nvenc", "NVIDIA（hevc_nvenc）"), ("qsv", "Intel（hevc_qsv）"),
+            ("amf", "AMD（hevc_amf）"), ("x265", "CPU（libx265・遅い）")]
+ENCODER_ORDER = ("nvenc", "qsv", "amf", "x265")
+ENCODER_LABEL = dict(ENCODERS)
+_enc_cache = {}       # (ffmpeg の場所, 名前) → 使えるか
+
+
+def encoder_key(label):
+    """設定欄の文字 → 名前（分からなければ 自動）"""
+    for k, lab in ENCODERS:
+        if label == lab or label == k:
+            return k
+    return "auto"
+
+
+def encoder_video_args(enc, cq):
+    """NVIDIA 以外で使う、映像の指定（10bit の HEVC）。画質の数字（CQ）は、そのまま目安として渡す"""
+    tail = ["-profile:v", "main10", "-tag:v", "hvc1"]
+    if enc == "qsv":
+        return ["-c:v", "hevc_qsv", "-preset", "veryslow", "-global_quality", str(max(1, cq)), "-pix_fmt", "p010le"] + tail
+    if enc == "amf":
+        return ["-c:v", "hevc_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", str(cq), "-qp_p", str(cq),
+                "-pix_fmt", "p010le"] + tail
+    return ["-c:v", "libx265", "-preset", "medium", "-crf", str(cq), "-x265-params", "log-level=error",
+            "-pix_fmt", "yuv420p10le"] + tail
+
+
+def encoder_works(ffmpeg, enc, timeout=30.0):
+    """そのエンコーダーで、ごく短い映像を実際にエンコードしてみて、使えるかを調べる（結果は覚えておく）"""
+    key = (ffmpeg, enc)
+    if key not in _enc_cache:
+        o = dict(DEFAULTS, color=False, _encoder=enc)
+        cmd = build_ffmpeg_cmd(ffmpeg, "x.avs", "-", o)
+        i = cmd.index("x.avs")
+        cmd = cmd[:i - 1] + ["-f", "lavfi", "-i", "color=c=black:s=720x480:r=30000/1001:d=0.5"] + cmd[i + 1:]
+        a = cmd.index("-c:a")
+        cmd = [c for c in cmd[:a] if c not in ("-progress", "pipe:1")] + ["-frames:v", "5", "-an", "-f", "null", "-"]
+        try:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=timeout, creationflags=NOCONSOLE)
+            _enc_cache[key] = r.returncode == 0
+        except Exception:
+            _enc_cache[key] = False
+    return _enc_cache[key]
+
+
+def pick_encoder(ffmpeg, choice):
+    """設定（自動か、名前）から、実際に使うものを決める。戻り値は (名前, 使えると確かめられたか)"""
+    if choice in ENCODER_ORDER:
+        return choice, encoder_works(ffmpeg, choice)
+    for enc in ENCODER_ORDER:          # 自動：上から順に、使えるものを探す（NVIDIA が使えれば、今までと同じ）
+        if encoder_works(ffmpeg, enc):
+            return enc, True
+    return "nvenc", False
+
+
 # ffmpeg に「入力はすでに BT.709（放送レンジ）」と伝える指定（映像の中身は変えず、印だけを付けるフィルタ）
 FFMPEG_ALREADY_BT709 = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
 
@@ -2413,6 +2473,8 @@ def build_ffmpeg_cmd(ffmpeg, avs, out_mp4, o, video_args=None):
     cq = int(_num(o["cq"], "画質(CQ)", True))
     if not 0 <= cq <= 51:
         raise ValueError("「画質(CQ)」は 0 〜 51 の間で入れてください")
+    if video_args is None and o.get("_encoder", "nvenc") != "nvenc":
+        video_args = encoder_video_args(o["_encoder"], cq)       # NVIDIA 以外（v1.40.0 から）
     if video_args is None:
         # 古いffmpegは uhq 非対応なので、そのときは一段下の hq で代わりにする
         tune = ["-tune", "uhq" if o.get("uhq", True) else "hq"]
@@ -9701,7 +9763,23 @@ class App:
         self.e_cq = make_spin(row, v["cq"], 1, 0, 51, 0, width=5)
         self.e_cq.pack(side="left", padx=(4, 0))
         ttk.Label(row, text="（小さいほど高画質・ファイルが大きい）", foreground=ui_color("muted")).pack(side="left", padx=6)
-        ttk.Label(f_enc, text="HEVC（NVENC）p7 / Main10 / BT.709 / 音声はFLAC（圧縮レベル8）。avsを直接ffmpegに渡します。",
+        row = ttk.Frame(f_enc); row.pack(fill="x", padx=8, pady=(2, 2))
+        ttk.Label(row, text="エンコーダー").pack(side="left")
+        self.c_encoder = ttk.Combobox(row, textvariable=v["encoder"], state="readonly", width=26,
+                                      values=[lab for _, lab in ENCODERS])
+        self.c_encoder.pack(side="left", padx=(4, 0))
+        if encoder_key(v["encoder"].get()) == "auto" and v["encoder"].get() != ENCODER_LABEL["auto"]:
+            v["encoder"].set(ENCODER_LABEL["auto"])
+        self.enc_note = ttk.Label(row, text="", foreground=ui_color("muted"))
+        self.enc_note.pack(side="left", padx=8)
+        ToolTip(self.c_encoder,
+                "映像の圧縮に使うものを選びます。\n"
+                "「自動」は、NVIDIA → Intel → AMD → CPU の順に、このパソコンで使えるものを選びます。\n"
+                "NVIDIA が使えるパソコンでは、今までと同じ設定でエンコードします。\n\n"
+                "NVIDIA 以外では、「画質 CQ」の数字を目安としてそのまま使うので、\n"
+                "同じ数字でも、画質やファイルの大きさは NVIDIA のときと同じにはなりません。\n"
+                "インターレース解除（KFMDeint）には、今のところ NVIDIA のグラフィックボードが必要です。")
+        ttk.Label(f_enc, text="HEVC / Main10 / BT.709 / 音声はFLAC（圧縮レベル8）。avsを直接ffmpegに渡します。NVIDIA のときは NVENC p7。",
                   foreground=ui_color("muted")).pack(anchor="w", padx=8, pady=(0, 2))
         for label, key in (("通常用ffmpeg（Neo）", "ffmpeg"), ("24p用ffmpeg（3.7.5）", "ffmpeg24")):
             r_ = ttk.Frame(f_enc); r_.pack(fill="x", padx=8, pady=1)
@@ -11534,7 +11612,22 @@ class App:
             except ValueError as e:
                 messagebox.showwarning(APP_TITLE, str(e))
                 return
-            for ff in ffs.values():
+            # 映像の圧縮に使うものを決める（自動なら、使えるものを上から探す。少し時間がかかることがある）
+            self.status.config(text="エンコーダーを調べています…")
+            self.root.update_idletasks()
+            choice = encoder_key(o.get("encoder", ""))
+            enc_name, enc_ok = pick_encoder(next(iter(ffs.values())), choice)
+            if not enc_ok and not messagebox.askyesno(
+                    APP_TITLE,
+                    (f"「{ENCODER_LABEL[enc_name]}」は、このパソコン（か、この ffmpeg）では使えないようです。\n\n"
+                     if choice != "auto" else
+                     "使えるエンコーダーが見つかりませんでした（NVIDIA・Intel・AMD・CPU のどれも、試しに動かせませんでした）。\n\n")
+                    + f"{next(iter(ffs.values()))}\n\n"
+                    f"このまま「{ENCODER_LABEL[enc_name]}」で始めますか？（たぶん、すぐエラーで止まります）"):
+                return
+            self.enc_name = enc_name
+            self.enc_note.config(text=f"今回使うもの：{ENCODER_LABEL[enc_name]}")
+            for ff in (ffs.values() if enc_name == "nvenc" else ()):
                 if encoder_supports(ff, "hevc_nvenc", "uhq") is False:
                     if not messagebox.askyesno(
                             APP_TITLE,
@@ -11649,7 +11742,7 @@ class App:
             self.cur_tmp = tmp
             try:
                 cmd = build_ffmpeg_cmd(ff, part["avs"], tmp,
-                                       dict(item.get("o", o), uhq=(ff not in no_uhq)))
+                                       dict(item.get("o", o), uhq=(ff not in no_uhq), _encoder=getattr(self, "enc_name", "nvenc")))
                 code, lines = run_ffmpeg(cmd, part["total"], on_prog, self._set_proc)
             except Exception as e:
                 code, lines = -1, [str(e)]

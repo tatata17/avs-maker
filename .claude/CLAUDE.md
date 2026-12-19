@@ -42,6 +42,21 @@ m2ts-encoder / avs-maker / syncdub の3つの使い方ページは、同じデ�
 - **avs・録画・エンコードには触っていない**(`build_script`・`build_ffmpeg_cmd`・録画のコマンドの関数は、v1.38.0 と同じ文面。変わった関数は、色を置きかえた画面の関数だけ)。
 - テスト(Linux): 設定なし → ライト(青)、設定あり → その見た目、その場の切りかえ(これまで → ダーク、ダーク → これまで)と保存、録画の経路(g13)・取り込みの位置・更新のボタン・テープの終わりが前と同じ。画面を撮って確かめた。**実機(Windows)では未確認**(Windows の書体での見え方、ダークのときの題の帯、補正アシスタントなど別の窓の色)。
 
+# NVIDIA が無い PC でも使えるようにする(2026-12-19 から。たつさんの依頼)
+
+- たつさんの決定(2026-12-19): NVIDIA なしの対応は進める(順番: 1 エンコーダーを選べるように → 2 インターレース解除を QTGMC でも)。**32bit の対応は見送り**(Python・インストーラー・AviSynth・プラグイン・ffmpeg を全部 32bit でそろえる必要があり、使える人がほぼいない。もらった `ccd_32bit.vdf` は入れていない)。
+- **1 = エンコーダーを選ぶ(v1.40.0。`ENCODERS`・`encoder_key`・`encoder_video_args`・`encoder_works`・`pick_encoder`・`self.enc_name`・`c_encoder`・`enc_note`)**: 「④ エンコード」の「エンコーダー」(自動・NVIDIA・Intel・AMD・CPU)。本体の設定ファイルに `encoder` を 1つ足した(動画ごとの設定ではない)。
+  - **NVIDIA のときのコマンドは、v1.39.0 と 1文字も変わらない**(32 通りで照合)。ほかは `build_ffmpeg_cmd` の `video_args` の所だけが変わる(色の印・縦横比・音声は同じ)。
+    - Intel: `-c:v hevc_qsv -preset veryslow -global_quality CQ -pix_fmt p010le -profile:v main10 -tag:v hvc1`
+    - AMD: `-c:v hevc_amf -quality quality -rc cqp -qp_i CQ -qp_p CQ -pix_fmt p010le -profile:v main10 -tag:v hvc1`
+    - CPU: `-c:v libx265 -preset medium -crf CQ -x265-params log-level=error -pix_fmt yuv420p10le -profile:v main10 -tag:v hvc1`
+    - 「画質 CQ」の数字は、そのまま渡す(目安。NVIDIA と同じ画質・大きさにはならない)。
+  - 「自動」(初期値)は、エンコードを始めるときに、NVIDIA → Intel → AMD → CPU の順に、ごく短い映像を実際にエンコードしてみて、最初に通ったものを使う(ffmpeg ごとに 1回。結果は覚える)。NVIDIA が通る PC では、今までと同じ。使うものは、欄の横に「今回使うもの：…」と出す。名前を選んだのに通らないときは、続けるかを聞く。
+  - `-tune uhq` の確かめは、NVIDIA のときだけ。
+  - **確かめたのは CPU(libx265)だけ**(Linux の ffmpeg 6.1.1: Main 10・hvc1・BT.709 の印・15:11・flac)。**Intel・AMD は、こちらでもたつさんの PC でも試せない**(コマンドは説明書どおりに書いただけ。10bit を受け付けない古い GPU では「使えない」と判定されて、次の候補に進む)。
+  - 気をつける点: たつさんの PC で、何かの理由で NVIDIA の試しが通らなかったとき、「自動」は黙って Intel や CPU に進む(横の表示には出る)。いつも NVIDIA にしたいなら、欄で NVIDIA を選んでおく。
+- **2 = インターレース解除(まだ作っていない)**: `KFMDeint(…cuda=true)` と `OnCUDA(2)`・`SetMemoryMax(…DEV_TYPE_CUDA)` が NVIDIA 前提。NVIDIA が無いときは、24p 化で使っている AviSynth+ 3.7.5 側の QTGMC で 59.94p にする案。avs が変わるので、形を見せてから。
+
 # 色の処理の順番と ffmpeg のコマンド(変えるときは必ず確認)
 
 映像の色は、次の順番で処理している。この順番と、どこで変換するかは変えない。

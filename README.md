@@ -37,7 +37,7 @@ Python・Pillow・numpy・tkinterdnd2 は、インストーラーで入れたと
 | AviSynth Neo | 通常の処理(KFMDeint・CUDA) | [nekopanda/AviSynthPlus](https://github.com/nekopanda/AviSynthPlus/releases) をインストール。KFMDeint は [AviSynthCUDAFilters](https://github.com/nekopanda/AviSynthCUDAFilters/releases) |
 | AviSynth+ 3.7.5 の `avisynth.dll` | 24p 化(QTGMC+SRestore) | [AviSynth+ v3.7.5](https://github.com/AviSynth/AviSynthPlus/releases/tag/v3.7.5) の filesonly 版から取り出す。**インストールせず**、24p 用 ffmpeg と同じフォルダに置く |
 | ffmpeg(2つ) | プレビュー・エンコード | **「full」版**を使います(avisynth に対応)。ダウンロードは1つで、同じものを通常用と 24p 用の2つのフォルダにコピーして使います |
-| NVIDIA の GPU とドライバ | HEVC(NVENC)エンコード | [NVIDIA のドライバ](https://www.nvidia.com/ja-jp/drivers/)。新しい ffmpeg は 610 以降が必要 |
+| NVIDIA の GPU とドライバ | HEVC(NVENC)エンコードと、インターレース解除(KFMDeint)。エンコードだけなら、Intel・AMD・CPU でもできます(「エンコーダー」で選ぶ) | [NVIDIA のドライバ](https://www.nvidia.com/ja-jp/drivers/)。新しい ffmpeg は 610 以降が必要 |
 
 Pillow などが入っていなくてもツールは起動しますが、その機能だけ使えなくなります。
 

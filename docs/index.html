@@ -290,7 +290,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
 <tr><td>AviSynth+ 3.7.5 の avisynth.dll</td><td>24p 化(QTGMC＋SRestore)</td><td><a href="https://github.com/AviSynth/AviSynthPlus/releases/tag/v3.7.5" target="_blank" rel="noopener">AviSynth+ v3.7.5</a> の filesonly 版から取り出す。<strong>インストールせず</strong>、24p 用 ffmpeg と同じフォルダに置く</td></tr>
 <tr><td>ffmpeg(2つ)</td><td>プレビュー・エンコード</td><td><a href="https://www.gyan.dev/ffmpeg/builds/" target="_blank" rel="noopener">gyan.dev</a> の <strong>full</strong> 版(avisynth に対応)。展開した <code>bin</code> の <code>ffmpeg.exe</code>・<code>ffprobe.exe</code> を使う。ダウンロードは1つで、同じものを通常用と 24p 用の2つのフォルダにコピーして使う(入れかたは下の「ffmpeg の入れかた」)</td></tr>
 <tr><td>Ut Video Codec Suite <small class="muted">(録画する場合)</small></td><td>録画した動画を AviSynth で読む</td><td><a href="https://github.com/umezawatakeshi/utvideo/releases" target="_blank" rel="noopener">umezawatakeshi/utvideo</a>。録画の形式を「Ut Video」にしたとき(初期設定)に必要</td></tr>
-<tr><td>NVIDIA の GPU とドライバ</td><td>HEVC(NVENC)エンコード</td><td><a href="https://www.nvidia.com/ja-jp/drivers/" target="_blank" rel="noopener">NVIDIA のドライバ</a>。新しい ffmpeg は 610 以降が必要</td></tr>
+<tr><td>NVIDIA の GPU とドライバ</td><td>HEVC(NVENC)エンコードと、インターレース解除(KFMDeint)。エンコードだけなら、Intel・AMD・CPU でもできます</td><td><a href="https://www.nvidia.com/ja-jp/drivers/" target="_blank" rel="noopener">NVIDIA のドライバ</a>。新しい ffmpeg は 610 以降が必要</td></tr>
 </table></div>
 <p>Pillow などが入っていなくてもツールは起動しますが、その機能だけ使えなくなります。<code>pip</code> のコマンドは、スタートメニューの「コマンドプロンプト」に入力します。</p>
 <div class="note"><b class="lb">Python のインストーラーで外さないもの</b>「tcl/tk and IDLE」のチェックは外さないでください(ツールの画面の表示に使います)。初期のままなら入っています。</div>
@@ -426,6 +426,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
 <h3>③ avs と mp4 の保存先 ／ ④ エンコード</h3>
 <ul>
   <li>HEVC(NVENC)p7 / Main10 / BT.709、音声は FLAC(圧縮レベル 8)。</li>
+  <li>「エンコーダー」で、映像の圧縮に使うものを選べます(自動・NVIDIA・Intel・AMD・CPU)。「自動」は、NVIDIA → Intel → AMD → CPU の順に、そのパソコンで使えるものを選びます。NVIDIA 以外では、同じ「画質 CQ」でも画質やファイルの大きさは同じになりません。</li>
   <li>色かぶり補正は、avs の中で 16bit の RGB にした所に掛けます(Levels・Tweak・リサイズのあと)。「色空間変換」がオフのときは、色かぶり補正のためだけに RGB を往復して、BT.601 のまま戻します。</li>
   <li>色の変換は avs の中だけで行い(BT.601 → 16bit の RGB → BT.709)、ffmpeg は BT.709 の印を付けるだけです。「色空間変換」がオンのときは、ffmpeg が色をもう一度変換しないように、入力がすでに BT.709 であることを伝えています。</li>
   <li>画質 CQ は小さいほど高画質(VHS の保存用なら 18〜20)。</li>
