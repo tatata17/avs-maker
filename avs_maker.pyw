@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.35.0"
+APP_VERSION = "1.36.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3085,6 +3085,14 @@ END_BLACK = 19            # プレビューの絵（0〜255 に広げたあと�
 END_FRAC = 0.90           # 画面のこの割合より多くが、黒い（か、同じ色）
 END_FLAT = 16             # 単色の画面：画面のまん中の色から、この幅の中
 END_QUIET = 10 ** (-40 / 20)   # これより大きい音がしたら、終わりとは見ない（−40 dB）
+# v1.36.0 で足した、ほかの終わり方（実機の録画 1本で決めた値。目安）：
+#   砂嵐 ＝ となりの画素との差も、1 秒前の絵との差も大きい。音は、小さいか、大きさが一定（サーという音）
+#   おしらせの画面 ＝ ほとんどが暗くて止まった絵（黒い地に文字）と、大きさが一定の音（ピーという音）。
+#     この組み合わせは本編ではまず起きないので、END_NOTICE 秒続いたら、END_HOLD を待たずに終わりと見る
+END_SNOW_ROUGH, END_SNOW_MOVE = 12.0, 18.0
+END_NOTICE_DARK, END_STILL = 0.70, 3.0
+END_TONE_SECS, END_TONE_SPREAD = 8, 3.0     # 音の大きさが一定：この秒数のあいだ、1 秒ごとのピークの幅がこの dB の中
+END_NOTICE, END_NOTICE_SPAN = 20, 30       # 直近 END_NOTICE_SPAN 秒のうち、END_NOTICE 秒がおしらせの画面なら
 
 
 def blank_kind(rgb, dim):
@@ -3097,6 +3105,52 @@ def blank_kind(rgb, dim):
     if float((np.abs(a - med).max(axis=2) <= END_FLAT).mean()) >= END_FRAC:
         return "単色の画面"
     return None
+
+
+def end_scene(rgb, dim, prev=None):
+    """プレビューの 1コマが、テープの終わりに出る絵かどうか。(名前か None, 次に比べるための小さな絵) を返す。
+    名前：「黒い画面」「単色の画面」「砂嵐」「おしらせの画面」（暗くて止まった絵。音が一定かどうかは、呼ぶ側が見る）"""
+    a = np.frombuffer(rgb, dtype=np.uint8).reshape(dim[1], dim[0], 3)[4:-4:4, 4:-4:4].astype(np.int16)
+    luma = a[..., 0] * 0.299 + a[..., 1] * 0.587 + a[..., 2] * 0.114
+    kind = blank_kind(rgb, dim)
+    move = float(np.abs(luma - prev).mean()) if prev is not None and prev.shape == luma.shape else None
+    if kind is None and move is not None:
+        if move >= END_SNOW_MOVE and float(np.abs(np.diff(luma, axis=1)).mean()) >= END_SNOW_ROUGH:
+            kind = "砂嵐"
+        elif move <= END_STILL and float((luma < END_BLACK).mean()) >= END_NOTICE_DARK:
+            kind = "おしらせの画面"
+    return kind, luma
+
+
+def end_judge(kind, quiet, tone):
+    """絵（end_scene の名前）と音（小さいか・大きさが一定か）から、(終わりらしい 1 秒ならその名前, おしらせの画面か, まだ決められないか)。
+    黒・単色 ＋ 小さい音 ／ 砂嵐 ＋ 小さい音か一定の音 ／ 暗くて止まった絵（黒・単色も）＋ 一定の音（＝おしらせの画面）"""
+    dark = kind in ("おしらせの画面", "黒い画面", "単色の画面")
+    notice = dark and tone and not quiet
+    if notice:
+        return "おしらせの画面", True, False
+    if kind == "砂嵐":
+        return (kind if (quiet or tone) else None), False, False
+    if dark and quiet and kind != "おしらせの画面":
+        return kind, False, False
+    return None, False, dark and not quiet
+
+
+def end_phrase(kind):
+    """結果に書く言い方"""
+    return {"おしらせの画面": "おしらせの画面（止まった暗い絵と、大きさが一定の音）", "砂嵐": "砂嵐"}.get(kind, f"{kind}と小さい音")
+
+
+def steady_tone(peaks):
+    """1 秒ごとの音のピーク（0〜1）の並びが、「大きさが一定の音」（ピー・サー）か。小さい音は含めない"""
+    if len(peaks) < END_TONE_SECS:
+        return False
+    last = sorted(list(peaks)[-END_TONE_SECS:])
+    mid = last[len(last) // 2]
+    if mid < END_QUIET:
+        return False
+    half = 10 ** (END_TONE_SPREAD / 2 / 20)                 # まん中の値から ± 半分の幅。1〜2 秒の外れ（プツッという音）は許す
+    return sum(1 for v in last if mid / half <= v <= mid * half) >= len(last) - 2
 
 
 SAVER_COLORS = ("#ff5a4d", "#ffb02e", "#f7e04a", "#5fd35f", "#4dc3ff", "#b08cff", "#ff7ad1")   # 跳ね返る文字の色
@@ -4715,6 +4769,7 @@ class RecordWindow:
         self.mstat = {"job": object()}   # 録画中にメーターで見た音声のまとめ（記録に残す。目安）
         self.saver, self.saver_imgs = None, {}
         self.loud_time, self.endw_time = 0.0, 0.0
+        self.sec_peak = 0.0
         self.level_time = 0.0
         self.tkimg = None
         self.v_sound_on = True
@@ -5032,10 +5087,12 @@ class RecordWindow:
                               "0 なら、「■ 止める」を押すまで録り続けます。アプリを起動するたびに 0 に戻ります。")
         erow = ttk.Frame(f2)
         erow.pack(fill="x", padx=8, pady=(0, 6))
-        self.c_auto_end = ttk.Checkbutton(erow, text="テープが終わったら、自動で止める（黒い画面と小さい音が 3 分）", variable=self.v_auto_end)
+        self.c_auto_end = ttk.Checkbutton(erow, text="テープが終わったら、自動で止める（黒い画面・砂嵐が 3 分など）", variable=self.v_auto_end)
         self.c_auto_end.pack(side="left")
-        ToolTip(self.c_auto_end, "録画を始めて 5 分より後で、「画面の 9 割以上が黒い（か、青などの単色）」と「音が小さい（−40 dB 未満）」が\n"
-                                 "3 分続いたら、テープの終わりと見ます（目安です）。\n"
+        ToolTip(self.c_auto_end, "録画を始めて 5 分より後で、次のどれかになったら、テープの終わりと見ます（目安です）。\n"
+                                 "・「画面の 9 割以上が黒い（か、青などの単色）」と「音が小さい（−40 dB 未満）」が 3 分続く\n"
+                                 "・砂嵐（ザーッという画面）が 3 分続く（黒い画面と入れかわっても、続きとして数えます）\n"
+                                 "・テープの最後の「おしらせ」の画面（止まった暗い絵と、ピーという一定の音）が 20 秒続く\n"
                                  "・チェックなし：知らせるだけで、録画は続けます\n"
                                  "・チェックあり：ファイルをきちんと閉じて止めます\n"
                                  "どちらでも、ファイルは切りません。終わりの候補の位置（黒い画面が始まった所）を、録画の記録に残します。\n"
@@ -5485,6 +5542,7 @@ class RecordWindow:
         self.level_time = now
         if max(left, right) >= END_QUIET:                   # テープの終わりを見つけるため：最後に音がした時刻
             self.loud_time = now
+        self.sec_peak = max(self.sec_peak, left, right)     # 同じく：この 1 秒のピーク（end_watch が読んで 0 に戻す）
         for i, v in enumerate((left, right)):               # ピークの印：2 秒そのまま残す
             if v >= self.hold[i][0] or now - self.hold[i][1] > 2.0:
                 self.hold[i] = [v, now]
@@ -6592,7 +6650,7 @@ class RecordWindow:
             text, bad = self.health_text(job)
             ew = job.get("endw")
             if ew and ew["found"] is not None and not job["stopping"]:
-                text += (f"\nテープが終わったようです：{fmt_clock(ew['found'])} ごろから、{ew['kind']}と小さい音が続いています（目安）。"
+                text += (f"\nテープが終わったようです：{fmt_clock(ew['found'])} ごろから（{ew['why']}。目安）。"
                          "よければ「■ 止める」を押してください。")
             self.stat.config(text="\n".join(lines))
             self.health.config(text=text, foreground="#b00020" if bad else "#2e7d32")
@@ -6807,7 +6865,7 @@ class RecordWindow:
                              + ("" if tn["meter_phase_mean"] is None else f" ／ 位相の平均 {tn['meter_phase_mean']:+.2f}"
                                 f"（マイナスだった割合 {tn['meter_phase_negative_ratio'] * 100:.1f}%）"))
             if tn["end_candidate_seconds"] is not None:
-                lines.append(f"終わりの候補: {fmt_clock(tn['end_candidate_seconds'])} ごろ（ここから、{tn['end_candidate_kind']}と小さい音が続いていました。"
+                lines.append(f"終わりの候補: {fmt_clock(tn['end_candidate_seconds'])} ごろ（ここから、{end_phrase(tn['end_candidate_kind'])}が続いていました。"
                              "目安です。ファイルは切っていません）")
             fp = find_tool("ffprobe", self.app.vars["ffmpeg"].get()) or self.app.tool("ffprobe")
             if fp:
@@ -7008,26 +7066,47 @@ class RecordWindow:
         if not job or job["stopping"] or not HAS_IMG or now - self.endw_time < 1.0:
             return
         self.endw_time = now
-        ew = job.setdefault("endw", {"since": None, "miss": 0, "found": None, "kind": "", "auto": False})
+        ew = job.setdefault("endw", {"since": None, "miss": 0, "found": None, "kind": "", "auto": False,
+                                     "prev": None, "peaks": [], "notice": 0, "why": "", "nlist": [], "wait": 0, "kinds": {}})
+        ew["peaks"] = (ew["peaks"] + [self.sec_peak])[-30:]
+        self.sec_peak = 0.0
         frame, dim, kind = self.pv_frame, self.pv_dim, None
-        if frame is not None and now - self.pv_time < 3 and now - self.level_time < 3 and now - self.loud_time > 1.0:
+        quiet, tone = now - self.loud_time > 1.0, steady_tone(ew["peaks"])
+        if frame is not None and now - self.pv_time < 3 and now - self.level_time < 3:
             if len(frame) != dim[0] * dim[1] * 3:
                 dim = (REC_PV_W, REC_PV_H) if len(frame) == REC_PV_W * REC_PV_H * 3 else (REC_SHOW_W, REC_SHOW_H)
             if len(frame) == dim[0] * dim[1] * 3:
-                kind = blank_kind(frame, dim)
+                kind, ew["prev"] = end_scene(frame, dim, ew["prev"])
+        else:
+            ew["prev"] = None
+        # 終わりらしい 1 秒か： 黒・単色 ＋ 小さい音 ／ 砂嵐 ＋ 小さい音か一定の音 ／ 暗くて止まった絵（黒・単色も）＋ 一定の音（おしらせ）
+        kind, notice, wait = end_judge(kind, quiet, tone)
+        ew["nlist"] = (ew["nlist"] + [notice])[-END_NOTICE_SPAN:]
+        ew["notice"] = sum(ew["nlist"])
+        ew["wait"] = ew["wait"] + 1 if wait else 0
         if kind:
             if ew["since"] is None:
-                ew["since"], ew["kind"] = now, kind
+                ew["since"], ew["kind"], ew["kinds"] = now, kind, {}
+            ew["kinds"][kind] = ew["kinds"].get(kind, 0) + 1
             ew["miss"] = 0
+        elif wait and ew["wait"] <= END_TONE_SECS + 4:      # 暗い絵に音が付いた所：一定の音かどうかが分かるまで、数え直さずに待つ
+            pass
         else:
             ew["miss"] += 1
             if ew["miss"] >= 5:                             # 5 秒続けて外れたら、数え直す（1コマだけの乱れでは数え直さない）
                 ew["since"] = ew["found"] = None
-        if ew["since"] and not ew["miss"] and ew["found"] is None and now - job["t0"] >= END_AFTER and now - ew["since"] >= END_HOLD:
+        if ew["since"] and not ew["miss"] and ew["found"] is None and now - job["t0"] >= END_AFTER \
+                and (now - ew["since"] >= END_HOLD or ew["notice"] >= END_NOTICE):
             ew["found"] = max(0.0, ew["since"] - job["t0"])
+            if ew["notice"] >= END_NOTICE:
+                ew["kind"] = "おしらせの画面"
+                ew["why"] = f"止まった暗い絵と、大きさが一定の音（おしらせの画面）が {END_NOTICE} 秒続いた"
+            else:
+                ew["kind"] = max(ew["kinds"], key=ew["kinds"].get)      # いちばん長く続いた絵の名前
+                ew["why"] = f"{end_phrase(ew['kind'])}が {END_HOLD // 60} 分続いた"
             if self.v_auto_end.get():
                 ew["auto"] = True
-                job["stop_reason"] = (f"{ew['kind']}と小さい音が {END_HOLD // 60} 分続いたので、テープの終わりと見て止めました"
+                job["stop_reason"] = (f"{ew['why']}ので、テープの終わりと見て止めました"
                                       f"（終わりの候補 {fmt_clock(ew['found'])}）")
                 self.stop()
             else:
