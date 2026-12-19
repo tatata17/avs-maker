@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.37.0"
+APP_VERSION = "1.38.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -9047,6 +9047,17 @@ class App:
         self.tab_enc = ttk.Frame(self.pages)
         self.pages.add(self.tab_rec, text="録画")
         self.pages.add(self.tab_enc, text="エンコード")
+        # タブの並びの右の空いた所に：更新・使い方・版番号（v1.38.0 から。どちらのタブからでも押せるように。前はエンコードのタブの下）
+        top = ttk.Frame(self.root)
+        top.place(relx=1.0, x=-10, y=5, anchor="ne")
+        self.upd_note = ttk.Label(top, text="", foreground="#b05a00")
+        self.upd_note.pack(side="left", padx=(0, 8))
+        self.ver_label = ttk.Label(top, text=f"v{APP_VERSION}", foreground="#888")
+        self.ver_label.pack(side="left", padx=(0, 6))
+        self.b_update = ttk.Button(top, text="更新を確認", command=self.check_update)
+        self.b_update.pack(side="left", padx=(0, 4))
+        ttk.Button(top, text="使い方", command=self.open_help).pack(side="left")
+        self.new_version = None        # 起動時の確認で見つけた、新しい版の番号（無ければ None）
         root = self.tab_enc           # ここから下は、エンコードのタブの中に作る
 
         # 一番下の実行ボタンは、画面が低くても必ず見えるよう、ウィンドウの下に固定する
@@ -9350,12 +9361,7 @@ class App:
         self.b_cancel = ttk.Button(brow, text="エンコードを中止", command=self.cancel_encode,
                                    state="disabled")
         self.b_cancel.pack(side="left")
-        self.b_update = ttk.Button(brow, text="更新を確認", command=self.check_update)
-        self.b_update.pack(side="left", padx=(8, 4))
-        ttk.Button(brow, text="使い方", command=self.open_help).pack(side="left", padx=(0, 4))
         self.b_dshow = ttk.Button(brow, text="録画…", command=self.open_recorder)      # 録画はタブになったので、置かない（参照だけ残す）
-        self.ver_label = ttk.Label(brow, text=f"v{APP_VERSION}", foreground="#888")
-        self.ver_label.pack(side="left")
         self.b_enc = ttk.Button(brow, text="avsを作成してエンコード",
                                 command=lambda: self.make_all(True))
         self.b_enc.pack(side="right", ipadx=10, ipady=4)
@@ -10964,11 +10970,29 @@ class App:
         threading.Thread(target=runner, daemon=True).start()
         self.root.after(100, poll)
 
+    def startup_update_check(self):
+        """起動したときに 1回、新しい版があるかを裏で調べる（v1.38.0 から）。調べるだけで、更新はしない・窓も出さない。
+        新しい版があれば、ボタンの横に知らせを出す。つながらないときは、何も出さない"""
+        def found(info):
+            latest = str(info.get("version", ""))
+            try:
+                if _version_tuple(latest) > _version_tuple(APP_VERSION):
+                    self.new_version = latest
+                    self.upd_note.config(text=f"新しい版があります（v{latest}）→")
+                    self.b_update.config(text="更新する…")
+            except (ValueError, TypeError, tk.TclError):
+                pass
+        self.run_in_background(fetch_latest_info, found, lambda e: None)
+
     def check_update(self):
         if self.running:
             messagebox.showinfo(APP_TITLE, "エンコード中は更新できません。終わってから押してください。")
             return
+        if self.recorder is not None and self.recorder.job:      # 更新するとアプリを開き直すので、録画中はしない
+            messagebox.showinfo(APP_TITLE, "録画中は更新できません。録画を止めてから押してください。")
+            return
         self.b_update.config(state="disabled")
+        self.upd_note.config(text="更新を確認しています…")
         self.status.config(text="更新を確認しています…")
 
         def work():
@@ -10982,6 +11006,7 @@ class App:
 
     def _update_failed(self, e):
         self.b_update.config(state="normal")
+        self.upd_note.config(text=f"新しい版があります（v{self.new_version}）→" if self.new_version else "")
         self.status.config(text="")
         if isinstance(e, UpdateMismatch):     # 通信の問題ではないので、ネットの確認は案内しない
             messagebox.showwarning(APP_TITLE, "更新できませんでした（今の版のままです）。\n\n"
@@ -10999,6 +11024,9 @@ class App:
         self.b_update.config(state="normal")
         latest = str(info.get("version", ""))
         if _version_tuple(latest) <= _version_tuple(APP_VERSION):
+            self.new_version = None
+            self.upd_note.config(text="")
+            self.b_update.config(text="更新を確認")
             self.status.config(text=f"最新版です（v{APP_VERSION}）")
             messagebox.showinfo(APP_TITLE, f"最新版です（v{APP_VERSION}）。")
             return
@@ -11022,8 +11050,12 @@ class App:
                 "更新しますか？\n（設定とプリセットはそのまま残ります。"
                 "今の版は avs_maker_old.pyw として残すので、戻すこともできます）"):
             self.status.config(text="")
+            self.new_version = latest
+            self.upd_note.config(text=f"新しい版があります（v{latest}）→")
+            self.b_update.config(text="更新する…")
             return
         self.b_update.config(state="disabled")
+        self.upd_note.config(text=f"v{latest} をダウンロードしています…")
         self.status.config(text=f"v{latest} をダウンロードしています…")
 
         self.run_in_background(lambda: download_new_version(latest, info.get("_base") or UPDATE_RAW,
@@ -11049,7 +11081,9 @@ class App:
                 messagebox.showinfo(APP_TITLE, "自動で再起動できませんでした。手で起動し直してください。")
             self.root.destroy()
         else:
-            self.b_update.config(state="normal")
+            self.b_update.config(state="normal", text="更新を確認")
+            self.new_version = None
+            self.upd_note.config(text=f"次に起動すると、v{latest} になります")
 
     # ---------- 出力・エンコード
     def make_all(self, encode=False):
@@ -11429,6 +11463,7 @@ def main():
     set_app_icon(root)
     app = App(root)
     set_window_app_id(root)
+    root.after(3000, app.startup_update_check)      # 起動して少ししたら、新しい版があるかを裏で調べる（知らせるだけ）
     if APP_ID_STATUS:
         ToolTip(app.ver_label, "タスクバー用のID（" + APP_ID + "）\n" + "\n".join(APP_ID_STATUS))
     root.mainloop()
