@@ -70,9 +70,6 @@ Type: files; Name: "{app}\avs_maker_old.pyw"
 Type: files; Name: "{app}\ccd_64bit.vdf"
 Type: dirifempty; Name: "{app}"
 
-[Code] の CurUninstallStepChanged)
-Type: dirifempty; Name: "{app}"
-
 [Code]
 // 入っている avs_maker.pyw から、版番号(APP_VERSION = "…")を読む。読めなければ、空
 function ReadAppVersion(const FileName: String): String;
