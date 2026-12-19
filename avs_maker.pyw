@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.41.0"
+APP_VERSION = "1.42.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3579,6 +3579,32 @@ def blank_kind(rgb, dim):
     if float((np.abs(a - med).max(axis=2) <= END_FLAT).mean()) >= END_FRAC:
         return "単色の画面"
     return None
+
+
+END_PLAIN = 0.995          # 「何も写っていない」と見る割合。本編のあとのロゴ（黒い地に絵や文字）は、実物で 0.98〜0.99 だった
+
+
+def end_plain(rgb, dim):
+    """プレビューの 1コマに、何も写っていないか（ほぼ全部が黒いか、同じ色）。黒い地にロゴや文字がある絵は False。
+    下の 8% は見ない（テープの下の端に出るノイズの帯があっても、黒と見るため）"""
+    a = np.frombuffer(rgb, dtype=np.uint8).reshape(dim[1], dim[0], 3)[4:-4:4, 4:-4:4].astype(np.int16)
+    a = a[:max(1, int(a.shape[0] * 0.92))]
+    luma = a[..., 0] * 0.299 + a[..., 1] * 0.587 + a[..., 2] * 0.114
+    if float((luma < END_BLACK).mean()) >= END_PLAIN:
+        return True
+    med = np.median(a.reshape(-1, 3), axis=0)
+    return float((np.abs(a - med).max(axis=2) <= END_FLAT).mean()) >= END_PLAIN
+
+
+def end_candidate(ew, t0):
+    """終わりの候補（録画の始まりからの秒）。本編のあとのロゴなど、絵がある所は残す（v1.42.0 から）。
+    何も写っていない画面・砂嵐が始まった所。それが無く、おしらせの画面で決まったときは、おしらせが始まる少し手前。
+    どちらも無ければ（黒い地に絵がある画面が 3 分続いた）、今までどおり、その画面が始まった所"""
+    if ew.get("plain_from") is not None:
+        return max(0.0, ew["plain_from"] - t0)
+    if ew.get("notice_from") is not None:
+        return max(0.0, ew["notice_from"] - t0 - END_CUT_KEEP - 1.0)
+    return max(0.0, ew["since"] - t0)
 
 
 def end_scene(rgb, dim, prev=None):
@@ -7547,13 +7573,14 @@ class RecordWindow:
                                      "prev": None, "peaks": [], "notice": 0, "why": "", "nlist": [], "wait": 0, "kinds": {}})
         ew["peaks"] = (ew["peaks"] + [self.sec_peak])[-30:]
         self.sec_peak = 0.0
-        frame, dim, kind = self.pv_frame, self.pv_dim, None
+        frame, dim, kind, plain = self.pv_frame, self.pv_dim, None, False
         quiet, tone = now - self.loud_time > 1.0, steady_tone(ew["peaks"])
         if frame is not None and now - self.pv_time < 3 and now - self.level_time < 3:
             if len(frame) != dim[0] * dim[1] * 3:
                 dim = (REC_PV_W, REC_PV_H) if len(frame) == REC_PV_W * REC_PV_H * 3 else (REC_SHOW_W, REC_SHOW_H)
             if len(frame) == dim[0] * dim[1] * 3:
                 kind, ew["prev"] = end_scene(frame, dim, ew["prev"])
+                plain = kind == "砂嵐" or (kind is not None and end_plain(frame, dim))
         else:
             ew["prev"] = None
         # 終わりらしい 1 秒か： 黒・単色 ＋ 小さい音 ／ 砂嵐 ＋ 小さい音か一定の音 ／ 暗くて止まった絵（黒・単色も）＋ 一定の音（おしらせ）
@@ -7561,6 +7588,21 @@ class RecordWindow:
         ew["nlist"] = (ew["nlist"] + [notice])[-END_NOTICE_SPAN:]
         ew["notice"] = sum(ew["nlist"])
         ew["wait"] = ew["wait"] + 1 if wait else 0
+        # 終わりの候補にする位置：何も写っていない画面（か砂嵐）が始まった所。黒い地にロゴなどの絵がある所は、数えない。
+        # おしらせの画面（と、音が一定かどうかを待っている間）は、そのまま持ち越す
+        if notice or wait:
+            if ew.get("notice_from") is None:
+                ew["notice_from"] = now
+        else:
+            ew["notice_from"] = None
+            if kind and plain:
+                if ew.get("plain_from") is None:
+                    ew["plain_from"] = now
+                ew["plain_miss"] = 0
+            else:
+                ew["plain_miss"] = ew.get("plain_miss", 0) + 1
+                if ew["plain_miss"] >= 3:           # 1〜2 秒の乱れでは、数え直さない（ロゴなどの絵は、もっと長く出る）
+                    ew["plain_from"] = None
         if kind:
             if ew["since"] is None:
                 ew["since"], ew["kind"], ew["kinds"] = now, kind, {}
@@ -7572,9 +7614,10 @@ class RecordWindow:
             ew["miss"] += 1
             if ew["miss"] >= 5:                             # 5 秒続けて外れたら、数え直す（1コマだけの乱れでは数え直さない）
                 ew["since"] = ew["found"] = None
+                ew["plain_from"] = ew["notice_from"] = None
         if ew["since"] and not ew["miss"] and ew["found"] is None and now - job["t0"] >= END_AFTER \
                 and (now - ew["since"] >= END_HOLD or ew["notice"] >= END_NOTICE):
-            ew["found"] = max(0.0, ew["since"] - job["t0"])
+            ew["found"] = end_candidate(ew, job["t0"])
             if ew["notice"] >= END_NOTICE:
                 ew["kind"] = "おしらせの画面"
                 ew["why"] = f"止まった暗い絵と、大きさが一定の音（おしらせの画面）が {END_NOTICE} 秒続いた"
