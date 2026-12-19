@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.38.0"
+APP_VERSION = "1.39.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -116,7 +116,380 @@ INHERIT_KEY = "tweak_inherited"
 TWEAK_KEYS = ("tweak", "hue", "sat")
 CAST_KEYS = ("cast", "cast_by", "cast_gm")      # 色かぶり補正（v1.6.0 から。古い記録・プリセットには無い）
 CAST_STRENGTH = 0.5                             # 値が ±100 のときの強さ（色どうしの比で、およそ 0.6 倍〜1.65 倍）
-WARN_COLOR = "#b25e00"
+WARN_COLOR = "#b25e00"          # 古い名前（今は ui_color("note") を使う）
+
+
+# ---------- 見た目（色）。m2ts エンコーダーと同じ作り（v1.39.0 から）。avs・録画・エンコードには関係しない
+# 見た目(色)
+# ----------------------------------------------------------------------
+# 「設定」→「見た目(色)」で選ぶ。色のちがいだけに頼らないように、一覧には ○・× や言葉も、これまでどおり出す。
+#   light_blue  … 白地に青(はじめの設定)
+#   light_green … 生成りの地に緑
+#   dark        … 暗い背景
+#   universal   … 色の見え方がちがっても区別しやすい色(青とオレンジ。赤と緑の組み合わせを使わない)
+#   classic     … これまでの見た目(Windows の標準の部品のまま)
+UI_THEME_SETTING = "ui_theme"
+UI_THEME_DEFAULT = "light_blue"
+UI_THEME_CLASSIC = "classic"
+_WIN = sys.platform == "win32"
+
+UI_THEMES: dict = {
+    "light_blue": dict(
+        bad="#c0392b", good="#1d6b3f", note="#8a5a00", faint="#8590a2",
+        label="ライト(青)", bg="#f3f5f9", card="#ffffff", text="#1f2733", muted="#5f6b7c", line="#d5dbe5",
+        accent="#2863d9", accent_hover="#1f54c2", accent_text="#ffffff", button="#ffffff", button_hover="#eaf0fb",
+        head="#e6ebf3", select="#2863d9", select_text="#ffffff", field="#ffffff", danger="#c93a32",
+        ok_bg="#e7f5ec", ok_fg="#1d6b3f", ng_bg="#fde8e6", ng_fg="#a3261f", warn_bg="#fff3d1", warn_fg="#7a5300",
+        todo_bg="#ffffff", todo_fg="#1f2733", busy="#1f5fd6", title="#1f5fd6", tip_bg="#fffbe6", tip_fg="#1f2733"),
+    "light_green": dict(
+        bad="#b8452f", good="#2c6a36", note="#7d5800", faint="#8f897d",
+        label="ライト(緑)", bg="#f6f4ef", card="#ffffff", text="#2b2a27", muted="#6b665c", line="#ddd7cb",
+        accent="#17755b", accent_hover="#125f4a", accent_text="#ffffff", button="#ffffff", button_hover="#e9f4f0",
+        head="#ece8df", select="#17755b", select_text="#ffffff", field="#ffffff", danger="#b8452f",
+        ok_bg="#e9f4ea", ok_fg="#2c6a36", ng_bg="#fbe9e4", ng_fg="#9c3520", warn_bg="#fdf1cf", warn_fg="#755200",
+        todo_bg="#ffffff", todo_fg="#2b2a27", busy="#17755b", title="#17755b", tip_bg="#fffbe6", tip_fg="#2b2a27"),
+    "dark": dict(
+        bad="#ff8a80", good="#8fe0ad", note="#f2cd7a", faint="#8b95a6",
+        label="ダーク", bg="#1e2229", card="#262b34", text="#e4e8ef", muted="#a3adbd", line="#3b4350",
+        accent="#2f66c9", accent_hover="#3b74d8", accent_text="#ffffff", button="#2f3642", button_hover="#3a4352",
+        head="#2a303a", select="#2f66c9", select_text="#ffffff", field="#171a20", danger="#ff7a70",
+        ok_bg="#20352a", ok_fg="#8fe0ad", ng_bg="#40262a", ng_fg="#ffa39b", warn_bg="#3d3420", warn_fg="#f2cd7a",
+        todo_bg="#262b34", todo_fg="#e4e8ef", busy="#8ab4ff", title="#8ab4ff", tip_bg="#3a4352", tip_fg="#e4e8ef"),
+    "universal": dict(
+        bad="#b84a00", good="#00507d", note="#5c4a00", faint="#808080",
+        label="色覚にやさしい(青とオレンジ)", bg="#f4f5f7", card="#ffffff", text="#1a1a1a", muted="#5c5c5c", line="#cfd4da",
+        accent="#0072b2", accent_hover="#005f95", accent_text="#ffffff", button="#ffffff", button_hover="#e6f1f8",
+        head="#e4e8ed", select="#0072b2", select_text="#ffffff", field="#ffffff", danger="#b84a00",
+        ok_bg="#e3f0f9", ok_fg="#00507d", ng_bg="#fde9dc", ng_fg="#9a3d00", warn_bg="#fff4c2", warn_fg="#5c4a00",
+        todo_bg="#ffffff", todo_fg="#1a1a1a", busy="#0072b2", title="#0072b2", tip_bg="#fffbe6", tip_fg="#1a1a1a"),
+    # これまでの見た目: ttk の部品には手を付けない。下の色は、これまでアプリの中に直接書いてあった色と、Windows の標準の色
+    UI_THEME_CLASSIC: dict(
+        bad="#b00020", good="#2e7d32", note="#b25e00", faint="#888888",
+        label="これまでの見た目", bg="SystemButtonFace" if _WIN else "#d9d9d9", card="SystemWindow" if _WIN else "#ffffff",
+        text="SystemWindowText" if _WIN else "#000000", muted="#666666", line="#a0a0a0",
+        accent="#0050c8", accent_hover="#0050c8", accent_text="#ffffff", button="#e1e1e1", button_hover="#e5f1fb",
+        head="#f0f0f0", select="SystemHighlight" if _WIN else "#4a6984", select_text="SystemHighlightText" if _WIN else "#ffffff",
+        field="SystemWindow" if _WIN else "#ffffff", danger="#9c0006",
+        ok_bg="#c6efce", ok_fg="#006100", ng_bg="#ffc7ce", ng_fg="#9c0006", warn_bg="#fff2cc", warn_fg="#7f6000",
+        todo_bg="#ffc7ce", todo_fg="#9c0006", busy="#0050c8", title="#0050c8", tip_bg="#ffffe1", tip_fg="#000000"),
+}
+UI_THEME_ORDER = ["light_blue", "light_green", "dark", "universal", UI_THEME_CLASSIC]
+_ui_state = {"key": UI_THEME_CLASSIC, "native": None, "images": {}, "bound": False, "bold": None}
+
+
+
+def normalize_ui_theme(value):
+    """設定に入っている見た目の名前を、使える名前にする(知らない名前や、形のおかしい値は、はじめの設定に)"""
+    return value if isinstance(value, str) and value in UI_THEMES else UI_THEME_DEFAULT
+
+
+def ui_theme_key():
+    return _ui_state["key"]
+
+
+def ui_color(role):
+    """いまの見た目での、役目ごとの色(ok_bg・ng_fg・muted など)。部品を作るときに、色を直接書かずに、これで聞く"""
+    return UI_THEMES[_ui_state["key"]][role]
+
+
+def _hex_rgb(color):
+    return int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
+
+
+def mix_color(a, b, t):
+    """a と b を、t(0〜1)の割合でまぜた色"""
+    return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(_hex_rgb(a), _hex_rgb(b)))
+
+
+def color_contrast(a, b):
+    """2つの色の、明るさの比(1〜21。文字と背景なら、4.5 以上あると読みやすい)"""
+    def luminance(color):
+        parts = []
+        for value in _hex_rgb(color):
+            c = value / 255
+            parts.append(c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
+        return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+    high, low = sorted((luminance(a), luminance(b)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+def _segment_distance(px, py, ax, ay, bx, by):
+    dx, dy = bx - ax, by - ay
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)))
+    return ((px - ax - t * dx) ** 2 + (py - ay - t * dy) ** 2) ** 0.5
+
+
+def _rounded_pixels(size, radius, fill, border, outside, check = None):
+    """角の丸い四角の、点ごとの色(ボタンやチェックボックスの下地)。check があれば、その色でチェックの印を重ねる"""
+    rows = []
+    for y in range(size):
+        row = []
+        for x in range(size):
+            px, py = x + 0.5, y + 0.5
+            cx, cy = min(max(px, radius), size - radius), min(max(py, radius), size - radius)
+            corner = ((px - cx) ** 2 + (py - cy) ** 2) ** 0.5
+            edge = min(px, py, size - px, size - py) if corner == 0 else radius - corner
+            if edge <= -0.5:
+                color = outside
+            elif edge < 0.5:
+                color = mix_color(outside, border, edge + 0.5)
+            elif edge < 1.5:
+                color = mix_color(border, fill, edge - 0.5)
+            else:
+                color = fill
+            if check is not None:
+                s = size / 16.0
+                d = min(_segment_distance(px, py, 4.0 * s, 8.4 * s, 6.8 * s, 11.2 * s),
+                        _segment_distance(px, py, 6.8 * s, 11.2 * s, 12.2 * s, 5.0 * s))
+                cover = max(0.0, min(1.0, 1.4 * s - d))
+                if cover > 0:
+                    color = mix_color(color, check, cover)
+            row.append(color)
+        rows.append(row)
+    return rows
+
+
+def _ui_image(root, name, *args):
+    """角丸の絵を作る(同じものは、1回だけ作って使いまわす。絵は、どこかで持っていないと消えるので、ここで持つ)"""
+    images = _ui_state["images"]
+    if name not in images:
+        pixels = _rounded_pixels(*args)
+        image = tk.PhotoImage(master=root, width=len(pixels), height=len(pixels))
+        image.put(" ".join("{" + " ".join(row) + "}" for row in pixels))
+        images[name] = image
+    return images[name]
+
+
+# tk の部品(ttk でないもの)の色。部品の種類ごとに、どの項目を、どの役目の色にするか
+_TK_PLAIN = {"background": "bg", "foreground": "text", "highlightbackground": "bg", "activebackground": "bg",
+             "activeforeground": "text"}
+_TK_FIELD = {"background": "field", "foreground": "text", "insertbackground": "text", "selectbackground": "select",
+             "selectforeground": "select_text", "highlightbackground": "bg"}
+_TK_CLASS_ROLES = {"Tk": _TK_PLAIN, "Toplevel": _TK_PLAIN, "Frame": _TK_PLAIN, "Labelframe": _TK_PLAIN, "Label": _TK_PLAIN,
+                   "Message": _TK_PLAIN, "Checkbutton": _TK_PLAIN, "Radiobutton": _TK_PLAIN, "Canvas": _TK_PLAIN,
+                   "Text": _TK_FIELD, "Listbox": _TK_FIELD, "Entry": _TK_FIELD}
+_TK_OPTION_NAMES = {"background": "background", "foreground": "foreground", "highlightbackground": "highlightBackground",
+                    "activebackground": "activeBackground", "activeforeground": "activeForeground",
+                    "insertbackground": "insertBackground", "selectbackground": "selectBackground",
+                    "selectforeground": "selectForeground"}
+
+
+def _recolor_tk_widgets(widget, old, new):
+    """
+    すでにある tk の部品(ログの欄、ウインドウの地など)の色を、新しい見た目に合わせる。
+    前の見た目の色のままになっている項目だけを変える(プラグインなどが、わざわざ決めた色は、そのままにする)。
+    """
+    try:
+        roles = _TK_CLASS_ROLES.get(widget.winfo_class())
+        if roles:
+            for option, role in roles.items():
+                try:
+                    if widget.winfo_rgb(widget.cget(option)) == widget.winfo_rgb(old[role]):
+                        widget.configure(**{option: new[role]})
+                except tk.TclError:
+                    pass                     # この部品には、その項目が無い
+        for child in widget.winfo_children():
+            _recolor_tk_widgets(child, old, new)
+    except tk.TclError:
+        pass
+
+
+def _dark_title_bar(window, dark):
+    """Windows: タイトルバーを、暗い見た目に合わせる(できない Windows では、何もしない)"""
+    if not _WIN:
+        return
+    try:
+        import ctypes
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
+        value = ctypes.c_int(1 if dark else 0)
+        for attribute in (20, 19):           # DWMWA_USE_IMMERSIVE_DARK_MODE(新しい Windows は 20、古い Windows 10 は 19)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value)) == 0:
+                break
+    except Exception:
+        pass
+
+
+def _configure_ttk(root, style, key):
+    """ttk の部品の見た目を、key の色で作る(classic 以外)"""
+    import tkinter.font as tkfont
+    p = UI_THEMES[key]
+    if _ui_state.get("bold") is None:            # 太字(見出し・目立たせるボタン)。ふつうの字と同じ書体で、太さだけ変える
+        _ui_state["bold"] = tkfont.Font(root=root, name="ui_bold_font", exists=False,
+                                        **dict(tkfont.nametofont("TkDefaultFont").actual(), weight="bold"))
+    bold = "ui_bold_font"
+    bg = p["bg"]
+    style.configure(".", background=bg, foreground=p["text"], bordercolor=p["line"], darkcolor=p["line"], lightcolor=p["line"],
+                    troughcolor=bg, focuscolor=p["accent"], insertcolor=p["text"], fieldbackground=p["field"],
+                    selectbackground=p["select"], selectforeground=p["select_text"])
+    style.map(".", foreground=[("disabled", mix_color(p["muted"], bg, 0.35))])
+    style.configure("TFrame", background=bg)
+    style.configure("TLabel", background=bg, foreground=p["text"])
+    style.configure("TPanedwindow", background=bg)
+    style.configure("TSeparator", background=p["line"])
+    style.configure("TSizegrip", background=bg)
+
+    # ---- ボタン: 角の丸い絵を、下地にする
+    def button(name, fill, hover, border, text, bold_text=False):
+        off_fill, off_border = mix_color(fill, bg, 0.65), mix_color(border, bg, 0.55)
+        prefix = f"{key}.{name}"
+        normal = _ui_image(root, prefix + ".n", 24, 6, fill, border, bg)
+        element = prefix + ".bg"
+        if element not in style.element_names():
+            style.element_create(
+                element, "image", normal,
+                ("disabled", _ui_image(root, prefix + ".d", 24, 6, off_fill, off_border, bg)),
+                ("pressed", _ui_image(root, prefix + ".p", 24, 6, mix_color(hover, p["text"], 0.10), border, bg)),
+                ("active", _ui_image(root, prefix + ".a", 24, 6, hover, border, bg)),
+                ("focus", _ui_image(root, prefix + ".f", 24, 6, fill, p["accent"] if border != p["accent"] else p["text"], bg)),
+                border=8, sticky="nsew")
+        style.layout(name, [(element, {"sticky": "nsew", "children": [
+            ("Button.padding", {"sticky": "nsew", "children": [("Button.label", {"sticky": "nsew"})]})]})])
+        style.configure(name, foreground=text, background=bg, padding=(10, 1), width=0, anchor="center",
+                        font=bold if bold_text else "TkDefaultFont")
+        style.map(name, foreground=[("disabled", mix_color(p["muted"], bg, 0.35))])
+
+    button("TButton", p["button"], p["button_hover"], p["line"], p["text"])
+    button("Accent.TButton", p["accent"], p["accent_hover"], p["accent"], p["accent_text"], bold_text=True)
+    button("Danger.TButton", p["button"], mix_color(p["danger"], p["button"], 0.85), mix_color(p["danger"], bg, 0.4), p["danger"])
+
+    # ---- チェックボックス: ✓ の印
+    check = f"{key}.check"
+    if check not in style.element_names():
+        off_border = mix_color(p["muted"], bg, 0.5)
+        style.element_create(
+            check, "image", _ui_image(root, check + ".n", 16, 3.5, p["field"], p["muted"], bg),
+            ("disabled", "selected", _ui_image(root, check + ".ds", 16, 3.5, off_border, off_border, bg, p["field"])),
+            ("disabled", _ui_image(root, check + ".d", 16, 3.5, mix_color(p["field"], bg, 0.6), off_border, bg)),
+            ("selected", _ui_image(root, check + ".s", 16, 3.5, p["accent"], p["accent"], bg, p["accent_text"])),
+            ("active", _ui_image(root, check + ".a", 16, 3.5, p["button_hover"], p["accent"], bg)),
+            sticky="w", width=23)                # 絵は16。右の残りが、文字とのすき間になる
+    style.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nsew", "children": [
+        (check, {"side": "left", "sticky": "w"}),
+        ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [("Checkbutton.label", {"sticky": "nsew"})]})]})])
+    for name in ("TCheckbutton", "TRadiobutton"):
+        style.configure(name, background=bg, foreground=p["text"], indicatorbackground=p["field"], indicatorforeground=p["accent"],
+                        upperbordercolor=p["muted"], lowerbordercolor=p["muted"], indicatormargin=(2, 2, 6, 2), focuscolor=p["accent"])
+        style.map(name, background=[("active", bg)], foreground=[("disabled", mix_color(p["muted"], bg, 0.35))],
+                  indicatorbackground=[("pressed", p["button_hover"])],
+                  upperbordercolor=[("selected", p["accent"])], lowerbordercolor=[("selected", p["accent"])])
+
+    # ---- 入力欄
+    style.configure("TEntry", fieldbackground=p["field"], foreground=p["text"], bordercolor=p["line"], lightcolor=p["field"],
+                    darkcolor=p["field"], padding=3)
+    style.map("TEntry", bordercolor=[("focus", p["accent"])], lightcolor=[("focus", p["accent"])], darkcolor=[("focus", p["accent"])],
+              fieldbackground=[("readonly", bg), ("disabled", bg)])
+    for name in ("TCombobox", "TSpinbox"):
+        style.configure(name, fieldbackground=p["field"], background=p["button"], foreground=p["text"], arrowcolor=p["muted"],
+                        bordercolor=p["line"], lightcolor=p["field"], darkcolor=p["field"], padding=3, arrowsize=14)
+        style.map(name, fieldbackground=[("readonly", p["field"]), ("disabled", bg)], foreground=[("readonly", p["text"])],
+                  selectbackground=[("readonly", p["field"])], selectforeground=[("readonly", p["text"])],
+                  bordercolor=[("focus", p["accent"])], background=[("active", p["button_hover"])],
+                  arrowcolor=[("disabled", mix_color(p["muted"], bg, 0.5))])
+
+    # ---- 枠・タブ
+    style.configure("TLabelframe", background=bg, bordercolor=p["line"], lightcolor=bg, darkcolor=bg, relief="solid", borderwidth=1)
+    style.configure("TLabelframe.Label", background=bg, foreground=p["title"], font=bold)
+    style.configure("TNotebook", background=bg, bordercolor=p["line"], lightcolor=bg, darkcolor=bg, tabmargins=(8, 6, 8, 0))
+    style.configure("TNotebook.Tab", background=bg, foreground=p["muted"], padding=(14, 5), bordercolor=bg, lightcolor=bg,
+                    darkcolor=bg, focuscolor=bg)
+    style.map("TNotebook.Tab", background=[("selected", p["card"]), ("active", p["button_hover"])],
+              foreground=[("selected", p["title"])], bordercolor=[("selected", p["line"])],
+              lightcolor=[("selected", p["card"])], font=[("selected", bold)], expand=[("selected", (0, 0, 0, 0))])
+
+    # ---- 一覧
+    try:
+        row_height = int(tkfont.nametofont("TkDefaultFont").metrics("linespace")) + 9      # 字の大きさ(画面の拡大率)に合わせる
+    except (tk.TclError, TypeError, ValueError):
+        row_height = 25
+    style.configure("Treeview", background=p["card"], fieldbackground=p["card"], foreground=p["text"], rowheight=max(22, row_height),
+                    bordercolor=p["line"], lightcolor=p["card"], darkcolor=p["card"], borderwidth=1)
+    style.map("Treeview", background=[("selected", p["select"])], foreground=[("selected", p["select_text"])])
+    style.configure("Treeview.Heading", background=p["head"], foreground=p["text"], font=bold, relief="flat", padding=(6, 5),
+                    bordercolor=p["line"], lightcolor=p["head"], darkcolor=p["head"])
+    style.map("Treeview.Heading", background=[("active", mix_color(p["head"], p["accent"], 0.14))])
+
+    # ---- スクロールバー(細く、矢印なし)・進み具合
+    thumb = mix_color(p["muted"], bg, 0.45)
+    for orient in ("Vertical", "Horizontal"):
+        style.layout(f"{orient}.TScrollbar", [(f"{orient}.Scrollbar.trough", {"sticky": "nsew", "children": [
+            (f"{orient}.Scrollbar.thumb", {"expand": "1", "sticky": "nsew"})]})])
+    style.configure("TScrollbar", background=thumb, troughcolor=bg, bordercolor=bg, lightcolor=thumb, darkcolor=thumb,
+                    arrowsize=12, gripcount=0)
+    style.map("TScrollbar", background=[("active", p["muted"])], lightcolor=[("active", p["muted"])], darkcolor=[("active", p["muted"])])
+    style.configure("TProgressbar", background=p["accent"], troughcolor=p["head"], bordercolor=p["head"], lightcolor=p["accent"],
+                    darkcolor=p["accent"])
+    style.configure("TScale", background=bg, troughcolor=p["head"])
+
+
+def apply_ui_theme(root, key):
+    """
+    見た目を key に切りかえる(起動のときと、「設定」→「見た目(色)」で選んだとき)。
+    ttk の部品は、その場で変わる。tk の部品は、すでにあるものは色を合わせなおし、これから作るものは、はじめからその色になる。
+    """
+    key = normalize_ui_theme(key)
+    old, new = UI_THEMES[_ui_state["key"]], UI_THEMES[key]
+    style = ttk.Style(root)
+    if _ui_state["native"] is None:
+        _ui_state["native"] = style.theme_use()          # もともとの見た目(Windows なら vista)
+    if key == UI_THEME_CLASSIC:
+        style.theme_use(_ui_state["native"])
+    else:
+        style.theme_use("clam")
+        _configure_ttk(root, style, key)
+    for widget_class, roles in _TK_CLASS_ROLES.items():
+        if widget_class == "Tk":
+            continue
+        for option, role in roles.items():
+            root.option_add(f"*{widget_class}.{_TK_OPTION_NAMES[option]}", new[role])
+    for option, role in (("background", "field"), ("foreground", "text"), ("selectBackground", "select"),
+                         ("selectForeground", "select_text")):
+        root.option_add(f"*TCombobox*Listbox.{option}", new[role])
+    _recolor_tk_widgets(root, old, new)
+    _ui_state["key"] = key
+    dark = key == "dark"
+    if not _ui_state["bound"]:
+        _ui_state["bound"] = True
+
+        def on_map(event):
+            try:
+                if _ui_state["key"] == "dark" and event.widget.winfo_class() in ("Toplevel", "Tk"):
+                    _dark_title_bar(event.widget, True)
+            except Exception:
+                pass                         # tkinter の知らない部品(メニューなど)
+        root.bind_all("<Map>", on_map, add="+")
+    for window in [root] + [w for w in root.winfo_children() if w.winfo_class() == "Toplevel"]:
+        _dark_title_bar(window, dark)
+
+
+
+
+def _recolor_ttk_text(widget, old, new):
+    """ttk の文字のうち、役目の色（うすい字・知らせの色）で出しているものを、新しい見た目の色に合わせる"""
+    try:
+        if widget.winfo_class() in ("TLabel", "TCheckbutton", "TRadiobutton"):
+            try:
+                cur = str(widget.cget("foreground"))
+                if cur:
+                    rgb = widget.winfo_rgb(cur)
+                    for role in ("muted", "faint", "bad", "good", "note"):
+                        if rgb == widget.winfo_rgb(old[role]):
+                            widget.configure(foreground=new[role])
+                            break
+            except tk.TclError:
+                pass
+        for child in widget.winfo_children():
+            _recolor_ttk_text(child, old, new)
+    except tk.TclError:
+        pass
+
+
+def read_ui_theme():
+    """設定ファイルに入っている見た目の名前（無ければ、はじめの見た目）"""
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            return normalize_ui_theme(json.load(f).get(UI_THEME_SETTING))
+    except (OSError, ValueError, AttributeError):
+        return UI_THEME_DEFAULT
 
 # 動画ごとの設定とプリセットをまとめて保存するファイル（ツールと同じフォルダに1つだけ）
 RECORD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -4895,7 +5268,7 @@ class RecordWindow:
         self.c_down.pack(side="left")
         self.b_direct = ttk.Button(drow, text="選ぶ…", command=self.choose_direct)
         self.b_direct.pack(side="left", padx=6)
-        self.l_direct = ttk.Label(self.g_direct, text="", foreground="#666666", wraplength=330, justify="left")
+        self.l_direct = ttk.Label(self.g_direct, text="", foreground=ui_color("muted"), wraplength=330, justify="left")
         self.l_direct.grid(row=1, column=1, sticky="w", padx=(0, 8), pady=(0, 4))
         ToolTip(self.c_down, "ふだんは、チェックなしで使います：取得プログラムは、テープ工房の本体に入っているものを使います\n"
                              "（本体を更新すると、取得プログラムも一緒に新しくなります。場所を選ぶ必要はありません）。\n"
@@ -4932,21 +5305,21 @@ class RecordWindow:
         self.combos["audio"].bind("<<ComboboxSelected>>", lambda e: self.restart_idle())
         self.combos["pin"].bind("<<ComboboxSelected>>", lambda e: self.restart_idle())
         self.combos["codec"].bind("<<ComboboxSelected>>", lambda e: self.on_codec())
-        self.codec_note = ttk.Label(f, text=REC_CODECS[0][2], foreground="#666", wraplength=330, justify="left")
+        self.codec_note = ttk.Label(f, text=REC_CODECS[0][2], foreground=ui_color("muted"), wraplength=330, justify="left")
         self.codec_note.grid(row=4, column=1, sticky="w", padx=(0, 8))
         ttk.Label(f, text="保存するフォルダ").grid(row=5, column=0, sticky="w", padx=8, pady=3)
         drow = ttk.Frame(f)
         drow.grid(row=5, column=1, sticky="ew", padx=(0, 8), pady=3)
         ttk.Entry(drow, textvariable=self.v_dir).pack(side="left", fill="x", expand=True)
         ttk.Button(drow, text="選ぶ…", command=self.choose_dir).pack(side="left", padx=(4, 0))
-        self.space_note = ttk.Label(f, text="", foreground="#666", wraplength=330, justify="left")
+        self.space_note = ttk.Label(f, text="", foreground=ui_color("muted"), wraplength=330, justify="left")
         self.space_note.grid(row=6, column=1, sticky="w", padx=(0, 8), pady=(0, 4))
         ttk.Label(f, text="音声").grid(row=7, column=0, sticky="w", padx=8, pady=3)
         arow = ttk.Frame(f)
         arow.grid(row=7, column=1, sticky="w", pady=3)
         self.s_delay = ttk.Spinbox(arow, from_=-REC_DELAY_MAX, to=REC_DELAY_MAX, increment=1, textvariable=self.v_delay, width=6)
         self.s_delay.pack(side="left")
-        ttk.Label(arow, text="ミリ秒 遅らせる（音声は加工しません）", foreground="#666").pack(side="left", padx=(6, 0))
+        ttk.Label(arow, text="ミリ秒 遅らせる（音声は加工しません）", foreground=ui_color("muted")).pack(side="left", padx=(6, 0))
         ToolTip(self.s_delay, "録画するファイルの音声を、映像に対してずらします（アマレコTV の「音声遅延」と同じ向き）。\n"
                               "プラスにすると音声が遅れ、マイナスにすると音声が進みます。0 なら、ずらしません。\n"
                               "音声は、機器から届いたまま保存します。伸び縮みや、途中の無音の追加はしません。\n"
@@ -5145,9 +5518,9 @@ class RecordWindow:
         self.c_sound.pack(side="left", padx=(10, 0))
         self.b_idle = ttk.Button(prow, text="映像を出す（録画しない）", command=self.toggle_idle)
         self.b_idle.pack(side="right")
-        self.live_note = ttk.Label(left, text="", foreground="#666", wraplength=460, justify="left")
+        self.live_note = ttk.Label(left, text="", foreground=ui_color("muted"), wraplength=460, justify="left")
         self.live_note.pack(side="bottom", anchor="w", pady=(0, 8))
-        self.pv_note = ttk.Label(left, text="", foreground="#666", wraplength=460, justify="left")
+        self.pv_note = ttk.Label(left, text="", foreground=ui_color("muted"), wraplength=460, justify="left")
         self.pv_note.pack(side="bottom", anchor="w", pady=(0, 2))
         ToolTip(self.meter, "左・右：音量です。白い線は、直前のいちばん大きかった所（ピーク）。数字が赤いときは、ほぼ最大（0 dB）に届いています。\n"
                             "位相：左右の音の似かたです。右いっぱい（+1）＝ 左右が同じ音（モノラルのテープ）、まん中（0）＝ ばらばら、\n"
@@ -5386,12 +5759,12 @@ class RecordWindow:
         est = self.space_estimate()
         try:
             if est is None:
-                self.space_note.config(foreground="#b00020", text="保存するフォルダが見つかりません。")
+                self.space_note.config(foreground=ui_color("bad"), text="保存するフォルダが見つかりません。")
                 return
             free, secs, rate = est
             measured = self.v_codec.get() in self.rate_seen
             low = secs < 3600
-            self.space_note.config(foreground="#b00020" if low else "#666", text=(
+            self.space_note.config(foreground=ui_color("bad") if low else ui_color("muted"), text=(
                 f"空き {free:,.1f} GB：この形式で あと 約 {fmt_dur(secs)} 録れます"
                 f"（毎秒 約 {rate:.1f} MB。{'この PC で録った実績' if measured else '目安'}。"
                 f"空きが {REC_MIN_FREE_GB:g} GB を切ると、ファイルを閉じて自動で止めます）"))
@@ -6673,7 +7046,7 @@ class RecordWindow:
                 text += (f"\nテープが終わったようです：{fmt_clock(ew['found'])} ごろから（{ew['why']}。目安）。"
                          "よければ「■ 止める」を押してください。")
             self.stat.config(text="\n".join(lines))
-            self.health.config(text=text, foreground="#b00020" if bad else "#2e7d32")
+            self.health.config(text=text, foreground=ui_color("bad") if bad else ui_color("good"))
         except tk.TclError:
             pass
 
@@ -6738,7 +7111,7 @@ class RecordWindow:
                         try:
                             self.set_busy(False)
                             self.b_copy.config(state="normal")
-                            self.msg.config(foreground="#b00020", text="録画は終わりましたが、結果をまとめる途中で失敗しました。"
+                            self.msg.config(foreground=ui_color("bad"), text="録画は終わりましたが、結果をまとめる途中で失敗しました。"
                                             "「結果をコピー」を押して、内容を貼り付けてください。\n" + tb.strip().splitlines()[-1])
                         except tk.TclError:
                             pass
@@ -6794,7 +7167,7 @@ class RecordWindow:
             if not getattr(self, "poll_err", ""):
                 self.poll_err = traceback.format_exc()
                 try:
-                    self.msg.config(foreground="#b00020", text="表示の途中で失敗しました（録画は続いています）：" + self.poll_err.strip().splitlines()[-1])
+                    self.msg.config(foreground=ui_color("bad"), text="表示の途中で失敗しました（録画は続いています）：" + self.poll_err.strip().splitlines()[-1])
                 except tk.TclError:
                     pass
             try:
@@ -6997,7 +7370,7 @@ class RecordWindow:
             self.b_copy.config(state="normal")
             self.b_add.config(state="normal" if ok else "disabled")
             self.pv_note.config(text="")
-            self.msg.config(foreground="" if (ok and not job.get("bad")) else "#b00020", text=(
+            self.msg.config(foreground="" if (ok and not job.get("bad")) else ui_color("bad"), text=(
                 (f"{job['stop_reason']}。\n" if job.get("stop_reason") else "")
                 + f"録画が終わりました（{fmt_dur(took)}）：{job['out']}\n"
                 + ("一覧に追加しました。" if added else "「録れた動画を一覧に追加」で、一覧に入れられます。")
@@ -7274,7 +7647,7 @@ class RecordWindow:
                 self.msg.config(foreground="", text=f"音声を取り出しました：{o}（{os.path.getsize(o) / 1024 ** 2:,.0f} MB）")
             except (tk.TclError, OSError):
                 pass
-        self.app.run_in_background(work, done, lambda e: self.msg.config(foreground="#b00020", text=f"音声を取り出せませんでした：{e}"))
+        self.app.run_in_background(work, done, lambda e: self.msg.config(foreground=ui_color("bad"), text=f"音声を取り出せませんでした：{e}"))
 
     def find_streaks(self):
         """録画した動画から、横に走る筋（乱れ）のある所を探す。見るだけ（動画は変えない）"""
@@ -7350,7 +7723,7 @@ class RecordWindow:
         def fail(e):
             end()
             try:
-                self.msg.config(foreground="#b00020", text=f"乱れを調べられませんでした：{e}")
+                self.msg.config(foreground=ui_color("bad"), text=f"乱れを調べられませんでした：{e}")
             except tk.TclError:
                 pass
         tick()
@@ -7461,7 +7834,7 @@ class RecordWindow:
             try:
                 self.b_copy.config(state="normal")
                 self.b_add.config(state="normal")
-                self.msg.config(foreground="#b00020" if warn else "", text=(
+                self.msg.config(foreground=ui_color("bad") if warn else "", text=(
                     f"まとめました：{out}\n"
                     + ("気をつける点：" + "／".join(warn) + "。「結果をコピー」でくわしい内容を見られます。" if warn else
                        "音声は1サンプルも変わっていません（読み直して確かめました）。「録れた動画を一覧に追加」で一覧に入れられます。")))
@@ -7471,7 +7844,7 @@ class RecordWindow:
         def fail(e):
             end()
             try:
-                self.msg.config(foreground="#b00020", text=f"まとめられませんでした：{e}")
+                self.msg.config(foreground=ui_color("bad"), text=f"まとめられませんでした：{e}")
             except tk.TclError:
                 pass
         tick()
@@ -7581,7 +7954,7 @@ class AssistWindow:
         self.split_scale = ttk.Scale(srow, from_=0.0, to=1.0, variable=self.split,
                                      command=lambda e: self.render())   # 待たずに、バーと同時に線を動かす
         self.split_scale.pack(side="left", fill="x", expand=True, padx=6)
-        self.legend = ttk.Label(left, foreground="#666", text=(
+        self.legend = ttk.Label(left, foreground=ui_color("muted"), text=(
             "赤の斜線＝白飛び ／ 青の斜線＝黒潰れ ／ オレンジの横線＝色の張り付き ／ 黄色の点線の外＝判定しない所（VHSの端の縁など）\n"
             "画像をクリック＝下で選んだ見本に登録（○＝肌 ／ □＝白・グレー） ／ 右クリック＝近くの見本を消す"))
         self.legend.pack(anchor="w", pady=(2, 0))
@@ -7596,7 +7969,7 @@ class AssistWindow:
         rrow.pack(fill="x", pady=(4, 0))
         self.b_real = ttk.Button(rrow, text="この場面を、実際の AviSynth で確かめる", command=self.start_real)
         self.b_real.pack(side="left", anchor="n")
-        self.real_label = ttk.Label(rrow, text="", wraplength=560, justify="left", foreground="#666")
+        self.real_label = ttk.Label(rrow, text="", wraplength=560, justify="left", foreground=ui_color("muted"))
         self.real_label.pack(side="left", padx=8, fill="x", expand=True)
         rrow.bind("<Configure>", lambda e: self.real_label.config(wraplength=max(240, e.width - self.b_real.winfo_width() - 24)))
 
@@ -7623,8 +7996,8 @@ class AssistWindow:
                              ("b", "黒は演出", 60), ("w", "白は演出", 60)):
             self.tree.heading(c, text=text)
             self.tree.column(c, width=wid, minwidth=40, anchor="center", stretch=(c == "t"))
-        self.tree.tag_configure("warn", foreground="#b00020")
-        self.tree.tag_configure("muted", foreground="#888")
+        self.tree.tag_configure("warn", foreground=ui_color("bad"))
+        self.tree.tag_configure("muted", foreground=ui_color("faint"))
         tsb = ttk.Scrollbar(tbox, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=tsb.set)
         tsb.pack(side="right", fill="y")
@@ -7662,7 +8035,7 @@ class AssistWindow:
 
         f4 = ttk.LabelFrame(side, text="色の濃さ（色相・彩度・色かぶり）")
         f4.pack(fill="x", pady=(0, 6))
-        self.inherit_label = ttk.Label(f4, text="", wraplength=430, justify="left", foreground=WARN_COLOR)
+        self.inherit_label = ttk.Label(f4, text="", wraplength=430, justify="left", foreground=ui_color("note"))
         self.color_label = ttk.Label(f4, text="", wraplength=430, justify="left")
         self.color_label.pack(anchor="w", padx=6, pady=(6, 2))
         r4 = ttk.Frame(f4)
@@ -7809,12 +8182,12 @@ class AssistWindow:
             n = self.cur
             if self.real_job:
                 self.b_real.config(state="disabled")
-                self.real_label.config(foreground="#666", text="実際の AviSynth で動かしています…（数秒〜数十秒かかります。ほかの操作はできます）")
+                self.real_label.config(foreground=ui_color("muted"), text="実際の AviSynth で動かしています…（数秒〜数十秒かかります。ほかの操作はできます）")
                 return
             self.b_real.config(state="normal" if (n is not None and n in self.raws) else "disabled")
             res = self.real.get(n) if n is not None else None
             if not res:
-                self.real_label.config(foreground="#b00020" if self.real_note else "#666", text=self.real_note or (
+                self.real_label.config(foreground=ui_color("bad") if self.real_note else ui_color("muted"), text=self.real_note or (
                     "今の設定の avs を、この場面のまわりだけ実際に動かして、プレビューと見比べます（設定・avs・エンコードには影響しません）。"))
                 return
             st = res["st"]
@@ -7834,7 +8207,7 @@ class AssistWindow:
                 text += "\n※このあと設定が変わっています。今の設定で確かめるには、もう一度押してください。"
             else:
                 text += "\n※輪郭や細かい所は、インターレース解除・リサイズ・CCD の分だけプレビューと違います。"
-            self.real_label.config(foreground="#b00020" if not ok else (WARN_COLOR if stale else "#666"), text=text)
+            self.real_label.config(foreground=ui_color("bad") if not ok else (ui_color("note") if stale else ui_color("muted")), text=text)
         except tk.TclError:
             pass
 
@@ -7961,7 +8334,7 @@ class AssistWindow:
                 self.b_repick.config(state="normal")
             if self.scan_note:
                 lines.append(self.scan_note)
-            self.scan_label.config(foreground=WARN_COLOR if warn else "", text=nb("\n".join(lines)))
+            self.scan_label.config(foreground=ui_color("note") if warn else "", text=nb("\n".join(lines)))
         except tk.TclError:
             pass
 
@@ -8170,7 +8543,7 @@ class AssistWindow:
             w.destroy()
         for text, bad in lines:
             ttk.Label(self.summary_box, text=nb(text), wraplength=430, justify="left",
-                      foreground="#b00020" if bad else "").pack(anchor="w")
+                      foreground=ui_color("bad") if bad else "").pack(anchor="w")
 
     def update_tree(self):
         info = self.app.cur_info()
@@ -8323,7 +8696,7 @@ class AssistWindow:
         if bad:
             lines.append("※プレビュー用の画像から計算した目安です（実際の結果とは少し違うことがあります）。"
                          "元の絵で、すでに上限いっぱいの色は数えていません。")
-        self.color_label.config(foreground="#b00020" if bad else "", text=nb("\n".join(lines)))
+        self.color_label.config(foreground=ui_color("bad") if bad else "", text=nb("\n".join(lines)))
 
     def apply_sat(self):
         if self.sat_rec is None:
@@ -8392,7 +8765,7 @@ class AssistWindow:
         if len(means) < 2:
             text += "\n※1点だけだと当てにならないことがあります。別の場面の肌も足してください。"
         text += "\n※作品によって肌の塗りは違います。参考画像があれば、そちらに合わせるのが確実です。"
-        self.skin_label.config(foreground="#b00020" if (not ok or grown) else "", text=nb(text))
+        self.skin_label.config(foreground=ui_color("bad") if (not ok or grown) else "", text=nb(text))
 
     # ----- 操作
     def on_tree_select(self):
@@ -8601,7 +8974,7 @@ class AssistWindow:
                 lines.append("※作品によっては、白い物にわざと色が付けてあります。使う前に、比較画像で確かめてください。")
         if auto:
             lines.append("自分で選ぶときは、下の「クリックで登録するもの」を「白・グレーの見本」にして、白や灰色のはずの所をクリックしてください。")
-        self.white_label.config(foreground="#b00020" if bad else "", text=nb("\n".join(lines)))
+        self.white_label.config(foreground=ui_color("bad") if bad else "", text=nb("\n".join(lines)))
 
     def apply_cast(self):
         if self.cast_rec is None:
@@ -8822,6 +9195,7 @@ class ScrollColumn:
 
 class App:
     def __init__(self, root):
+        apply_ui_theme(root, read_ui_theme())      # 部品を作る前に、見た目（色）を決める
         self.root = root
         root.title(APP_TITLE)
         # 画面に収まる大きさにする（ノートPCなど、画面が低くても下のボタンが隠れないように）
@@ -9039,8 +9413,7 @@ class App:
         v = self.vars
 
         # 上にタブ：「録画」と「エンコード」（v1.25.0 から。エンコードのタブの中身は、今までのメインの画面のまま）
-        st = ttk.Style()
-        st.configure("Main.TNotebook.Tab", padding=(22, 7), font=self.font_bold)
+        self.style_main_tabs()
         self.pages = ttk.Notebook(self.root, style="Main.TNotebook")
         self.pages.pack(fill="both", expand=True)
         self.tab_rec = ttk.Frame(self.pages)
@@ -9050,9 +9423,17 @@ class App:
         # タブの並びの右の空いた所に：更新・使い方・版番号（v1.38.0 から。どちらのタブからでも押せるように。前はエンコードのタブの下）
         top = ttk.Frame(self.root)
         top.place(relx=1.0, x=-10, y=5, anchor="ne")
-        self.upd_note = ttk.Label(top, text="", foreground="#b05a00")
+        self.upd_note = ttk.Label(top, text="", foreground=ui_color("note"))
         self.upd_note.pack(side="left", padx=(0, 8))
-        self.ver_label = ttk.Label(top, text=f"v{APP_VERSION}", foreground="#888")
+        self.v_theme = tk.StringVar(value=UI_THEMES[ui_theme_key()]["label"])
+        self.c_theme = ttk.Combobox(top, textvariable=self.v_theme, state="readonly", width=22,
+                                    values=[UI_THEMES[k]["label"] for k in UI_THEME_ORDER])
+        self.c_theme.pack(side="left", padx=(0, 8))
+        self.c_theme.bind("<<ComboboxSelected>>", lambda e: self.set_ui_theme())
+        ToolTip(self.c_theme, "見た目（色）を選びます。選ぶと、その場で変わります。\n"
+                              "「これまでの見た目」にすると、v1.38.0 までと同じ見た目に戻ります。\n"
+                              "録画やエンコードの中身には、関係しません。")
+        self.ver_label = ttk.Label(top, text=f"v{APP_VERSION}", foreground=ui_color("faint"))
         self.ver_label.pack(side="left", padx=(0, 6))
         self.b_update = ttk.Button(top, text="更新を確認", command=self.check_update)
         self.b_update.pack(side="left", padx=(0, 4))
@@ -9112,7 +9493,7 @@ class App:
         ttk.Button(btns, text="全部クリア", command=self.clear_all).pack(fill="x", pady=2)
         inner.columnconfigure(0, weight=1)
 
-        self.hint = ttk.Label(f1, foreground="#666")
+        self.hint = ttk.Label(f1, foreground=ui_color("muted"))
         self.hint.pack(anchor="w", padx=8, pady=(0, 6))
         self.update_hint()
 
@@ -9137,7 +9518,7 @@ class App:
         self.edit_label = ttk.Label(hrow, text="", font=self.font_bold)
         self.edit_label.pack(side="left")
         ttk.Button(hrow, text="補正アシスタント…", command=self.open_assistant).pack(side="right")
-        self.mixed_label = ttk.Label(f2, text="", foreground="#b00020")
+        self.mixed_label = ttk.Label(f2, text="", foreground=ui_color("bad"))
         self.mixed_label.grid(row=1, column=0, columnspan=3, sticky="w", padx=8)
 
         # コピー・貼り付け・全部に適用
@@ -9168,7 +9549,7 @@ class App:
         ttk.Combobox(f2, textvariable=v["source"], values=SOURCE_CHOICES,
                      state="readonly", width=26).grid(row=r, column=1, sticky="w", pady=4)
         ttk.Label(f2, text="※aviならAviSource、mp4/mkvなどはLWLibavVideoSource",
-                  foreground="#666").grid(row=r, column=2, sticky="w", padx=8)
+                  foreground=ui_color("muted")).grid(row=r, column=2, sticky="w", padx=8)
 
         r += 1
         ttk.Checkbutton(f2, text="インターレース解除（KFMDeint）",
@@ -9178,7 +9559,7 @@ class App:
         self.cb_field = ttk.Combobox(row, textvariable=v["field"], values=["TFF", "BFF"],
                                      state="readonly", width=6)
         self.cb_field.pack(side="left", padx=6)
-        ttk.Label(row, text="（VHSキャプチャは通常TFF）", foreground="#666").pack(side="left")
+        ttk.Label(row, text="（VHSキャプチャは通常TFF）", foreground=ui_color("muted")).pack(side="left")
 
         r += 1
         ttk.Checkbutton(f2, text="アニメを24pにする（QTGMC＋SRestore）",
@@ -9189,7 +9570,7 @@ class App:
         self.e_plug.pack(side="left", padx=6)
         ttk.Label(row, text="※区間を登録しているときは、右の「カット編集」で区間ごとに切り替え。\n"
                             "　ここは「全体」または「新しく登録する区間」の初期値になります。",
-                  foreground="#666", justify="left").pack(side="left")
+                  foreground=ui_color("muted"), justify="left").pack(side="left")
 
         r += 1
         self.c_sync = ttk.Checkbutton(f2, text="映像を音声に合わせる（試験）", variable=v["av_sync"])
@@ -9203,7 +9584,7 @@ class App:
                                   "　（たとえば 毎秒 29.97003 → 29.97015 コマ）。ずれが一定の速さで増える録画\n"
                                   "　（「ドライバを通さずに録る」の録画）に向いています。できあがりの速さの表示が、半端な値になります")
         r += 1
-        self.sync_note = ttk.Label(f2, text="", foreground="#666", wraplength=560, justify="left")
+        self.sync_note = ttk.Label(f2, text="", foreground=ui_color("muted"), wraplength=560, justify="left")
         self.sync_note.grid(row=r, column=1, columnspan=2, sticky="w")
         ToolTip(self.c_sync, "「録画」で録った動画用です。録画ファイルの横にある録画の記録（.録画の記録.json）を使って、\n"
                              "映像と音声が少しずつずれていく分を、映像のコマを抜く・足すことで合わせます。\n"
@@ -9235,12 +9616,12 @@ class App:
         ttk.Label(row, text="色相").pack(side="left")
         self.e_hue = make_spin(row, v["hue"], 1, -180, 180, 0, width=6)
         self.e_hue.pack(side="left", padx=(2, 0))
-        ttk.Label(row, text="（＋赤寄り／－緑寄り）", foreground="#666").pack(side="left", padx=(2, 12))
+        ttk.Label(row, text="（＋赤寄り／－緑寄り）", foreground=ui_color("muted")).pack(side="left", padx=(2, 12))
         ttk.Label(row, text="彩度").pack(side="left")
         self.e_sat = make_spin(row, v["sat"], 0.05, 0, 5, 2, width=6)
         self.e_sat.pack(side="left", padx=(2, 0))
-        ttk.Label(row, text="（1.0＝そのまま）", foreground="#666").pack(side="left", padx=2)
-        self.inherit_note = ttk.Label(row, text="", foreground=WARN_COLOR)
+        ttk.Label(row, text="（1.0＝そのまま）", foreground=ui_color("muted")).pack(side="left", padx=2)
+        self.inherit_note = ttk.Label(row, text="", foreground=ui_color("note"))
         self.inherit_note.pack(side="left", padx=(8, 0))
 
         r += 1
@@ -9256,7 +9637,7 @@ class App:
             e = make_spin(row, v[key], 1, -100, 100, 0, width=5)
             e.pack(side="left", padx=(4, 14))
             self.cast_widgets += [sc, e]
-        self.cast_note = ttk.Label(row, text="", foreground=WARN_COLOR)
+        self.cast_note = ttk.Label(row, text="", foreground=ui_color("note"))
         self.cast_note.pack(side="left")
 
         r += 1
@@ -9267,7 +9648,7 @@ class App:
         self.e_ccd = make_spin(row, v["ccd_th"], 1, 0, 100, 0, width=6)
         self.e_ccd.pack(side="left", padx=(2, 0))
         ttk.Label(row, text="（VirtualDubのCCDと同じもの・ツールに内蔵。大きいほど強く効く）",
-                  foreground="#666").pack(side="left", padx=6)
+                  foreground=ui_color("muted")).pack(side="left", padx=6)
 
         r += 1
         ttk.Checkbutton(f2, text="リサイズ（Spline36Resize）",
@@ -9276,7 +9657,7 @@ class App:
         self.e_w = make_spin(row, v["width"], 8, 16, 8192, 0, width=7); self.e_w.pack(side="left")
         ttk.Label(row, text=" × ").pack(side="left")
         self.e_h = make_spin(row, v["height"], 8, 16, 8192, 0, width=7); self.e_h.pack(side="left")
-        ttk.Label(row, text="（横 × 縦）", foreground="#666").pack(side="left", padx=6)
+        ttk.Label(row, text="（横 × 縦）", foreground=ui_color("muted")).pack(side="left", padx=6)
 
         r += 1
         ttk.Checkbutton(f2, text="色空間変換（BT.601 → BT.709）",
@@ -9284,7 +9665,7 @@ class App:
 
         r += 1
         ttk.Label(f2, text="※数字の欄は、クリックして ↑↓キー（Shiftで5倍）かマウスホイールで増減できます。",
-                  foreground="#666").grid(row=r, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 8))
+                  foreground=ui_color("muted")).grid(row=r, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 8))
 
         # --- 3・4. 保存先とエンコード（一度決めたらあまり触らないので、たためるようにする）
         enc_box = ttk.Frame(left)
@@ -9295,7 +9676,7 @@ class App:
         self.b_enc_toggle.pack(side="left")
         ttk.Label(ehead, text="③ 保存先・④ エンコード（画質・ffmpeg の場所）",
                   font=self.font_bold).pack(side="left", padx=(6, 0))
-        self.enc_summary = ttk.Label(ehead, text="", foreground="#666")
+        self.enc_summary = ttk.Label(ehead, text="", foreground=ui_color("muted"))
         self.enc_summary.pack(side="left", padx=(12, 0))
         self.enc_body = ttk.Frame(enc_box)
         epad = {"padx": 0, "pady": 5}
@@ -9319,9 +9700,9 @@ class App:
         ttk.Label(row, text="画質 CQ").pack(side="left")
         self.e_cq = make_spin(row, v["cq"], 1, 0, 51, 0, width=5)
         self.e_cq.pack(side="left", padx=(4, 0))
-        ttk.Label(row, text="（小さいほど高画質・ファイルが大きい）", foreground="#666").pack(side="left", padx=6)
+        ttk.Label(row, text="（小さいほど高画質・ファイルが大きい）", foreground=ui_color("muted")).pack(side="left", padx=6)
         ttk.Label(f_enc, text="HEVC（NVENC）p7 / Main10 / BT.709 / 音声はFLAC（圧縮レベル8）。avsを直接ffmpegに渡します。",
-                  foreground="#666").pack(anchor="w", padx=8, pady=(0, 2))
+                  foreground=ui_color("muted")).pack(anchor="w", padx=8, pady=(0, 2))
         for label, key in (("通常用ffmpeg（Neo）", "ffmpeg"), ("24p用ffmpeg（3.7.5）", "ffmpeg24")):
             r_ = ttk.Frame(f_enc); r_.pack(fill="x", padx=8, pady=1)
             ttk.Label(r_, text=label, width=20).pack(side="left")
@@ -9329,7 +9710,7 @@ class App:
             ttk.Button(r_, text="選ぶ…", command=lambda k=key: self.choose_ffmpeg(k)).pack(side="left")
         ttk.Label(f_enc, text="24p用は、AviSynth+ 3.7.5 の avisynth.dll と同じフォルダにある ffmpeg.exe を選びます。\n"
                               "24p化する部分を含む動画は、通常の部分もQTGMCで処理して、1本のavsでエンコードします。",
-                  foreground="#666", justify="left").pack(anchor="w", padx=8, pady=(2, 6))
+                  foreground=ui_color("muted"), justify="left").pack(anchor="w", padx=8, pady=(2, 6))
 
         if not all(v[k].get() and os.path.isfile(v[k].get()) for k in ("ffmpeg", "ffmpeg24")):
             v["show_enc"].set(True)          # ffmpeg の場所が決まっていないうちは、開いておく
@@ -9412,7 +9793,7 @@ class App:
         self.e_jump.bind("<Return>", lambda e: self.jump_to())
         self.e_jump.bind("<KP_Enter>", lambda e: self.jump_to())
         ttk.Button(jrow, text="移動", width=6, command=self.jump_to).pack(side="left")
-        ttk.Label(jrow, text="例：18743 / 10:25.4", foreground="#666").pack(side="left", padx=(6, 0))
+        ttk.Label(jrow, text="例：18743 / 10:25.4", foreground=ui_color("muted")).pack(side="left", padx=(6, 0))
 
         srow = ttk.Frame(f5)
         srow.pack(pady=4)
@@ -9423,7 +9804,7 @@ class App:
         ttk.Button(srow, text="この場面を取り直す", command=lambda: self.load_frame(force=True)
                    ).pack(side="left", padx=(10, 0))
 
-        self.note = ttk.Label(f5, text="", foreground="#b00020", wraplength=self.pv_w)
+        self.note = ttk.Label(f5, text="", foreground=ui_color("bad"), wraplength=self.pv_w)
         self.note.pack(fill="x", padx=8, pady=(0, 6))
         self.root.bind("<Configure>", lambda e: self.schedule_fit_preview(), add="+")
 
@@ -9495,7 +9876,7 @@ class App:
         self.scope_label.pack(padx=8, anchor="w")
         self.scope_text = ttk.Label(f, text="", justify="left", font=("Consolas", 10) if os.name == "nt" else None)
         self.scope_text.pack(anchor="w", padx=8, pady=(4, 0))
-        ttk.Label(f, foreground="#666", justify="left", wraplength=SCOPE_PW * 2 + 10, text=(
+        ttk.Label(f, foreground=ui_color("muted"), justify="left", wraplength=SCOPE_PW * 2 + 10, text=(
             "上：波形（縦が明るさ。点線は基準の黒 16 と白 235）。下：ベクトルスコープ（まん中が無彩色。"
             "外へ行くほど色が濃い。茶色の線は、肌色のおおよその向き）。\n"
             "今出している 1コマだけの様子です（目安）。暗い場面・明るい場面をいくつか見てから決めてください。"
@@ -9602,7 +9983,7 @@ class App:
 
         ttk.Label(f, text="左端の □ でその区間だけ 24p化 ☑／□。区間名をダブルクリックで移動。\n"
                           "（くわしい説明は、リストにマウスを置くと出ます）",
-                  foreground="#666", justify="left").pack(anchor="w", padx=8, pady=(2, 8))
+                  foreground=ui_color("muted"), justify="left").pack(anchor="w", padx=8, pady=(2, 8))
 
         if not HAS_PREVIEW:
             for b in (self.b_s, self.b_e, self.b_add):
@@ -10103,7 +10484,7 @@ class App:
             text = why + ("（チェックを入れても、何もしません）" if on else "")
         else:
             text = ("この動画では：" if on else "入れると：") + head
-        self.sync_note.config(text=text, foreground=WARN_COLOR if (on and why) else "#666")
+        self.sync_note.config(text=text, foreground=ui_color("note") if (on and why) else ui_color("muted"))
 
     def selected_path(self):
         sel = self.sel_paths()
@@ -10307,7 +10688,7 @@ class App:
             w, h = int(ph * aspect), ph
         base = self.raw.resize((max(w, 1), max(h, 1)), Image.BILINEAR)
         self.before_img = ImageTk.PhotoImage(base)
-        msg, color = "", "#666"
+        msg, color = "", ui_color("muted")
         try:
             after = Image.fromarray(simulate(np.asarray(base), o))
             self.after_img = ImageTk.PhotoImage(after)
@@ -10315,11 +10696,11 @@ class App:
                 msg = "※CCD の効果はプレビューには出ません"
         except ValueError as e:
             self.after_img = self.before_img
-            msg, color = f"設定にまちがいがあります：{e}", "#b00020"
+            msg, color = f"設定にまちがいがあります：{e}", ui_color("bad")
         if not self.cur_info():
             msg, color = ("※動画の長さを調べられなかったため、先頭のコマを表示しています。\n"
                           "（ffprobe が見つからないか、読めない動画です。真っ黒なら「この場面を取り直す」を）",
-                          "#b00020")
+                          ui_color("bad"))
         self.note.config(text=msg, foreground=color)
         self.show_after()
         self.update_scope()
@@ -10791,6 +11172,7 @@ class App:
         """共通の設定（ffmpegの場所など）と、一覧にある動画ごとの設定を保存する"""
         self._save_job = None
         data = self.options()        # 動画ごとの項目は「次に追加する動画の初期値」として残る
+        data[UI_THEME_SETTING] = ui_theme_key()
         try:      # 書いている途中で止まっても壊れないよう、別名で書いてから入れ替える
             tmp = SETTINGS_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -10939,7 +11321,7 @@ class App:
         t.pack(side="left", fill="both", expand=True)
         t.insert("1.0", text)
         t.config(state="disabled")
-        note = ttk.Label(brow, text="", foreground="#666")
+        note = ttk.Label(brow, text="", foreground=ui_color("muted"))
 
         def copy_all():
             self.root.clipboard_clear()
@@ -10969,6 +11351,23 @@ class App:
 
         threading.Thread(target=runner, daemon=True).start()
         self.root.after(100, poll)
+
+    def style_main_tabs(self):
+        """上の「録画」「エンコード」のタブを、大きめの太字にする（見た目を変えるたびに、付け直す）"""
+        st = ttk.Style(self.root)
+        st.configure("Main.TNotebook.Tab", padding=(22, 7), font=self.font_bold)
+        st.map("Main.TNotebook.Tab", font=[("selected", self.font_bold), ("!selected", self.font_bold)],
+               padding=[("selected", (22, 7)), ("!selected", (22, 7))])
+
+    def set_ui_theme(self):
+        """見た目（色）を切りかえる。その場で変わる"""
+        key = next((k for k in UI_THEME_ORDER if UI_THEMES[k]["label"] == self.v_theme.get()), UI_THEME_DEFAULT)
+        old = dict(UI_THEMES[ui_theme_key()])
+        apply_ui_theme(self.root, key)
+        _recolor_ttk_text(self.root, old, UI_THEMES[key])
+        self.style_main_tabs()
+        self.c_theme.selection_clear()
+        self.schedule_save()
 
     def startup_update_check(self):
         """起動したときに 1回、新しい版があるかを裏で調べる（v1.38.0 から）。調べるだけで、更新はしない・窓も出さない。
