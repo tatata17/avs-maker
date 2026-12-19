@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.43.0"
+APP_VERSION = "1.43.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -4947,7 +4947,7 @@ STREAK_TH = 28           # 明るさの差（元の値で）
 STREAK_RUN = 14          # 横に続く画素の数
 STREAK_TOP, STREAK_BOT = 6, 14   # 上と下の端は見ない（下はヘッドの切り替えのノイズが入る）
 STREAK_FPS = 30000 / 1001
-STREAK_BIG = 10          # 1コマに筋のある行がこれ以上なら「大きな乱れ」（実機の録画で、絵の中の光や線は 6 行まで・乱れは 11 行以上だった）
+STREAK_BIG = 50          # 1コマに筋のある行がこれ以上なら「大きな乱れの候補」（v1.43.0 までは 10。実機の 30 分のアニメで、ふつうの絵が 41 行まで出た）
 
 
 def streak_rows(P, F, N):
@@ -5019,13 +5019,14 @@ def streak_report(path, res, fps=STREAK_FPS):
     lines = [f"avs-maker v{APP_VERSION} ／ 映像の乱れを調べた結果（目安）", f"ファイル: {path}",
              f"調べたコマ: {res['frames']:,}（{fmt_clock(res['frames'] / fps)}）", ""]
     big, small = res["big"], res["small"]
-    lines.append(f"■ 大きな乱れ（1コマに、横の筋が {STREAK_BIG} 行以上）: {len(big)} か所")
+    lines.append(f"■ 大きな乱れの候補（1コマに、横の筋が {STREAK_BIG} 行以上）: {len(big)} か所")
+    lines.append("  ※ テープの頭や終わりのノイズの帯は、ここに出ます。絵の側のもの（字・光・細かい模様）でも出ることがあります。")
     for a, b, k in big[:200]:
         lines.append(f"  {at(a)}" + (f" 〜 {at(b)}" if b > a else "") + f"　筋 最大 {k} 行")
     if len(big) > 200:
         lines.append(f"  …ほか {len(big) - 200} か所（記録の .json に全部あります）")
     lines += ["", f"■ 細い筋の候補（1コマに 1〜{STREAK_BIG - 1} 行）: {len(small)} コマ",
-              "  ※ アニメの光・キラキラ・細い横線・速い動きでも出ます（実機の録画で確かめたら、ほとんどが絵の側のものでした）。",
+              "  ※ アニメの光・キラキラ・字・細い横線・速い動きでも出ます（実機の録画で確かめたら、ほとんどが絵の側のものでした）。",
               "     ドロップアウトかどうかは、その場面を目で見て確かめてください。"]
     for n, rows in small[:40]:
         lines.append(f"  {at(n)}　行 {', '.join(str(r) for r in rows[:6])}" + (" …" if len(rows) > 6 else ""))
@@ -7845,7 +7846,7 @@ class RecordWindow:
                     self.report = streak_report(path, res)
                     self.b_copy.config(state="normal")
                 self.msg.config(foreground="", text=(
-                    f"調べ終わりました（{time.time() - prog['t0']:.0f} 秒）：大きな乱れ {len(res['big'])} か所"
+                    f"調べ終わりました（{time.time() - prog['t0']:.0f} 秒）：大きな乱れの候補 {len(res['big'])} か所"
                     + ("（" + "、".join(fmt_clock(a / STREAK_FPS) for a, _, _ in res["big"][:6]) + (" …" if len(res["big"]) > 6 else "") + "）"
                        if res["big"] else "")
                     + f" ／ 細い筋の候補 {len(res['small'])} コマ（絵の中の光や線でも出ます）。"
