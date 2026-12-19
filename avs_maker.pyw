@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.36.0"
+APP_VERSION = "1.37.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -976,6 +976,26 @@ def sync_plan_from_curve(curve, fps, nframes=0):
             used.add(f)
             plan.append((f, d))
     return sorted(plan)
+
+
+END_CUT_KEEP = 2.0        # 終わりの候補からカット区間を作るとき、候補より後ろに残す秒数（候補の位置は 1〜2 秒の誤差がある目安なので、多めに残す）
+
+
+def end_cut_from_record(path):
+    """動画の横の録画の記録に「終わりの候補」があれば、頭からそこまでを残すカット区間を返す。無ければ None。
+    戻り値：((0, 最後に残すコマ, False), 候補の秒)。動画も記録も変えない"""
+    try:
+        with open(os.path.splitext(path)[0] + SYNC_SUFFIX, encoding="utf-8") as f:
+            data = json.load(f)
+        sec, frames = data.get("end_candidate_seconds"), data.get("file_frames")
+        if not isinstance(sec, (int, float)) or not isinstance(frames, int) or sec <= 0:
+            return None
+        last = int(round((sec + END_CUT_KEEP) * 30000 / 1001)) - 1
+        if last < 30 or last >= frames - 1:         # 短すぎる・動画の終わりより後ろ：入れない
+            return None
+        return (0, last, False), float(sec)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
 
 
 def load_sync_curve(path, nframes=0):
@@ -6981,6 +7001,9 @@ class RecordWindow:
                 (f"{job['stop_reason']}。\n" if job.get("stop_reason") else "")
                 + f"録画が終わりました（{fmt_dur(took)}）：{job['out']}\n"
                 + ("一覧に追加しました。" if added else "「録れた動画を一覧に追加」で、一覧に入れられます。")
+                + (f"\nテープの終わりの候補（{fmt_clock(job['endw']['found'])} ごろ）から後ろは、一覧に入れたときに、"
+                   "エンコードから外す区間として入ります（録画したファイルは切りません。「カット編集」で直せます）。"
+                   if (job.get("endw") or {}).get("found") is not None else "")
                 + (f"\n※{signal_summary(job['direct_signal'])}がありました。「結果をコピー」で位置を見られます。"
                    if job.get("direct_signal") else "")
                 + ("\n※プレビュー付きでは始まらなかったので、プレビューなしで録画しました。" if job["retried"] else "") if ok else
@@ -9590,6 +9613,7 @@ class App:
     def add_files(self, paths):
         added = 0
         self._restored = 0
+        self._end_cuts = []
         first_new = len(self.files)          # 追加したうち最初のファイルの位置
         base = self.current_file_settings()  # 新しい動画は、今選んでいる動画の設定を引き継ぐ
         for p in paths:
@@ -9608,6 +9632,9 @@ class App:
             msg = f"{added} 個追加しました"
             if self._restored:
                 msg += f"（うち {self._restored} 個は、前回の設定を復元しました）"
+            if self._end_cuts:
+                msg += ("。テープの終わりの候補（" + "、".join(fmt_clock(t) for _n, t in self._end_cuts[:3])
+                        + "）から後ろを外す区間を入れました（「カット編集」で直せます）")
             self.status.config(text=msg)
         if added:                            # 追加したファイルを選んで、プレビューに出す
             self.select_index(first_new)
@@ -9652,6 +9679,10 @@ class App:
             if tweak_active(s) or cast_active(s):   # 色の補正は引き継いだだけ、という印（自分で変えると消える）
                 s[INHERIT_KEY] = True
             self.fsets[path] = s
+            ec = end_cut_from_record(path)          # はじめて読む録画：記録に「終わりの候補」があれば、そこまでを残す区間を入れておく
+            if ec:
+                self.cuts[path] = [ec[0]]
+                self._end_cuts.append((os.path.basename(path), ec[1]))
         self.files.append(path)
         self.listbox.insert("", "end", iid=path, values=(os.path.basename(path),) + self.row_of(path))
         return 1
