@@ -13,6 +13,7 @@ SHA-256 は、改行を LF にそろえた中身で計算する(アプリが更�
 構文エラーがある・版番号が上がっていない・本体が小さすぎる、のどれかなら、何も書かずに止まる。
 同じ本体でもう一度実行すると、2つとも同じ中身になる。
 """
+import base64
 import datetime
 import hashlib
 import json
@@ -21,6 +22,7 @@ import py_compile
 import re
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -99,7 +101,17 @@ def main():
             body = (ROOT / "gvusb2" / name).read_bytes().replace(b"\r\n", b"\n")
             v = re.search(rb"\bv(\d+)\b", body[:400])
             if hashlib.sha256(body).hexdigest() != digest or not v or int(v.group(1)) != int(ver):
-                sys.exit(f"gvusb2/{name}: 本体の CAPTURE_FILES に書いてある版・SHA-256 と合いません。CAPTURE_FILES を直してください(何も変えていません)")
+                sys.exit(f"gvusb2/{name}: 本体の CAPTURE_FILES に書いてある版・SHA-256 と合いません。"
+                         "python tools/embed_capture.py を実行してください(何も変えていません)")
+            b = re.search(r'^CAPTURE_BLOB = \{\n.*?^    "' + re.escape(name) + r'": \(\n(.*?)^    \),', raw.decode("utf-8"), re.M | re.S)
+            packed = "".join(re.findall(r'"([A-Za-z0-9+/=]+)"', b.group(1))) if b else ""
+            try:
+                inside = zlib.decompress(base64.b64decode(packed))
+            except Exception:
+                inside = None
+            if inside != body:
+                sys.exit(f"gvusb2/{name}: 本体の中に入っている分(CAPTURE_BLOB)が、gvusb2 フォルダの中身と違います。"
+                         "python tools/embed_capture.py を実行してください(何も変えていません)")
     if len(raw) < MIN_SIZE:
         sys.exit(f"{APP_FILE}: 小さすぎます ({len(raw)} バイト)。アプリ側の確認に通りません(何も変えていません)")
     m = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', raw.decode("utf-8"), re.M)   # アプリ側の確認と同じ読み方

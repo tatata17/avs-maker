@@ -565,11 +565,11 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
 <div class="note"><b class="lb">なぜ用意したか</b>手元の GV-USB2 と純正ドライバ(1.1.0.193 と 1.1.0.199)で調べたところ、機器を開いてから約 3 分たつと、音声が 4 サンプル(約 0.08 ミリ秒)ずつ欠けることがありました(小さく「プツッ」と鳴ることがあります)。ほかの録画ソフトでも同じでした。USB には全部の音声が届いていて、ドライバの中で時刻を合わせるために捨てていると見られます。録画ソフトの側では直せないので、ドライバを通さずに読む方法を用意しました。</div>
 <h4>準備</h4>
 <ol class="steps">
-  <li><strong>取得プログラムを入手する</strong><a href="https://github.com/tatata17/avs-maker/tree/main/gvusb2" target="_blank" rel="noopener">リポジトリの gvusb2 フォルダ</a>から、<code>gvusb2_capture.py</code>・<code>gvusb2_serve.py</code>・<code>gvusb2_gui.pyw</code> をダウンロードして、同じフォルダに置きます。くわしい説明は、同じ場所の README にあります。</li>
   <li><strong>Zadig を入手する</strong><a href="https://zadig.akeo.ie/" target="_blank" rel="noopener">Zadig</a> をダウンロードします(ドライバを切り替える道具です)。</li>
   <li><strong>ドライバを libusbK に切り替える</strong>GV-USB2 をつなぎ、録画ソフトを全部閉じてから Zadig を起動します。メニューの Options → List All Devices にチェックを入れ、一覧から GV-USB2 を選びます。USB ID が <code>04BB 0532</code> であることを確かめ、右の欄で libusbK を選んで「Replace Driver」を押します。</li>
-  <li><strong>録り方を選ぶ</strong>「録画」タブで「ドライバを通さずに録る」を選び、出てくる画面で <code>gvusb2_capture.py</code> を選びます(1回選べば覚えます。あとで変えるときは、「設定」の「取得プログラム」の「選ぶ…」)。数秒でプレビューが出ます。</li>
+  <li><strong>録り方を選ぶ</strong>「録画」タブで「ドライバを通さずに録る」を選びます。数秒でプレビューが出ます。</li>
 </ol>
+<p>取得プログラムは、テープ工房の本体に入っています(v1.34.0 から)。別にダウンロードしたり、場所を選んだりする必要はありません。本体を更新すると、取得プログラムも一緒に新しくなります。中身は、<a href="https://github.com/tatata17/avs-maker/tree/main/gvusb2" target="_blank" rel="noopener">リポジトリの gvusb2 フォルダ</a>にあるものと同じです(はじめて使うときに、本体と同じフォルダの <code>avs_maker_gvusb2</code> に書き出されます)。</p>
 <p>あとの操作は同じです。取得側が落としたコマや乱れたコマがあれば、結果に位置が出ます。</p>
 <p>録っている間は、映像の信号の状態も 0.2 秒おきに見ています。信号が切れたり、同期が外れたりすると、録画中の表示が赤くなり、「結果をコピー」に位置(目安)が出ます。信号が切れても機器が代わりの絵を出し続けるので、コマ数だけでは気づけないためです。取得プログラムが古い版のときは、「ドライバを通さずに録る」を始めるときに「置きかえますか?」と聞きます。「はい」を選ぶと、新しい版に置きかわります(今のファイルは、<code>(名前).old-v(版)</code> という名前で同じフォルダに残ります)。</p>
 <div class="warn"><b class="lb">注意</b>Zadig でちがう機器を選ぶと、その機器(マウス・キーボードなど)が動かなくなります。必ず、名前と USB ID を確かめてから押してください。ドライバを libusbK に切り替えている間は、純正ドライバを使うほかの録画ソフトと、このツールの「純正ドライバで録る」は使えません。</div>
