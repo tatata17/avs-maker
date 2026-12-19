@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.42.0"
+APP_VERSION = "1.43.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1290,6 +1290,15 @@ def make_spin(parent, var, step, lo, hi, decimals=0, width=6):
 
 
 # ---------------------------------------------------------------- カット（残す区間）
+# 残す区間の帯（プレビューの下）の色。区間ごとに順番に使う（見た目によらず同じ）
+SEG_COLORS = ("#4e9af1", "#f28e2b", "#59c36a", "#ef6f6c", "#b58ad6", "#e6c229", "#4fc4c4", "#ff9da7")
+SEG_BAR_H = 20
+SEG_BAR_BG = "#222222"
+SEG_BAR_CUT = "#4a4a4a"      # カットされる所
+SEG_BAR_ALL = "#6f7f8f"      # 区間なし（全部が残る）
+SEG_BAR_PEND = "#ffe14d"     # 選んでいる途中の開始点・終了点
+
+
 def normalize_cuts(cuts):
     """開始順に並べて、重なりを整理する。区間は (開始, 終了, 24p化するか)（両端を含むフレーム番号）。
     区間は自動では結合しない（利用者が分けた区間はそのまま残す）。
@@ -9287,11 +9296,25 @@ class ScrollColumn:
         self.win = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self.canvas.bind("<Configure>", lambda e: self.fit())
         self.inner.bind("<Configure>", lambda e: self.fit())
+        self._need = None
+        self.canvas.after(300, self._watch)
+
+    def _watch(self):
+        """中身が増えたり減ったりしたら、スクロールの範囲を直す
+        （中の枠は、こちらで高さを決めているので、中身が変わっても知らせが来ない）"""
+        try:
+            need = (self.inner.winfo_reqheight(), self.inner.winfo_reqwidth())
+            if need != self._need:
+                self.fit()
+            self.canvas.after(300, self._watch)
+        except tk.TclError:          # 窓を閉じた
+            pass
 
     def fit(self):
         try:
             c = self.canvas
             need_h, need_w = self.inner.winfo_reqheight(), self.inner.winfo_reqwidth()
+            self._need = (need_h, need_w)
             if not self.fill_width and int(c.cget("width")) != need_w:
                 c.configure(width=need_w)
             w, h = c.winfo_width(), c.winfo_height()
@@ -9920,9 +9943,21 @@ class App:
         self.img_label.bind("<Right>", lambda e: self.step(+1))
         self.img_label.bind("<Shift-Left>", lambda e: self.step(-1, True))
         self.img_label.bind("<Shift-Right>", lambda e: self.step(+1, True))
+        self.img_label.bind("<Home>", lambda e: self.goto_edge(False))
+        self.img_label.bind("<End>", lambda e: self.goto_edge(True))
 
         self.state_label = ttk.Label(f5, text="", font=self.font_bold)
         self.state_label.pack(pady=(0, 2))
+
+        # 残す区間の帯（下のつまみと同じ横の位置。区間ごとに色を変える。見るだけ）
+        self.seg_bar = tk.Canvas(f5, height=SEG_BAR_H, bg=SEG_BAR_BG, highlightthickness=0, cursor="hand2")
+        self.seg_bar.pack(fill="x", padx=8, pady=(2, 0))
+        self.seg_bar.bind("<Configure>", lambda e: self.draw_seg_bar())
+        self.seg_bar.bind("<Button-1>", self.on_seg_bar_click)
+        ToolTip(self.seg_bar, "残す区間を、色で表しています（色と番号は「カット編集」の一覧と同じ）。\n"
+                              "暗い所は、カットされる所です。区間が無いときは、全部が残ります。\n"
+                              "黄色の印は、選んでいる途中の開始点・終了点、白い線は、今の位置です。\n"
+                              "押すと、その位置へ移動します。")
 
         trow = ttk.Frame(f5)
         trow.pack(fill="x", padx=8, pady=2)
@@ -9948,10 +9983,16 @@ class App:
 
         srow = ttk.Frame(f5)
         srow.pack(pady=4)
+        b = ttk.Button(srow, text="|◀ 最初", width=7, command=lambda: self.goto_edge(False))
+        b.pack(side="left", padx=2)
+        ToolTip(b, "動画の最初のコマへ移動します（Home キーでも同じ）。")
         ttk.Button(srow, text="◀◀ 1秒", width=8, command=lambda: self.step(-1, True)).pack(side="left", padx=2)
         ttk.Button(srow, text="◀ 1コマ", width=8, command=lambda: self.step(-1)).pack(side="left", padx=2)
         ttk.Button(srow, text="1コマ ▶", width=8, command=lambda: self.step(+1)).pack(side="left", padx=2)
         ttk.Button(srow, text="1秒 ▶▶", width=8, command=lambda: self.step(+1, True)).pack(side="left", padx=2)
+        b = ttk.Button(srow, text="最後 ▶|", width=7, command=lambda: self.goto_edge(True))
+        b.pack(side="left", padx=2)
+        ToolTip(b, "動画の最後のコマへ移動します（End キーでも同じ）。")
         ttk.Button(srow, text="この場面を取り直す", command=lambda: self.load_frame(force=True)
                    ).pack(side="left", padx=(10, 0))
 
@@ -10107,7 +10148,7 @@ class App:
         row2 = ttk.Frame(f); row2.pack(fill="x", padx=8, pady=(2, 0))
         ttk.Button(row2, text="選んだ区間を削除", command=self.delete_segment).pack(side="left")
         ttk.Button(row2, text="全部削除（カットなし）", command=self.clear_segments).pack(side="left", padx=6)
-        self.cut_total = ttk.Label(row2, text="", foreground="#333")
+        self.cut_total = ttk.Label(row2, text="")
         self.cut_total.pack(side="right")
 
         drow = ttk.Frame(f); drow.pack(fill="x", padx=8, pady=(4, 0))
@@ -10120,7 +10161,7 @@ class App:
         self.seglist = ttk.Treeview(lrow, columns=("seg",), height=4, selectmode="extended")
         self.seglist.heading("#0", text="24p化")
         self.seglist.heading("seg", text="残す区間", anchor="w")
-        self.seglist.column("#0", width=64, minwidth=64, stretch=False, anchor="center")
+        self.seglist.column("#0", width=76, minwidth=76, stretch=False, anchor="center")
         self.seglist.column("seg", width=380, anchor="w")
         sb = ttk.Scrollbar(lrow, orient="vertical", command=self.seglist.yview)
         self.seglist.configure(yscrollcommand=sb.set)
@@ -10756,6 +10797,82 @@ class App:
         else:
             self.time_label.config(text="")
             self.pend_label.config(text="（動画を選ぶと、ここに開始点・終了点が出ます）")
+        self.draw_seg_bar()
+
+    def goto_edge(self, last):
+        """動画の最初（last が False）か、最後のコマへ移動する"""
+        info = self.cur_info()
+        if not info:
+            return "break"
+        self.goto_frame(info["nframes"] - 1 if last else 0)
+        return "break"
+
+    def seg_bar_x(self, n):
+        """コマ n が、帯の上で横のどこに来るか（下のつまみと同じ位置）"""
+        try:
+            return float(self.scale.coords(n)[0])
+        except (tk.TclError, TypeError, IndexError, ValueError):
+            return 0.0
+
+    def seg_chip(self, i):
+        """一覧の行の頭に付ける、区間の色の小さい四角"""
+        chips = self.__dict__.setdefault("_seg_chips", {})
+        c = SEG_COLORS[i % len(SEG_COLORS)]
+        if c not in chips:
+            img = tk.PhotoImage(width=12, height=12)
+            img.put(c, to=(0, 0, 12, 12))
+            chips[c] = img
+        return chips[c]
+
+    def draw_seg_bar(self):
+        """残す区間・選んでいる途中の範囲・今の位置を、帯に描く（見るだけ。設定は変えない）"""
+        bar = getattr(self, "seg_bar", None)
+        if bar is None:
+            return
+        bar.delete("all")
+        info = self.cur_info()
+        if not info or info["nframes"] < 2:
+            return
+        last = info["nframes"] - 1
+        h = SEG_BAR_H
+        x0, x1 = self.seg_bar_x(0), self.seg_bar_x(last)
+        if x1 - x0 < 4:
+            return
+        lst = self.cuts.get(self.cur_path, []) if self.cur_path else []
+        if not lst:        # 区間なし ＝ 全部が残る
+            bar.create_rectangle(x0, 3, x1, h - 3, fill=SEG_BAR_ALL, width=0)
+        else:
+            bar.create_rectangle(x0, 6, x1, h - 6, fill=SEG_BAR_CUT, width=0)
+            for i, (s, e, _f) in enumerate(lst):
+                a, b = self.seg_bar_x(min(s, last)), self.seg_bar_x(min(e, last))
+                b = max(b, a + 2)
+                bar.create_rectangle(a, 3, b, h - 3, fill=SEG_COLORS[i % len(SEG_COLORS)], width=0)
+                if b - a >= 16:
+                    bar.create_text((a + b) / 2, h / 2, text=str(i + 1), fill="#111",
+                                    font=("Consolas", 9, "bold"))
+        s, e = self.pend["s"], self.pend["e"]
+        if s is not None or e is not None:       # 選んでいる途中の範囲（まだ登録していない）
+            a = self.seg_bar_x(s if s is not None else 0)
+            b = self.seg_bar_x(e if e is not None else last)
+            bar.create_rectangle(a, 1, max(b, a + 2), h - 1, outline=SEG_BAR_PEND, width=2,
+                                 dash=() if (s is not None and e is not None) else (4, 3))
+            for v, x in ((s, a), (e, b)):
+                if v is not None:
+                    bar.create_line(x, 0, x, h, fill=SEG_BAR_PEND, width=3)
+        x = self.seg_bar_x(min(self.cur_frame(), last))
+        bar.create_line(x, 0, x, h, fill="#000", width=3)
+        bar.create_line(x, 0, x, h, fill="#fff", width=1)
+
+    def on_seg_bar_click(self, event):
+        info = self.cur_info()
+        if not info or info["nframes"] < 2:
+            return
+        last = info["nframes"] - 1
+        x0, x1 = self.seg_bar_x(0), self.seg_bar_x(last)
+        if x1 - x0 < 4:
+            return
+        f = min(max((event.x - x0) / (x1 - x0), 0.0), 1.0)
+        self.goto_frame(int(round(f * last)))
 
     def on_slide(self, _=None):
         self.update_pos_labels()
@@ -11298,7 +11415,7 @@ class App:
         for i, (s, e, f) in enumerate(lst):
             length = f"{e - s + 1} コマ" if mode == "frame" else fmt_dur((e - s + 1) / fps)
             self.seglist.insert(
-                "", "end", iid=str(i), text="☑" if f else "☐",
+                "", "end", iid=str(i), text="☑" if f else "☐", image=self.seg_chip(i),
                 values=(f"{i + 1}: {pos_text(s)} 〜 {pos_text(e)}   （{length}）",))
         n = kept_frames(lst, info["nframes"])
         self.cut_total.config(
