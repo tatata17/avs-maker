@@ -17,6 +17,20 @@ m2ts-encoder / avs-maker / syncdub の3つの使い方ページは、同じデ�
 - `version.json` の `sha256` は、改行を LF にそろえた本体の SHA-256。アプリは更新のときに同じ計算で照合する。本体を変えたら、必ず `release.py` を実行し直す(同じ版のまま中身だけ変えると止まる)。
 - 更新のしくみ(最新コミットを調べ、同じコミットから `version.json` と本体を取る)は変えない。
 
+# インストーラー(Windows。2026-12-19 から)
+
+- たつさんの依頼(2026-12-19): 大方完成したので、m2ts エンコーダーと同じように、exe で入れる形にしてほしい。→ m2ts-encoder の `installer/` と `.github/workflows/installer.yml` を写して、avs-maker 用に直した(同じ作り。Inno Setup・ユーザーごとのフォルダ・管理者の権限なし・Python を同梱)。
+- 置き場所: `installer/avs-maker.iss`・`build.ps1`・`smoke_test.ps1`・`make_icon.py`、`.github/workflows/installer.yml`。`installer/**`・`avs_maker.pyw`・ワークフローを push すると、GitHub Actions(Windows)が作って、入れて確かめ、main なら Releases の「setup」に `avs-maker-setup.exe` を置く(いつも同じ場所。中身を入れかえる)。こちら(Linux)では作れない。
+- 入る場所は `%LOCALAPPDATA%\Programs\avs-maker`。**設定ファイルの場所は変えていない(本体と同じフォルダ)**ので、インストール先に設定ができる。アプリの中の更新(本体の入れ替え)・取得プログラムの書き出し(`avs_maker_gvusb2`)も、このフォルダに書く(書きこめる場所)。
+- 同梱の Python に入れる部品: tkinterdnd2・Pillow・numpy。「この PC の Python を使う」を選んだときは、同じ 3つを pip で足す。
+- アンインストールで消すもの: python・`__pycache__`・`avs_maker_gvusb2`・`avs_maker.pyw`・`avs_maker_old.pyw`・`ccd_64bit.vdf`。**設定(3つの json)と `avs_maker_scan` は残す。**
+- すでに新しい版が入っているとき(アプリの中で更新したあと)は、古いインストーラーで上書きしない(`ShouldInstallApp`。本体の 1列目の `APP_VERSION = "…"` を読む。**この行の形を変えない**)。
+- アイコンは、本体の `make_app_icon` を呼んで作る(`make_icon.py` が本体を読みこむ。窓は開かない)。
+- **GitHub Actions の Windows で確かめた(2026-12-19。v1.38.0。同梱の Python 3.13.17・53.5MB)**: 入る・ショートカット・同梱の Python で部品を読める・本体を読みこめて取得プログラムを書き出せる・起動して 15 秒動いている・新しい版は上書きしない/古い版は上書きする・この PC の Python を使う/同梱に戻す・アンインストールで消える/設定は残る、の 26 項目が全部通った。
+- 確かめていないこと: たつさんの PC で入れること(SmartScreen の出方)、インストールした先での録画(libusbK・ffmpeg の場所)、今までの設定の引きつぎ。
+- 今までの設定の引きつぎは、手でコピー(使い方ページの「今まで avs_maker.pyw を置いて使っていた場合」)。アプリの中に「引きつぐ」ボタンは、まだ無い。
+- 見た目を変えられるようにする(m2ts エンコーダーと同じ、色を数種類から選ぶ形)は、まだ作っていない。m2ts-encoder の `UI_THEMES`・`apply_ui_theme`(約 270 行)を写す形になる。たつさんは、見た目の変更は「先に見てから決めたい」人なので、画面の見本を出してから公開する。
+
 # 色の処理の順番と ffmpeg のコマンド(変えるときは必ず確認)
 
 映像の色は、次の順番で処理している。この順番と、どこで変換するかは変えない。

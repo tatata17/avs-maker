@@ -248,22 +248,39 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
   </ul>
   <div class="quick"><b>まずはこの3ステップ</b>
     <ol>
-      <li>下のボタンから <code>avs_maker.pyw</code> を保存して、「<a href="#need">必要なもの</a>」と「<a href="#setup">はじめての準備</a>」に沿って準備(AviSynth と ffmpeg を使います)</li>
+      <li>下のボタンからインストーラーを保存して実行し、「<a href="#need">必要なもの</a>」と「<a href="#setup">はじめての準備</a>」に沿って準備(AviSynth と ffmpeg を使います)</li>
       <li>動画をドラッグ&amp;ドロップ(テープから録るときは「<a href="#record">録画</a>」タブ)</li>
       <li>プレビューを見ながら補正して、「avsを作成してエンコード」</li>
     </ol>
     <span class="muted">しくみ: AviSynth のスクリプト(.avs)を作り、そのまま ffmpeg(HEVC / NVENC)で mp4 にエンコードします。前の名前は「AVS かんたん作成ツール」です(ファイルの名前は変わっていません)。</span>
   </div>
   <div class="row">
-    <a class="btn" id="dl" href="https://github.com/tatata17/avs-maker/raw/main/avs_maker.pyw">⬇ avs_maker.pyw をダウンロード</a>
+    <a class="btn" href="https://github.com/tatata17/avs-maker/releases/download/setup/avs-maker-setup.exe">⬇ インストーラーをダウンロード(Windows)</a>
     <span class="ver" id="ver"></span>
     <span class="ver">2回目からは、ツールの「更新を確認」で入れ替えられます。</span>
+  </div>
+  <div class="row">
+    <span class="muted">インストーラーを使わずに、<a id="dl" href="https://github.com/tatata17/avs-maker/raw/main/avs_maker.pyw"><code>avs_maker.pyw</code> だけを置いて使う</a>こともできます(Python を自分で入れます。「<a href="#need">必要なもの</a>」を見てください)。</span>
   </div>
   <p class="note"><b class="lb">ヒント</b>ツールのボタン・チェック・入力欄は、マウスを置いて少し待つと説明(ツールチップ)が出ます。</p>
 </section>
 
 <section id="need">
 <h2><span class="n">01</span>必要なもの</h2>
+<p>入れ方は2つあります。<b>インストーラーで入れる方法がおすすめ</b>です(v1.38.0 から)。Python と、Pillow・numpy・tkinterdnd2 を自分で入れる必要がなく、スタートメニューから起動できて、Windows の設定からアンインストールできます。AviSynth と ffmpeg は、どちらの入れ方でも、自分で用意します(下の表)。</p>
+<h3>インストーラーで入れる(おすすめ)</h3>
+<div class="row">
+  <a class="btn" href="https://github.com/tatata17/avs-maker/releases/download/setup/avs-maker-setup.exe">⬇ インストーラーをダウンロード(Windows)</a>
+</div>
+<ol class="steps">
+  <li><code>avs-maker-setup.exe</code> をダウンロードして、実行します。管理者の権限は要りません。「Windows によって PC が保護されました」と出たときは、「詳細情報」→「実行」を押します(個人で配っているソフトのため、出ることがあります)。ダウンロードしたファイルが同じものかを確かめたいときは、<a href="https://github.com/tatata17/avs-maker/releases/tag/setup">Releases の「setup」</a>に、アプリの版と SHA-256 を載せています。</li>
+  <li>画面に沿って進めます。PC に Python 3.13 以降が入っているときだけ、「アプリを動かす Python」を選ぶページが出ます。迷ったら、いちばん上(アプリ専用の Python を入れる)のままにしてください。</li>
+  <li>スタートメニュー(作った場合は、デスクトップのアイコン)の「<b>テープ工房</b>」から起動します。</li>
+</ol>
+<p>入る場所は <code>%LOCALAPPDATA%\Programs\avs-maker</code> です(エクスプローラーのアドレス欄に貼ると開けます)。設定ファイルも、このフォルダにできます。入れたあとの更新は、今までどおりツールの「更新を確認」でできます。アンインストールは、Windows の「設定」→「アプリ」からできます(設定ファイルは残ります)。</p>
+<div class="note"><b class="lb">今まで avs_maker.pyw を置いて使っていた場合</b>インストーラーで入れたものは、別の場所で、新しい設定から始まります。今までの設定を引きつぐには、ツールを閉じてから、今までのフォルダにある <code>avs_maker_settings.json</code>・<code>avs_maker_動画ごとの設定とプリセット.json</code>・<code>avs_maker_録画の設定.json</code>(あるものだけ)を、上のフォルダにコピーします。今までの <code>avs_maker.pyw</code> は、そのまま残しておいても、消してもかまいません。</div>
+<h3>用意するもの</h3>
+<p>表のうち、Python・Pillow・numpy・tkinterdnd2 は、インストーラーで入れたときは<b>用意不要</b>です。</p>
 <div class="table-wrap"><table>
 <tr><th>もの</th><th>用途</th><th>入手先・備考</th></tr>
 <tr><td>Python 3(Windows 版)</td><td>ツールを動かす</td><td><a href="https://www.python.org/downloads/windows/" target="_blank" rel="noopener">python.org</a>。インストーラーで <strong>「Add python.exe to PATH」</strong> と <strong>「py launcher」</strong> にチェック(<code>.pyw</code> をダブルクリックで起動できるようになる)</td></tr>
@@ -286,7 +303,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
 <h2><span class="n">02</span>はじめての準備</h2>
 
 <h3>2-1. ツールを置く</h3>
-<p><code>avs_maker.pyw</code> を好きなフォルダに置きます。設定ファイルはこのファイルと同じフォルダに自動で作られるので、フォルダごとコピーすれば、別のパソコンにも設定ごと持っていけます。</p>
+<p>インストーラーで入れたときは、ここは飛ばして 2-2 へ進みます。<code>avs_maker.pyw</code> だけを使うときは、好きなフォルダに置きます。設定ファイルはこのファイルと同じフォルダに自動で作られるので、フォルダごとコピーすれば、別のパソコンにも設定ごと持っていけます。</p>
 
 <h3>2-2. ffmpeg を2つ用意する</h3>
 <p>ffmpeg は .avs を開くときに <code>avisynth.dll</code> を読み込みます。Windows は <strong>ffmpeg.exe と同じフォルダの avisynth.dll を優先</strong>し、なければパソコンにインストールされた AviSynth(Neo)を使います。この仕組みで、2つの ffmpeg が使う AviSynth を分けます。</p>
