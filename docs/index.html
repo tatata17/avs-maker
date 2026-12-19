@@ -118,6 +118,7 @@ td:first-child{min-width:8.5em}
 
 /* 小さなカード */
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:14px 0}
+.cards.wide{grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr))}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 16px;box-shadow:var(--shadow)}
 .card h4{margin:0 0 4px;font-size:15px;color:var(--accent)}
 .card p{margin:0;font-size:14.5px;line-height:1.7}
@@ -321,7 +322,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
 
 <h3>2-3. 24p 化用のプラグインフォルダを作る</h3>
 <p>24p 化(AviSynth+ 3.7.5 側)は、Neo 用のプラグインと混ざらないように、<strong>このフォルダだけ</strong>を読み込みます。初期値は <code>C:\avs_srestore</code> です。次のものを入れておきます。</p>
-<div class="cards">
+<div class="cards wide">
   <div class="card"><h4>スクリプト(.avsi)</h4><p><code>QTGMC.avsi</code>・<code>Srestore.avsi</code>・<code>Zs_RF_Shared.avsi</code><br><a href="https://github.com/realfinder/AVS-Stuff" target="_blank" rel="noopener">realfinder/AVS-Stuff</a> にあります。Zs_RF_Shared は必須</p></div>
   <div class="card"><h4>プラグイン(64bit .dll)</h4><p>masktools2・RgTools・mvtools2・nnedi3・TIVTC・Average・grunt</p></div>
   <div class="card"><h4>CCD を使うとき</h4><p><code>VDubFilter.dll</code>(AviSynth+ 3.7.5 の filesonly 版に入っているもの)</p></div>
@@ -388,7 +389,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
   <div class="foot"><span class="sp"></span><span class="b">avsだけ作成</span><span class="b go">avsを作成してエンコード</span></div>
 </div>
 <p class="mock-cap">※ 実際の画面を単純化した説明用の図です。</p>
-<div class="cards">
+<div class="cards wide">
   <div class="card"><h4>① 動画ファイル</h4><p>動画を入れて選ぶ所。選んだ動画の設定が ② に出ます。</p></div>
   <div class="card"><h4>② 設定</h4><p>選んでいる動画の補正。変えるとすぐプレビューに出ます。</p></div>
   <div class="card"><h4>③④</h4><p>保存先・画質・ffmpeg の場所。一度決めたらたためます。</p></div>
@@ -452,7 +453,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
 <p>覚えた場面は動画ごとに記録され、次に同じ動画を追加したときも残っています(同じ名前でも中身が違うファイルでは消えます)。</p>
 <h3>補正アシスタント(上級者向け)</h3>
 <p>② の右上の「<strong>補正アシスタント…</strong>」で別ウインドウが開きます。覚えた場面を大きく表示して、補正を詰めるための道具です。ウインドウの大きさは自由に変えられます。</p>
-<div class="cards">
+<div class="cards wide">
   <div class="card"><h4>白飛び・黒潰れ・色の張り付きを色で表示</h4><p>模様が消えている所を、赤の斜線(白飛び)、青の斜線(黒潰れ)、オレンジの横線(色の張り付き)で塗ります。潰れているのが背景だけか、顔の影までかが一目で分かります。黄色の点線の外(VHS の端の縁など)は判定しません。</p></div>
   <div class="card"><h4>場面ごとの判定</h4><p>白飛び・黒潰れ・色の張り付きの割合と、補正後の一番暗い所(最暗部。大きいと黒が浮いている)。赤字は多めの場面です。</p></div>
   <div class="card"><h4>黒は演出／白は演出</h4><p>☑ にすると、その場面のその判定をおすすめ値の計算から外します。夜空の黒、クレジットの文字の影、光る物など、潰れていて正しい場面に。</p></div>
