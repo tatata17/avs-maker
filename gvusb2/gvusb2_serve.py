@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GV-USB2 取得サーバ v2 (avs-maker連携)
+"""GV-USB2 取得サーバ v3 (avs-maker連携)
 使い方: python gvusb2_capture.py --serve --video-port V --audio-port A [--input 0x14]
         [--status-log]
 映像: 頭32バイト(GVF1, 通し番号u32, 時刻f64, バイト数u32, エラー数u32,
@@ -9,6 +9,8 @@
   予備 = 0            状態を読んでいない（--status-log なし、またはまだ読めていない）
   予備 = 0x100 | 値   読めた（下位8ビットが TW9910 の 0x01番の値）
   予備 = 0x200        読もうとしたが読めなかった
+--vstart 3 を付けて 1 行下で取り込んでいる間は、上のどの値にも 0x1000 を足す
+（--status-log が無くても足す。受け取る側が、本当に 1 行下で録れているかを確かめるため）。
 音声: 頭28バイト(GVA1, 時刻f64, 前サンプル数u64, バイト数u32,
       USBフレーム番号u32) + PCM
 """
@@ -85,6 +87,9 @@ def open_status_handle():
 
 def serve(argv):
     status_log = "--status-log" in argv
+    # 1 行下で取り込んでいるか（古い gvusb2_capture.py には vstart_value が無い。そのときは今までどおり）
+    vflag = 0x1000 if (hasattr(cap, "vstart_value")
+                       and cap.vstart_value(sys.argv) == 3) else 0
     args = {}
     i = 0
     while i < len(argv):
@@ -168,7 +173,8 @@ def serve(argv):
         if state["fields_seen"] < 3:
             return
         header = struct.pack("<4sIdIIII", b"GVF1", state["frames"],
-                             now, stats[0], stats[1], 0, state["tw"])
+                             now, stats[0], stats[1], 0,
+                             state["tw"] | vflag)
         state["frames"] += 1
         try:
             vq.put_nowait(header + bytes(frame))

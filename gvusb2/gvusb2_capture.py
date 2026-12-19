@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""GV-USB2 映像+音声 同時取得（libusbK 本来API）v23
+"""GV-USB2 映像+音声 同時取得（libusbK 本来API）v24
 
 前提: Zadig で libusbK に差し替え済み。
-使い方: python gvusb2_capture.py [秒数] [出力の頭] [INFORM値(10進)]
+使い方: python gvusb2_capture.py [秒数] [出力の頭] [INFORM値(10進)] [--vstart 2|3]
+  --vstart 3 … 取り込みの位置を 1 行下へ（上の黒い行のかわりに、下の絵を 1 行多く取る）。
+               付けなければ 2（今までどおり）。2 と 3 のほかは使えない（4 から先は絵が崩れる）。
 出力: <頭>.avi（720x480 YUYV を Ut Video で書いた映像のみ）
       <頭>.wav（48kHz 16bit 2ch、無加工）
       <頭>.json（フレーム/音声の時刻記録）
@@ -37,7 +39,17 @@ def inform_value(argv):
         return int(argv[argv.index("--input") + 1], 0)
     if "--serve" in argv:
         return 0x14
-    return int(argv[3]) if len(argv) > 3 else 0x14
+    return int(argv[3]) if len(argv) > 3 and not argv[3].startswith("--") else 0x14
+
+
+def vstart_value(argv):
+    """STK1150 が切り出す最初の行（フィールドごと）。2 ＝ 今までどおり ／ 3 ＝ 1 行下。
+    TW9910 は 244 行を出していて、そのうち 240 行を取る。実機で確かめたのは 2 と 3 だけ"""
+    if "--vstart" in argv:
+        i = argv.index("--vstart")
+        if i + 1 < len(argv) and argv[i + 1] == "3":
+            return 3
+    return 2
 
 
 def check(ok, what):
@@ -208,10 +220,13 @@ def init_video(handle):
         time.sleep(0.25)
     log(f"TW9910 STATUS1: {st}")
     set_reg_mask(handle, 0x05F0, 0x08, 0x08)
-    for reg, val in [(0x0110, 0x03), (0x0111, 0x00), (0x0112, 0x02),
+    vstart = vstart_value(sys.argv)
+    for reg, val in [(0x0110, 0x03), (0x0111, 0x00), (0x0112, vstart),
                      (0x0113, 0x00), (0x0114, 0xA3), (0x0115, 0x05),
-                     (0x0116, 0xF2), (0x0117, 0x00)]:
+                     (0x0116, vstart + 240), (0x0117, 0x00)]:
         write_reg(handle, reg, val)
+    log(f"取り込みの位置: {vstart} 行目から 240 行"
+        + ("（1 行下）" if vstart == 3 else ""))
     write_reg(handle, 0x0100, 0xB3)
     write_reg(handle, 0x0103, 0x00)
     log("映像初期化完了")
@@ -235,7 +250,7 @@ def main():
     if not lib.LstK_FindByVidPid(lst, VID, PID, ctypes.byref(dev_info)):
         print("GV-USB2 が見つかりません")
         return
-    print("GV-USB2 発見 (capture v23)")
+    print("GV-USB2 発見 (capture v24)")
     handle = ctypes.c_void_p()
     check(lib.UsbK_Init(ctypes.byref(handle), dev_info), "UsbK_Init")
 
