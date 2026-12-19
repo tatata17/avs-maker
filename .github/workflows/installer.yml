@@ -1,0 +1,88 @@
+name: インストーラー(Windows)
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "installer/**"
+      - "avs_maker.pyw"
+      - ".github/workflows/installer.yml"
+  workflow_dispatch:
+
+# ビルドと確かめは、読むだけの権限で動かす。Releases に置く仕事だけ、別のジョブにして、書きこみの権限を渡す
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: x64
+
+      - name: インストーラーを作る
+        shell: pwsh
+        run: ./installer/build.ps1
+
+      - name: 入れて確かめる
+        shell: pwsh
+        run: ./installer/smoke_test.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avs-maker-setup
+          path: |
+            installer/build/out/avs-maker-setup.exe
+            installer/build/out/build-info.txt
+
+  # main に入ったら、Releases の「setup」に置く(いつも同じ場所。中身を入れかえる)
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: avs-maker-setup
+          path: out
+
+      - name: Releases に置く
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          info() { grep -a "^$1=" out/build-info.txt | head -1 | cut -d= -f2- | tr -d '\r'; }
+          version="$(info app)"; python="$(info python)"
+          hash="$(sha256sum out/avs-maker-setup.exe | cut -d' ' -f1)"
+          [ "$hash" = "$(info sha256)" ] || { echo "作ったときの SHA-256 と、合いません"; exit 1; }
+          title="テープ工房 インストーラー(アプリ $version)"
+          cat > notes.md <<EOF
+          テープ工房のインストーラーです。
+
+          - アプリ本体: $version
+          - 同梱の Python: $python
+          - 作った日時(UTC): $(date -u +"%Y-%m-%d %H:%M")
+          - SHA-256(avs-maker-setup.exe): \`$hash\`
+
+          \`avs-maker-setup.exe\` をダウンロードして、実行してください。Python を別に入れる必要は、ありません。
+          入れたあとの更新は、アプリの中の「更新を確認」でできます(起動したときにも、新しい版があれば知らせます)。
+
+          ダウンロードしたファイルが同じものかは、PowerShell の \`Get-FileHash avs-maker-setup.exe\` で出る値を、上の SHA-256 と比べると確かめられます(大文字・小文字の違いは、気にしなくて大丈夫です)。
+          ファイルを右クリック →「プロパティ」→「詳細」でも、アプリの版が分かります。
+
+          使い方: https://tatata17.github.io/avs-maker/
+          EOF
+          sed -i 's/^          //' notes.md
+          if gh release view setup > /dev/null 2>&1; then
+            gh release upload setup out/avs-maker-setup.exe --clobber
+            gh release edit setup --title "$title" --notes-file notes.md
+          else
+            gh release create setup out/avs-maker-setup.exe --target "$GITHUB_SHA" --title "$title" --notes-file notes.md
+          fi

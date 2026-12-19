@@ -3,3 +3,4 @@ __pycache__/
 avs_maker_scan/
 avs_maker_録画の設定.json
 avs_maker_gvusb2/
+installer/build/
