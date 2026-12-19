@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.43.1"
+APP_VERSION = "1.43.2"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -9718,7 +9718,7 @@ class App:
         self.cb_field = ttk.Combobox(row, textvariable=v["field"], values=["TFF", "BFF"],
                                      state="readonly", width=6)
         self.cb_field.pack(side="left", padx=6)
-        ttk.Label(row, text="（VHSキャプチャは通常TFF）", foreground=ui_color("muted")).pack(side="left")
+        ttk.Label(row, text="（VHS は TFF）", foreground=ui_color("muted")).pack(side="left")
 
         r += 1
         ttk.Checkbutton(f2, text="アニメを24pにする（QTGMC＋SRestore）",
@@ -9727,9 +9727,11 @@ class App:
         ttk.Label(row, text="プラグインのフォルダ").pack(side="left")
         self.e_plug = ttk.Entry(row, textvariable=v["plug24"], width=22)
         self.e_plug.pack(side="left", padx=6)
-        ttk.Label(row, text="※区間を登録しているときは、右の「カット編集」で区間ごとに切り替え。\n"
-                            "　ここは「全体」または「新しく登録する区間」の初期値になります。",
-                  foreground=ui_color("muted"), justify="left").pack(side="left")
+        r += 1       # 説明は、欄の横ではなく下の行に出す（横に並べると、窓の幅によって右が切れた）
+        ttk.Label(f2, text="※区間があるときは、右の「カット編集」の ☑ が優先です。"
+                           "ここは、全体か、新しく登録する区間の初期値です。",
+                  foreground=ui_color("muted"), justify="left", wraplength=480
+                  ).grid(row=r, column=1, columnspan=2, sticky="w", pady=(0, 2))
 
         r += 1
         self.c_sync = ttk.Checkbutton(f2, text="映像を音声に合わせる（試験）", variable=v["av_sync"])
