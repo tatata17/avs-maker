@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.40.0"
+APP_VERSION = "1.41.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -86,6 +86,7 @@ DEFAULTS = {
     "cast": False,        # 色かぶり補正も初期はオフ
     "cast_by": "0",       # 青 ↔ 黄（−100 〜 +100。＋で黄色寄り＝青かぶりを取る）
     "cast_gm": "0",       # 緑 ↔ マゼンタ（−100 〜 +100。＋でマゼンタ寄り＝緑かぶりを取る）
+    "deint_by": "KFMDeint（NVIDIA が必要）",   # インターレース解除のやり方（v1.41.0 から。もう 1つは QTGMC = NVIDIA なし）
     "anime24": False,     # アニメを24pにする（QTGMC+SRestore）。区間なし＝全体／区間あり＝新しい区間の初期値
     "plug24": r"C:\avs_srestore",   # 24p化に使うプラグインのフォルダ（空ならなし）
     "av_sync": False,     # 映像を音声に合わせる（録画の記録を使って、コマを抜く・足す）。初期はオフ
@@ -108,7 +109,15 @@ DEFAULTS = {
 }
 
 # 動画ごとに別々に持つ設定（それ以外の ffmpeg の場所・保存先・画質などは全部の動画で共通）
-FILE_KEYS = ["source", "deint", "field", "anime24", "levels", "in_low", "gamma", "in_high",
+DEINT_BYS = ["KFMDeint（NVIDIA が必要）", "QTGMC（NVIDIA なしでも動く）"]
+
+
+def cpu_deint(o):
+    """インターレース解除を、NVIDIA を使わない QTGMC（AviSynth+ 3.7.5 側）でするか"""
+    return bool(o.get("deint")) and str(o.get("deint_by", "")).startswith("QTGMC")
+
+
+FILE_KEYS = ["source", "deint", "deint_by", "field", "anime24", "levels", "in_low", "gamma", "in_high",
              "out_low", "out_high", "tweak", "hue", "sat", "ccd", "ccd_th",
              "resize", "width", "height", "color", "cast", "cast_by", "cast_gm", "av_sync", "av_sync_mode"]
 
@@ -500,7 +509,7 @@ RECORD_MAX_FILES = 2000          # 覚えておく動画の数の上限（古い
 # 「値が違う項目」の表示用に、設定をまとまりごとに名前を付ける
 KEY_GROUPS = [
     ("読み込み方法", ["source"]),
-    ("インターレース解除", ["deint", "field"]),
+    ("インターレース解除", ["deint", "deint_by", "field"]),
     ("24p化", ["anime24"]),
     ("明るさ補正", ["levels", "in_low", "gamma", "in_high", "out_low", "out_high"]),
     ("色相・彩度", ["tweak", "hue", "sat"]),
@@ -517,11 +526,11 @@ def settings_row(s, cuts):
     if cuts:
         mode = f"区間{len(cuts)}" + (f"（24p {n24}）" if n24 else "")
         if not n24:
-            mode += "・KFM" if s.get("deint") else ""
+            mode += ("・QTGMC" if cpu_deint(s) else "・KFM") if s.get("deint") else ""
     elif s.get("anime24"):
         mode = "24p化"
     else:
-        mode = "KFM" if s.get("deint") else "解除なし"
+        mode = ("QTGMC" if cpu_deint(s) else "KFM") if s.get("deint") else "解除なし"
     if s.get("levels"):
         lv = f"{s.get('in_low')}〜{s.get('in_high')}"
         if str(s.get("gamma")) not in ("1", "1.0"):
@@ -1691,11 +1700,14 @@ def build_script(path, o, cuts=None, nframes=0):
         flags = {bool(o.get("anime24"))}
     mixed = len(flags) == 2            # 24pにする区間としない区間が混ざっている
     all24 = flags == {True}
-    any24 = all24 or mixed             # AviSynth+ 3.7.5 で処理する
+    # NVIDIA を使わないインターレース解除（QTGMC。v1.41.0 から）も、AviSynth+ 3.7.5 の側で動かす。
+    # 選んでいないとき（初期値の KFMDeint）は cpu が False で、avs は今までと 1文字も変わらない
+    cpu = cpu_deint(o) and not (all24 or mixed)
+    any24 = all24 or mixed or cpu      # AviSynth+ 3.7.5 で処理する
 
     plug = (o.get("plug24") or "").strip()
     if any24:
-        # 24p化は AviSynth+ 3.7.5 側で動かす。元のavsと同じく、標準のプラグインは読み込まない
+        # 24p化（と、QTGMC でのインターレース解除）は AviSynth+ 3.7.5 側で動かす。元のavsと同じく、標準のプラグインは読み込まない
         L.append("ClearAutoloadDirs()")
         if plug:
             L.append(f'AddAutoloadDir("{plug}")')
@@ -1786,6 +1798,9 @@ def build_script(path, o, cuts=None, nframes=0):
         if all24:
             L += ["# アニメを24pにする（QTGMC + SRestore）", "ConvertToYV12(interlaced=true)",
                   f"Assume{o['field']}()"] + qtgmc
+        elif cpu:
+            L += ["# インターレース解除（QTGMC。NVIDIA を使わない。2倍のコマ数 = 59.94p になる）",
+                  "ConvertToYV12(interlaced=true)", f"Assume{o['field']}()", 'QTGMC(Preset="Slower", TR2=3)']
         elif o["deint"]:
             L.append("ConvertToYV12(interlaced=true)")
             L.append(f"Assume{o['field']}()")
@@ -1878,21 +1893,21 @@ def build_script(path, o, cuts=None, nframes=0):
     return "\n".join(L) + "\n"
 
 
-def split_parts(cuts, anime24):
+def split_parts(cuts, anime24, cpu=False):
     """動画1本ぶんの処理のまとまりを返す：[(AviSynth+ 3.7.5 で処理するか, 区間のリスト)]。
     24p化する区間が1つでもあれば、動画全体を1本のavsにして 3.7.5 側で処理する
     （通常の区間も、KFMDeintではなく QTGMC で処理して、24p区間と同じavsの中でつなぐ）"""
     segs = normalize_cuts(cuts or [])
     if not segs:
-        return [(bool(anime24), [])]
-    return [(any(f for _, _, f in segs), segs)]
+        return [(bool(anime24) or bool(cpu), [])]
+    return [(any(f for _, _, f in segs) or bool(cpu), segs)]
 
 
 def build_part_scripts(path, o, cuts=None, nframes=0):
     """動画1本ぶんのavsを、パートごとに作る。戻り値：[(24p化するか, 区間, avsの文字列)]
     （AviSynth Neo と AviSynth+ 3.7.5 は同じavsに混ぜられないため、別々のavsにする）"""
     return [(f, c, build_script(path, o, c if c else None, nframes))
-            for f, c in split_parts(cuts, o.get("anime24"))]
+            for f, c in split_parts(cuts, o.get("anime24"), cpu_deint(o))]
 
 
 def write_avs(out_path, text):
@@ -2064,7 +2079,7 @@ def settings_summary(o):
     if o.get("anime24"):
         items.append("24p化(QTGMC+SRestore)")
     elif o.get("deint"):
-        items.append(f"KFMDeint({o['field']})")
+        items.append(f"QTGMC({o['field']})" if cpu_deint(o) else f"KFMDeint({o['field']})")
     if o.get("levels"):
         items.append(f"Levels({o['in_low']}, {o['gamma']}, {o['in_high']}, {o['out_low']}, {o['out_high']})")
     if o.get("tweak"):
@@ -2720,10 +2735,13 @@ TIPS_BY_TEXT = {
     "選んだものを削除": "一覧で選んだ動画を外します（ファイル自体は消えません）。Deleteキーでも外せます。",
     "全部クリア": "一覧を空にします（ファイル自体は消えません）。",
     # ② 設定
-    "インターレース解除（KFMDeint）":
-        "Neo（CUDA）の KFMDeint でインターレースを解除します。\n"
+    "インターレース解除":
+        "インターレースを解除します。やり方は、右の欄で選びます（はじめは KFMDeint）。\n"
+        "KFMDeint：Neo（CUDA）で動かします。NVIDIA のグラフィックボードが要ります。\n"
         "24コマのアニメ部分は元のコマを組み直し、60iの部分（スクロールする文字など）は"
         "なめらかなまま 59.94p で出力します。普通のアニメや実写はこれでOK。\n"
+        "QTGMC：NVIDIA が無くても動きます。全部のフィールドを 1コマずつにして 59.94p で出力します"
+        "（24コマのアニメのコマの組み直しは、しません）。\n"
         "※24p化する区間があるときは、この設定は使われず QTGMC で処理されます。",
     "アニメを24pにする（QTGMC＋SRestore）":
         "動画全体を QTGMC で 59.94p にしてから、SRestore で混ざっていないコマを選んで 24p にします。\n"
@@ -3384,9 +3402,10 @@ def load_scan(path, sig):
 def plan_real(path, o, cuts, nframes, n):
     """場面 n を実際の AviSynth で確かめるための (ffmpeg, avs の文字列, 開始, 終了, 24p側か)。作れないときは理由の文字列"""
     flag = real_cut_flag(cuts, n, o.get("anime24"))
-    ff = find_tool("ffmpeg", o.get("ffmpeg24" if flag else "ffmpeg") or "")
+    side = flag or cpu_deint(o)       # AviSynth+ 3.7.5 の側で動かすか（24p化か、QTGMC でのインターレース解除）
+    ff = find_tool("ffmpeg", o.get("ffmpeg24" if side else "ffmpeg") or "")
     if not ff:
-        return ("「24p用ffmpeg」が見つかりません。" if flag else "「通常用ffmpeg」が見つかりません。") + "メイン画面の「④ エンコード」で選んでください。"
+        return ("「24p用ffmpeg」が見つかりません。" if side else "「通常用ffmpeg」が見つかりません。") + "メイン画面の「④ エンコード」で選んでください。"
     try:
         text, s, e = real_script(path, o, n, nframes, flag)
     except ValueError as ex:
@@ -9614,9 +9633,20 @@ class App:
                   foreground=ui_color("muted")).grid(row=r, column=2, sticky="w", padx=8)
 
         r += 1
-        ttk.Checkbutton(f2, text="インターレース解除（KFMDeint）",
+        ttk.Checkbutton(f2, text="インターレース解除",
                         variable=v["deint"]).grid(row=r, column=0, sticky="w", padx=8, pady=4)
         row = ttk.Frame(f2); row.grid(row=r, column=1, columnspan=2, sticky="w")
+        if v["deint_by"].get() not in DEINT_BYS:
+            v["deint_by"].set(DEINT_BYS[0])
+        self.cb_deint_by = ttk.Combobox(row, textvariable=v["deint_by"], values=DEINT_BYS, state="readonly", width=28)
+        self.cb_deint_by.pack(side="left", padx=(0, 10))
+        ToolTip(self.cb_deint_by,
+                "インターレース解除のやり方です。\n\n"
+                "KFMDeint：今までと同じ。NVIDIA のグラフィックボード（CUDA）と AviSynth Neo が要ります。\n\n"
+                "QTGMC：NVIDIA が無くても動きます。24p化と同じく、AviSynth+ 3.7.5 の側で動かすので、\n"
+                "「プラグインのフォルダ」と「24p用ffmpeg」を使います（SRestore は要りません）。\n"
+                "CPU だけで動かすので遅く、絵の出方も KFMDeint と少し違います。\n"
+                "24p化する区間がある動画は、どちらを選んでも QTGMC で処理します（今までと同じ）。")
         ttk.Label(row, text="フィールド順").pack(side="left")
         self.cb_field = ttk.Combobox(row, textvariable=v["field"], values=["TFF", "BFF"],
                                      state="readonly", width=6)
@@ -9778,7 +9808,7 @@ class App:
                 "NVIDIA が使えるパソコンでは、今までと同じ設定でエンコードします。\n\n"
                 "NVIDIA 以外では、「画質 CQ」の数字を目安としてそのまま使うので、\n"
                 "同じ数字でも、画質やファイルの大きさは NVIDIA のときと同じにはなりません。\n"
-                "インターレース解除（KFMDeint）には、今のところ NVIDIA のグラフィックボードが必要です。")
+                "インターレース解除は、「QTGMC」を選べば NVIDIA が無くても動きます（② の設定）。")
         ttk.Label(f_enc, text="HEVC / Main10 / BT.709 / 音声はFLAC（圧縮レベル8）。avsを直接ffmpegに渡します。NVIDIA のときは NVENC p7。",
                   foreground=ui_color("muted")).pack(anchor="w", padx=8, pady=(0, 2))
         for label, key in (("通常用ffmpeg（Neo）", "ffmpeg"), ("24p用ffmpeg（3.7.5）", "ffmpeg24")):
@@ -10522,7 +10552,9 @@ class App:
         def st(on): return "normal" if on else "disabled"
         self.cb_field.config(state="readonly" if (v["deint"].get() or v["anime24"].get()
                                                   or self.any_cut_24()) else "disabled")
-        self.e_plug.config(state="normal" if (v["anime24"].get() or self.any_cut_24()) else "disabled")
+        self.e_plug.config(state="normal" if (v["anime24"].get() or self.any_cut_24() or cpu_deint(self.options()))
+                           else "disabled")
+        self.cb_deint_by.config(state="readonly" if v["deint"].get() else "disabled")
         for e in self.levels_entries:
             e.config(state=st(v["levels"].get()))
         self.e_hue.config(state=st(v["tweak"].get()))
@@ -11580,7 +11612,8 @@ class App:
                 return
 
         # 動画ごとに、24pと通常のパートに分ける
-        splits = {src: split_parts(self.cuts.get(src), self.opts_for(src)["anime24"]) for src in self.files}
+        splits = {src: split_parts(self.cuts.get(src), self.opts_for(src)["anime24"], cpu_deint(self.opts_for(src)))
+                  for src in self.files}
         need = {f for parts in splits.values() for f, _ in parts}      # 必要な処理：False=通常 / True=24p
 
         ffs, no_uhq = {}, set()
@@ -11590,7 +11623,7 @@ class App:
                 if f and not (o["ffmpeg24"] and os.path.isfile(o["ffmpeg24"])):
                     messagebox.showwarning(
                         APP_TITLE,
-                        "24p化する部分があるのに、「24p用ffmpeg」が選ばれていません。\n\n"
+                        "24p化する部分（か、QTGMC でインターレース解除する動画）があるのに、「24p用ffmpeg」が選ばれていません。\n\n"
                         "「④ エンコード」の「24p用ffmpeg（3.7.5）」で、AviSynth+ 3.7.5 の avisynth.dll と\n"
                         "同じフォルダにある ffmpeg.exe を選んでください。")
                     return

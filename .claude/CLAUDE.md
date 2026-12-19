@@ -55,7 +55,12 @@ m2ts-encoder / avs-maker / syncdub の3つの使い方ページは、同じデ�
   - `-tune uhq` の確かめは、NVIDIA のときだけ。
   - **確かめたのは CPU(libx265)だけ**(Linux の ffmpeg 6.1.1: Main 10・hvc1・BT.709 の印・15:11・flac)。**Intel・AMD は、こちらでもたつさんの PC でも試せない**(コマンドは説明書どおりに書いただけ。10bit を受け付けない古い GPU では「使えない」と判定されて、次の候補に進む)。
   - 気をつける点: たつさんの PC で、何かの理由で NVIDIA の試しが通らなかったとき、「自動」は黙って Intel や CPU に進む(横の表示には出る)。いつも NVIDIA にしたいなら、欄で NVIDIA を選んでおく。
-- **2 = インターレース解除(まだ作っていない)**: `KFMDeint(…cuda=true)` と `OnCUDA(2)`・`SetMemoryMax(…DEV_TYPE_CUDA)` が NVIDIA 前提。NVIDIA が無いときは、24p 化で使っている AviSynth+ 3.7.5 側の QTGMC で 59.94p にする案。avs が変わるので、形を見せてから。
+- **2 = インターレース解除のやり方を選ぶ(v1.41.0。`DEINT_BYS`・`cpu_deint`・`deint_by`・`cb_deint_by`。たつさんの「進めてよいです」)**: 「インターレース解除」の横の欄。初期値は「KFMDeint(NVIDIA が必要)」、もう 1つが「QTGMC(NVIDIA なしでも動く)」。動画ごとの設定(`FILE_KEYS` に `deint_by` を足した。古い記録・プリセットには無いので、そのときは共通の値 = 初期は KFMDeint)。
+  - **初期値(KFMDeint)のときの avs は、v1.40.0 と 1文字も変わらない**(設定 256 通り × カット 5 通り = 1,280 通りで照合)。QTGMC を選んでも、インターレース解除がオフの avs・24p 化がからむ avs(全体 24p・24p が混ざる)は変わらない(もともと QTGMC で処理しているので)。
+  - QTGMC を選んだときの avs: 24p 化と同じ AviSynth+ 3.7.5 の側の形(`ClearAutoloadDirs()`・`AddAutoloadDir(プラグインのフォルダ)`)。解除は `ConvertToYV12(interlaced=true)` → `AssumeTFF()` → `QTGMC(Preset="Slower", TR2=3)`(24p が混ざる avs の、ふつうの区間と同じ指定)。`SetMemoryMax(…CUDA)`・`OnCPU`・`OnCUDA`・`KFMDeint` は入らない。色空間変換・色かぶり補正は 3.7.5 の書き方(`ConvertToPlanarRGB` / `ConvertToYUV420`)。色の処理の順番は同じ。
+  - 動かす ffmpeg は「24p用ffmpeg」(`split_parts` の 3つめの引数・`plan_real` の `side`)。「プラグインのフォルダ」の欄も使えるようになる。SRestore は要らない。
+  - 絵の違い(使い方ページにも書いた): KFMDeint は 24コマの部分を組み直すが、QTGMC は全部のフィールドを 1コマずつにする(59.94p)。CPU だけなので遅い。
+  - 確かめたこと(Linux の AviSynth+ 3.7.5 で、作った avs を実際に動かした。QTGMC は `Bob()` に置きかえ・CCD は外した): カットあり・色空間変換 ＋ 色かぶり補正・色かぶり補正だけ・速さを合わせる、の 4通りとも式が通り、59.94p・コマ数は区間の合計の 2倍。色の変換が無い 2通りでは、コマの中身と音声が、KFMDeint の avs(同じ置きかえ)と同じ。画面: 古い設定は KFMDeint・QTGMC にするとプラグインの欄が使える・保存される。**本物の QTGMC では動かしていない・実機では未確認**(たつさんの PC は NVIDIA があるので、試すなら欄を QTGMC にして 1本作ってもらう形)。
 
 # 色の処理の順番と ffmpeg のコマンド(変えるときは必ず確認)
 

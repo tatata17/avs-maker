@@ -1,9 +1,9 @@
 {
-  "version": "1.40.0",
+  "version": "1.41.0",
   "date": "2026-12-19",
-  "sha256": "971a84edb58edff2e55ca5982cef5c9c8a078f4f3e5ee1cb8f4da2a3a4b3e8c0",
+  "sha256": "1cb467fc8c679d8f5de7c57296b79efd3e4de201a21dbddf70efbbf6df9cc758",
   "notes": [
-    "エンコーダーを選べるようにしました（④ エンコード の「エンコーダー」。自動・NVIDIA・Intel・AMD・CPU）。NVIDIA が無いパソコンでもエンコードできます。NVIDIA のときの設定は、今までと同じです",
-    "NVIDIA 以外では、同じ「画質 CQ」でも、画質やファイルの大きさは同じになりません。インターレース解除（KFMDeint）には、今のところ NVIDIA が必要です"
+    "インターレース解除のやり方を選べるようにしました（「インターレース解除」の横の欄）。「QTGMC」を選ぶと、NVIDIA が無いパソコンでも解除できます（24p化と同じ AviSynth+ 3.7.5・プラグインのフォルダ・24p用ffmpeg を使います）",
+    "はじめの設定は、今までと同じ KFMDeint です（avs は変わりません）"
   ]
 }

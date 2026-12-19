@@ -290,7 +290,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
 <tr><td>AviSynth+ 3.7.5 の avisynth.dll</td><td>24p 化(QTGMC＋SRestore)</td><td><a href="https://github.com/AviSynth/AviSynthPlus/releases/tag/v3.7.5" target="_blank" rel="noopener">AviSynth+ v3.7.5</a> の filesonly 版から取り出す。<strong>インストールせず</strong>、24p 用 ffmpeg と同じフォルダに置く</td></tr>
 <tr><td>ffmpeg(2つ)</td><td>プレビュー・エンコード</td><td><a href="https://www.gyan.dev/ffmpeg/builds/" target="_blank" rel="noopener">gyan.dev</a> の <strong>full</strong> 版(avisynth に対応)。展開した <code>bin</code> の <code>ffmpeg.exe</code>・<code>ffprobe.exe</code> を使う。ダウンロードは1つで、同じものを通常用と 24p 用の2つのフォルダにコピーして使う(入れかたは下の「ffmpeg の入れかた」)</td></tr>
 <tr><td>Ut Video Codec Suite <small class="muted">(録画する場合)</small></td><td>録画した動画を AviSynth で読む</td><td><a href="https://github.com/umezawatakeshi/utvideo/releases" target="_blank" rel="noopener">umezawatakeshi/utvideo</a>。録画の形式を「Ut Video」にしたとき(初期設定)に必要</td></tr>
-<tr><td>NVIDIA の GPU とドライバ</td><td>HEVC(NVENC)エンコードと、インターレース解除(KFMDeint)。エンコードだけなら、Intel・AMD・CPU でもできます</td><td><a href="https://www.nvidia.com/ja-jp/drivers/" target="_blank" rel="noopener">NVIDIA のドライバ</a>。新しい ffmpeg は 610 以降が必要</td></tr>
+<tr><td>NVIDIA の GPU とドライバ</td><td>HEVC(NVENC)エンコードと、KFMDeint でのインターレース解除。無くても使えます(エンコードは「エンコーダー」で Intel・AMD・CPU を、インターレース解除は「QTGMC」を選ぶ)</td><td><a href="https://www.nvidia.com/ja-jp/drivers/" target="_blank" rel="noopener">NVIDIA のドライバ</a>。新しい ffmpeg は 610 以降が必要</td></tr>
 </table></div>
 <p>Pillow などが入っていなくてもツールは起動しますが、その機能だけ使えなくなります。<code>pip</code> のコマンドは、スタートメニューの「コマンドプロンプト」に入力します。</p>
 <div class="note"><b class="lb">Python のインストーラーで外さないもの</b>「tcl/tk and IDLE」のチェックは外さないでください(ツールの画面の表示に使います)。初期のままなら入っています。</div>
@@ -364,7 +364,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
       </fieldset>
       <fieldset><legend>② 設定</legend>
         <span class="muted">編集中：テープA.avi</span> <span class="b" style="float:right">補正アシスタント…</span><br>
-        ☑ インターレース解除(KFMDeint)　☐ アニメを24pにする<br>
+        ☑ インターレース解除 [KFMDeint ▾]　☐ アニメを24pにする<br>
         ☑ 明るさ補正(Levels)　入力 黒 <span class="b">24</span> 白 <span class="b">210</span><br>
         ☑ 色相・彩度(Tweak)　☑ 色ノイズ除去(CCD)
       </fieldset>
@@ -413,6 +413,7 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
 <tr><th>項目</th><th>内容</th></tr>
 <tr><td>読み込み方法</td><td>自動なら avi は AviSource、それ以外は LWLibavVideoSource</td></tr>
 <tr><td>インターレース解除(KFMDeint)</td><td>Neo(CUDA)で解除。24コマのアニメ部分は元のコマを組み直し、60i の部分は 59.94p のまま。普通のアニメや実写はこれ</td></tr>
+<tr><td>インターレース解除(QTGMC)</td><td>NVIDIA が無くても動くやり方(横の欄で選ぶ)。24p 化と同じく AviSynth+ 3.7.5 の側で動かすので、24p 用プラグインのフォルダ(2-3)と「24p用ffmpeg」を使います(SRestore は不要)。全部のフィールドを 1コマずつにして 59.94p で出力します。CPU だけで動かすので遅く、絵の出方は KFMDeint と少し違います</td></tr>
 <tr><td>フィールド順</td><td>VHS の取り込みはほぼ TFF</td></tr>
 <tr><td>アニメを24pにする</td><td>QTGMC＋SRestore。口や手が二重に見える(フィールドがブレンドされた)アニメ向け。区間を登録しているときは区間ごとの ☑ が優先</td></tr>
 <tr><td>明るさ補正(Levels)</td><td>入力 黒を上げると黒が締まる／入力 白を下げると明るくなる。出力は通常 16〜235 のまま</td></tr>
