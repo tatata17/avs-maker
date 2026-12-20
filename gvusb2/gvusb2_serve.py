@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GV-USB2 取得サーバ v3 (avs-maker連携)
+"""GV-USB2 取得サーバ v4 (avs-maker連携)
 使い方: python gvusb2_capture.py --serve --video-port V --audio-port A [--input 0x14]
         [--status-log]
 映像: 頭32バイト(GVF1, 通し番号u32, 時刻f64, バイト数u32, エラー数u32,
@@ -142,7 +142,7 @@ def serve(argv):
         stop[0] = True
 
     threading.Thread(target=stdin_watcher, daemon=True).start()
-    print("READY", flush=True)
+    print(f"READY {W}x{H}", flush=True)
 
     frame = bytearray(W * H * 2)
     state = {"buf_pos": 0, "line_pos": 0, "frames": 0, "field": 0,

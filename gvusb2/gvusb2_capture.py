@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GV-USB2 映像+音声 同時取得（libusbK 本来API）v24
+"""GV-USB2 映像+音声 同時取得（libusbK 本来API）v25
 
 前提: Zadig で libusbK に差し替え済み。
 使い方: python gvusb2_capture.py [秒数] [出力の頭] [INFORM値(10進)] [--vstart 2|3]
@@ -26,7 +26,8 @@ import wave
 lib = ctypes.WinDLL("libusbK", use_last_error=True)
 VID, PID = 0x04BB, 0x0532
 ERROR_IO_PENDING = 997
-W, H = 720, 480
+FULL = "--full" in sys.argv
+W, H = (720, 484) if FULL else (720, 480)
 
 
 def log(*args):
@@ -220,10 +221,10 @@ def init_video(handle):
         time.sleep(0.25)
     log(f"TW9910 STATUS1: {st}")
     set_reg_mask(handle, 0x05F0, 0x08, 0x08)
-    vstart = vstart_value(sys.argv)
-    for reg, val in [(0x0110, 0x03), (0x0111, 0x00), (0x0112, vstart),
-                     (0x0113, 0x00), (0x0114, 0xA3), (0x0115, 0x05),
-                     (0x0116, vstart + 240), (0x0117, 0x00)]:
+    vstart = 1 if FULL else vstart_value(sys.argv)
+    for reg, val in [(0x0110, 0x01 if FULL else 0x03), (0x0111, 0x00), (0x0112, vstart),
+                     (0x0113, 0x00), (0x0114, 0xA1 if FULL else 0xA3), (0x0115, 0x05),
+                     (0x0116, vstart + (242 if FULL else 240)), (0x0117, 0x00)]:
         write_reg(handle, reg, val)
     log(f"取り込みの位置: {vstart} 行目から 240 行"
         + ("（1 行下）" if vstart == 3 else ""))
@@ -250,7 +251,7 @@ def main():
     if not lib.LstK_FindByVidPid(lst, VID, PID, ctypes.byref(dev_info)):
         print("GV-USB2 が見つかりません")
         return
-    print("GV-USB2 発見 (capture v24)")
+    print("GV-USB2 発見 (capture v25)")
     handle = ctypes.c_void_p()
     check(lib.UsbK_Init(ctypes.byref(handle), dev_info), "UsbK_Init")
 
@@ -315,7 +316,7 @@ def main():
         ff_log = open(base + ".ffmpeg.log", "wb")
         ff = subprocess.Popen(
             ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "yuyv422",
-             "-s", "720x480", "-r", "30000/1001", "-i", "-",
+             "-s", f"{W}x{H}", "-r", "30000/1001", "-i", "-",
              "-c:v", "utvideo", "-field_order", "tt", base + ".avi"],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
