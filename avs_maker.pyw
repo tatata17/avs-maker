@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.44.1"
+APP_VERSION = "1.45.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1411,17 +1411,24 @@ def load_sync_curve(path, nframes=0):
     return curve, fps, ""
 
 
-def load_full_crop(path):
-    """フルで録った動画（録画の記録に crop_480 がある）なら、絵のある 480 行の範囲 (左, 上, 幅, 高さ) を返す。ほかは None。
-    フルの絵は 720x484 で、今までの処理（720x480 が前提）にそのまま渡すと、縦に少しつぶれる。読み込みのすぐあとで切り出す"""
+def load_full_rows(path):
+    """フルで録った動画（録画の記録の size が 720x484 など、720x480 より行が多い）なら、その行の数を返す。ほかは 0。
+    たつさんの決定（2026-12-20）：フルで録ったときだけ、切り出さずに全部の行を出す（1440x1056 → 1440x1064）。
+    今までどおり・1行下・記録の無い動画は、今までと同じ（avs もコマンドも 1文字も変えない）"""
     try:
         with open(os.path.splitext(path)[0] + SYNC_SUFFIX, encoding="utf-8") as f:
-            c = json.load(f).get("crop_480")
-        if isinstance(c, list) and len(c) == 4 and all(isinstance(v, int) for v in c) and c[1] % 2 == 0 and c[3] == 480:
-            return tuple(c)
+            m = re.match(r"720x(\d+)$", str(json.load(f).get("size", "")))
+        h = int(m.group(1)) if m else 0
+        if 480 < h <= 600 and h % 4 == 0:
+            return h
     except (OSError, ValueError, AttributeError):
         pass
-    return None
+    return 0
+
+
+def full_height(h, rows):
+    """フルで録った動画の、出力の縦幅。画素の形は同じなので、行が増えた分だけ縦に長くする（1056 → 1064。偶数に切り捨て）"""
+    return int(h) * rows // 480 // 2 * 2 if rows else int(h)
 
 
 def load_sync_plan(path, nframes=0):
@@ -1742,9 +1749,8 @@ def build_script(path, o, cuts=None, nframes=0):
     if src.startswith("自動"):
         src = "AviSource" if os.path.splitext(path)[1].lower() == ".avi" else "LWLibavVideoSource"
 
-    # フルで録った動画（720x484）だけ、読み込みのすぐあとで、絵のある 480 行を切り出す。ほかの動画では crop は None で、avs は変わらない
-    crop = load_full_crop(path)
-    crop_dot = ".Crop(%d, %d, %d, %d)" % crop if crop else ""
+    # フルで録った動画（720x484）だけ、リサイズの縦幅を、行が増えた分だけ大きくする。ほかの動画では rows は 0 で、avs は変わらない
+    rows = load_full_rows(path)
 
     # 映像を音声に合わせる（オンで、録画の記録があるときだけ。無ければ sync は空で、avs は今までと1文字も変わらない）
     sync, sync_fps, rate = [], 30000 / 1001, 0.0
@@ -1779,7 +1785,7 @@ def build_script(path, o, cuts=None, nframes=0):
               "    v = (m > n) ? v.Trim(0, -n) : (m < n) ? v.Loop(n - m + 1, m - 1, m - 1) : v",
               "    return AudioDub(v, c)      # 音声は、切り出したままのものを使う（変えない）",
               "}", "",
-              f"src = {src}(srcfile){crop_dot}.ConvertToYV12(interlaced=true).Assume{o['field']}()"]
+              f"src = {src}(srcfile).ConvertToYV12(interlaced=true).Assume{o['field']}()"]
         if sync:
             L += sync_lines(sync, sync_fps, "src = src.")[:-1]
         L += ['bob = src.QTGMC(Preset="Slower", TR2=3)       # 2倍のコマ数（59.94p）になる']
@@ -1800,8 +1806,6 @@ def build_script(path, o, cuts=None, nframes=0):
         L += ["", " ++ ".join(names), ""]
     else:
         L.append(f"{src}(srcfile)")
-        if crop:
-            L.append("Crop(%d, %d, %d, %d)      # フルで録った動画：絵のある 480 行を切り出す（上の黒い行を外す。音声は変えない）" % crop)
         if sync:
             L += sync_lines(sync, sync_fps)[:-1]
             # カットのコマ番号を、抜いた・足したあとの番号に読みかえる（指定した絵のままになるように）
@@ -1862,7 +1866,10 @@ def build_script(path, o, cuts=None, nframes=0):
     if o["resize"]:
         w = _num(o["width"], "横幅", True)
         h = _num(o["height"], "縦幅", True)
-        L += ["", f"Spline36Resize({w}, {h})"]
+        if rows:
+            L += ["", f"Spline36Resize({w}, {full_height(float(h), rows)})      # フルで録った動画（720x{rows}）：全部の行を出す。画素の形は同じなので、縦幅を {h} から行の分だけ大きくする"]
+        else:
+            L += ["", f"Spline36Resize({w}, {h})"]
 
     # 色かぶり補正：16bit の RGB にした所で、赤・緑・青に倍率を掛ける（Levels・Tweak・リサイズのあと）
     cast = color.get("cast")
@@ -2426,7 +2433,7 @@ def aspect_arg(o):
     """-aspect に渡す値（1440x1056 → 15:11）。リサイズしないときは指定しない"""
     if o["resize"]:
         try:
-            w, h = int(o["width"]), int(o["height"])
+            w, h = int(o["width"]), full_height(o["height"], o.get("_full_rows", 0))
             g = math.gcd(w, h)
             if g > 0 and w > 0 and h > 0:
                 return f"{w // g}:{h // g}"
@@ -4042,7 +4049,7 @@ DIRECT_STATUS = True                  # 信号の状態を見るか（録画の�
 #   大きさは、取得プログラムが READY の行で知らせてくる（READY 720x484）。大きさの無い READY は 720x480
 DIRECT_VSTARTS = [("今までどおり", 2), ("1行下（上の黒い行をなくす）", 3), ("フル（試験。720x484。機器が出す行を全部）", 1)]
 DIRECT_FULL_SIZE = (720, 484)
-DIRECT_FULL_CROP = (0, 4, 720, 480)   # フルの絵の中の、絵のある 480 行（エンコードのとき、ここを切り出して今までの処理に渡す）
+DIRECT_FULL_CROP = (0, 2, 720, 480)   # フルの絵の中で、今までの 720x480 に当たる所（記録に残すだけ。横は、本当は 1 画素 右から。Muse の訂正と実測）
 DIRECT_VSTART = 2
 SIG_NAMES = {1: "同期の外れ", 2: "信号なし"}
 
@@ -7608,8 +7615,8 @@ class RecordWindow:
         lines.append(f"乱れた可能性のあるコマ（大きさが違う・USB のエラー）: {len(bads)} コマ"
                      + ("（" + "、".join(at(n) for n in bads[:24]) + ("…" if len(bads) > 24 else "") + "）" if bads else ""))
         if feed.size != (720, 480):
-            lines.append("取り込みの位置: フル（%dx%d。機器が出す行を全部録った。上の 4 行は絵のない黒い行。" % feed.size
-                         + "エンコードのときは、絵のある 480 行を切り出して使う）")
+            lines.append("取り込みの位置: フル（%dx%d。機器が出す行を全部録った。" % feed.size
+                         + "エンコードでも全部の行を出すので、縦幅が少し大きくなる。例：1440x1056 → 1440x1064）")
         elif self.direct_vstart == 1:
             lines.append("【注意】取り込みの位置: 設定は「フル」ですが、720x480 で録れています（取得プログラムが古い版です）")
         elif feed.vshift:
@@ -11998,7 +12005,8 @@ class App:
             self.cur_tmp = tmp
             try:
                 cmd = build_ffmpeg_cmd(ff, part["avs"], tmp,
-                                       dict(item.get("o", o), uhq=(ff not in no_uhq), _encoder=getattr(self, "enc_name", "nvenc")))
+                                       dict(item.get("o", o), uhq=(ff not in no_uhq), _encoder=getattr(self, "enc_name", "nvenc"),
+                                            _full_rows=load_full_rows(item["src"])))
                 code, lines = run_ffmpeg(cmd, part["total"], on_prog, self._set_proc)
             except Exception as e:
                 code, lines = -1, [str(e)]
