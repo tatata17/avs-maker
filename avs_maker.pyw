@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.44.0"
+APP_VERSION = "1.44.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -4385,13 +4385,14 @@ def build_direct_cmd(python, script, vport, aport, inp=DIRECT_INPUT, status=DIRE
         + (["--full"] if vstart == 1 else [])
 
 
-def yuyv_preview(buf, size=None):
+def yuyv_preview(buf, size=None, yvyu=False):
     """720 画素幅の YUYV（1コマ。ふつうは 720x480）から、プレビュー用の RGB を作る。上のフィールドだけ使う（くし状のぎざぎざを出さない）"""
     a = np.frombuffer(buf, dtype=np.uint8).reshape(-1, 1440)[0::2]
     y = a[:, 0::4]
     lut_y = np.clip((np.arange(256) - 16) * (255 / 219), 0, 255).astype(np.uint8)
     lut_c = np.clip((np.arange(256) - 128) * (255 / 224) + 128, 0, 255).astype(np.uint8)
-    ycc = np.dstack((lut_y[y], lut_c[a[:, 1::4]], lut_c[a[:, 3::4]]))
+    cb, cr = (a[:, 3::4], a[:, 1::4]) if yvyu else (a[:, 1::4], a[:, 3::4])     # フル（v25）は、色の 2つの並びが逆（Y V Y U）
+    ycc = np.dstack((lut_y[y], lut_c[cb], lut_c[cr]))
     img = Image.fromarray(ycc, "YCbCr").convert("RGB").resize(size or (REC_SHOW_W, REC_SHOW_H), Image.BILINEAR)
     return img.tobytes()
 
@@ -4405,11 +4406,15 @@ class DirectFeed(LiveFeed):
     BLOCK = 96000                    # 位置合わせを出す区切り（2 秒ぶんの音声）
     FILL_MAX = 300
 
-    def set_size(self, w=720, h=480):
-        """取得側が知らせてきた 1コマの大きさ（READY 幅x高さ）。おかしな値なら 720x480 のまま"""
+    def set_size(self, w=720, h=480, order=""):
+        """取得側が知らせてきた 1コマの大きさ（READY 幅x高さ [並び]）。おかしな値なら 720x480 のまま。
+        並び（yuyv か yvyu）が書いてなければ：720x480 は YUYV、フル（720x484）は YVYU。
+        gvusb2_capture.py v25 のフルは、横の始まりを 1 画素ずらしているので、色の 2つ（U と V）が逆の順で届く
+        （実機の試し録りと、同じコマの前の録画を比べて確かめた：そのまま読むと、赤と青が入れかわる）。値は変えず、読み方だけを合わせる"""
         if w == 720 and h % 2 == 0 and 400 <= h <= 600 and not self.size_evt.is_set():
             self.size = (w, h)
             self.FRAME = w * h * 2
+            self.pixfmt = {"yuyv": "yuyv422", "yvyu": "yvyu422"}.get(order, "yvyu422" if (w, h) == DIRECT_FULL_SIZE else "yuyv422")
         self.size_evt.set()
 
     def __init__(self):
@@ -4420,6 +4425,7 @@ class DirectFeed(LiveFeed):
         self.bad_log = []            # 乱れた可能性のあるコマ（大きさが違う・USB のエラー）
         self.bad = 0
         self.vshift = False          # 取得側が、1 行下で取り込んでいると知らせてきたか
+        self.pixfmt = "yuyv422"      # 1コマの中の並び（フルは yvyu422。set_size を参照）
         self.size = (720, 480)       # 1コマの大きさ（取得側が READY の行で知らせてくる。知らせが無ければ 720x480）
         self.FRAME = LiveFeed.FRAME
         self.size_evt = threading.Event()   # READY の行を読んだ（か、取得側が終わった）
@@ -4502,7 +4508,7 @@ class DirectFeed(LiveFeed):
             if buf is None or cb is None:
                 continue
             try:
-                cb(yuyv_preview(buf))
+                cb(yuyv_preview(buf, yvyu=getattr(self, "pixfmt", "yuyv422") == "yvyu422"))
             except Exception:
                 pass
 
@@ -4775,11 +4781,11 @@ def build_live_capture_cmd(ffmpeg, video, audio, video_pin=None, audio_pin=None,
     return cmd
 
 
-def build_live_writer_cmd(ffmpeg, out_path, codec_args, audio_port=None, progress="pipe:2", size=None):
+def build_live_writer_cmd(ffmpeg, out_path, codec_args, audio_port=None, progress="pipe:2", size=None, pixfmt=None):
     """つなぎっぱなしの ffmpeg から受け取った映像と音声を、圧縮して AVI に書く ffmpeg のコマンド。
     映像は標準入力から、音声はこのパソコン内の通信から読む。コマは来たまま（足し引きしない）、音声は値をそのまま書く"""
     cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "warning", "-progress", progress, "-nostats",
-           "-thread_queue_size", "1024", "-f", "rawvideo", "-pixel_format", "yuyv422", "-video_size", size or REC_SIZE,
+           "-thread_queue_size", "1024", "-f", "rawvideo", "-pixel_format", pixfmt or "yuyv422", "-video_size", size or REC_SIZE,
            "-framerate", REC_FPS, "-i", "pipe:0"]
     if audio_port:
         cmd += ["-thread_queue_size", "1024", "-f", "s16le", "-ar", "48000", "-ac", "2",
@@ -6523,8 +6529,8 @@ class RecordWindow:
                 for raw in proc.stdout:
                     line = raw.decode("utf-8", errors="replace").strip()
                     if line == "READY" or line.startswith("READY "):
-                        m = re.match(r"READY (\d+)x(\d+)$", line)
-                        feed.set_size(*(map(int, m.groups()) if m else ()))
+                        m = re.match(r"READY (\d+)x(\d+)(?: (yuyv|yvyu))?$", line)
+                        feed.set_size(*((int(m.group(1)), int(m.group(2)), m.group(3) or "") if m else ()))
                         idle["ready"] = True
                     elif line:
                         self.q.put(("err", idle, line))
@@ -6855,7 +6861,7 @@ class RecordWindow:
         fsize = getattr(feed, "size", None)      # ドライバを通さないとき：取得側が知らせてきた大きさ（フルなら 720x484）
         rec_size = "%dx%d" % fsize if fsize and fsize != (720, 480) else None
         cmd = build_live_writer_cmd(ff, out, codec[1], asrv.getsockname()[1] if asrv else None, progress=prog_path,
-                                    size=rec_size)
+                                    size=rec_size, pixfmt=getattr(feed, "pixfmt", None))
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=logf,
                                     creationflags=NOCONSOLE)
@@ -7558,6 +7564,7 @@ class RecordWindow:
         job["direct_signal"], job["direct_signal_known"] = sig, feed.sig_known
         job["direct_vstart"] = 1 if feed.size == DIRECT_FULL_SIZE else (3 if feed.vshift else 2)
         job["size"] = "%dx%d" % feed.size
+        job["pixfmt"] = feed.pixfmt
 
         def at(n):
             return fmt_clock(n / LiveFeed.FPS)
@@ -7790,6 +7797,7 @@ class RecordWindow:
                          "direct_signal_watched": bool(job.get("direct_signal_known")),
                          "direct_vstart": job.get("direct_vstart", 2),
                          "crop_480": list(DIRECT_FULL_CROP) if job.get("direct_vstart") == 1 else None,
+                         "received_as": job.get("pixfmt", "yuyv422"),
                          "direct_signal_events": [{"start_frame": a, "end_frame": b, "kind": SIG_NAMES[k]}
                                                   for a, b, k in job.get("direct_signal", [])],
                          "direct_audio_count_mismatch": job.get("direct_agaps", []), "drivers": []})
