@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.45.0"
+APP_VERSION = "1.45.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3600,6 +3600,8 @@ END_QUIET = 10 ** (-40 / 20)   # これより大きい音がしたら、終わ�
 #     この組み合わせは本編ではまず起きないので、END_NOTICE 秒続いたら、END_HOLD を待たずに終わりと見る
 END_SNOW_ROUGH, END_SNOW_MOVE = 12.0, 18.0
 END_NOTICE_DARK, END_STILL = 0.70, 3.0
+END_NOTICE_BLACK = 48     # おしらせの画面の「暗い」：END_BLACK より広く取る。黒が少し浮いたテープ（実機の 2本目：地の明るさが 19 前後）では、
+                          # END_BLACK（19）だと半分しか暗いと数えられず、見つけられなかった。止まった絵と一定の音が要るので、広げても本編では起きにくい
 END_TONE_SECS, END_TONE_SPREAD = 8, 3.0     # 音の大きさが一定：この秒数のあいだ、1 秒ごとのピークの幅がこの dB の中
 END_NOTICE, END_NOTICE_SPAN = 20, 30       # 直近 END_NOTICE_SPAN 秒のうち、END_NOTICE 秒がおしらせの画面なら
 
@@ -3652,7 +3654,7 @@ def end_scene(rgb, dim, prev=None):
     if kind is None and move is not None:
         if move >= END_SNOW_MOVE and float(np.abs(np.diff(luma, axis=1)).mean()) >= END_SNOW_ROUGH:
             kind = "砂嵐"
-        elif move <= END_STILL and float((luma < END_BLACK).mean()) >= END_NOTICE_DARK:
+        elif move <= END_STILL and float((luma < END_NOTICE_BLACK).mean()) >= END_NOTICE_DARK:
             kind = "おしらせの画面"
     return kind, luma
 
@@ -3820,7 +3822,8 @@ class LiveFeed:
     RATE = 48000
     FPS = 30000 / 1001
     RING_SEC = 4                     # 音声は、少し前の分までとっておく（録画の始まりを、音声を遅らせる分だけ前から取るため）
-    VQ_MAX = 900                     # ファイルに書く側が遅れたとき、ためておけるコマ数（約 30 秒・約 620MB。v1.24.1 までは 300）。
+    VQ_MAX = 1800                    # ファイルに書く側が遅れたとき、ためておけるコマ数（約 60 秒・約 1.25GB。v1.45.0 までは 900、v1.24.1 までは 300）。
+                                     # 実機で、書く側が 21 秒止まって 900 ちょうどまでたまった（2026-12-20）。メモリを使うのは、たまっている間だけ
                                      # これを超えたら、機器側やプレビューを止めずに、録画のほうをそこで終える（はっきり知らせる）
 
     def __init__(self):
