@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.45.1"
+APP_VERSION = "1.46.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2200,6 +2200,50 @@ def stack_compare_images(imgs, o):
     if jp:
         ImageDraw.Draw(out).text((8, H - foot + 6), settings_summary(o), fill=(200, 200, 200), font=font)
     return out
+
+
+COVER_MAX = 1280           # mp4 に付けるサムネの、長いほうの辺（これより大きい画像は縮める）
+COVER_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif")
+
+
+def build_cover_cmds(ffmpeg, mp4, image, jpg, out):
+    """mp4 にサムネ（ジャケットなどの画像）を付けるコマンド 2本。
+    1本目：画像を JPEG にする（大きければ縮める）。2本目：mp4 の映像・音声は 1バイトも変えずに写し（-c copy）、画像を足す。
+    エンコードのコマンド（build_ffmpeg_cmd）には手を加えない"""
+    a = [ffmpeg, "-hide_banner", "-y", "-nostdin", "-loglevel", "error", "-i", image,
+         "-vf", f"scale='min({COVER_MAX},iw)':'min({COVER_MAX},ih)':force_original_aspect_ratio=decrease:flags=lanczos",
+         "-frames:v", "1", "-q:v", "2", "-pix_fmt", "yuvj420p", jpg]
+    b = [ffmpeg, "-hide_banner", "-y", "-nostdin", "-loglevel", "error", "-i", mp4, "-i", jpg,
+         "-map", "0:v:0", "-map", "0:a?", "-map", "1:v:0", "-c", "copy", "-map_metadata", "0",
+         "-disposition:v:1", "attached_pic", "-f", "mp4", out]
+    return a, b
+
+
+def attach_cover(ffmpeg, mp4, image):
+    """mp4 にサムネを付ける。(できたか, 知らせ)。うまくいかなかったら、mp4 はそのまま残す。
+    もう画像が付いている mp4 では、付いていた画像を新しい画像に入れかえる（映像と音声の 1本目だけを写すので）"""
+    if not (ffmpeg and os.path.isfile(mp4) and os.path.isfile(image)):
+        return False, "ffmpeg・mp4・画像のどれかが見つかりません"
+    base = os.path.splitext(mp4)[0]
+    jpg, out = base + ".cover.tmp.jpg", base + ".cover.tmp.mp4"
+    try:
+        for cmd in build_cover_cmds(ffmpeg, mp4, image, jpg, out):
+            r = subprocess.run(cmd, capture_output=True, timeout=3600, stdin=subprocess.DEVNULL, creationflags=NOCONSOLE)
+            if r.returncode != 0:
+                return False, (r.stderr.decode("utf-8", "replace").strip().splitlines() or ["ffmpeg がエラーで終わりました"])[-1]
+        if os.path.getsize(out) < os.path.getsize(mp4) * 0.98:      # 念のため：写したファイルが元より小さすぎたら使わない
+            return False, "写したファイルの大きさが合いませんでした"
+        os.replace(out, mp4)
+        return True, ""
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
+    finally:
+        for f in (jpg, out):
+            try:
+                if os.path.exists(f):
+                    os.remove(f)
+            except OSError:
+                pass
 
 
 def parse_position(text, fps, nframes):
@@ -9427,6 +9471,7 @@ class App:
 
         self.files = []
         self.cuts = {}             # 動画のパス → [(開始フレーム, 終了フレーム), ...]
+        self.covers = {}           # 動画のパス → mp4 に付けるサムネの画像（無ければ付けない）
         self.fsets = {}            # 動画のパス → その動画の設定（FILE_KEYS の分）
         self.marks = {}            # 動画のパス → チェックする場面（フレーム番号のリスト）
         self.mflags = {}           # 動画のパス → {フレーム: {"b": 黒は演出, "w": 白は演出}}
@@ -9923,6 +9968,22 @@ class App:
         self.b_out = ttk.Button(f3, text="選ぶ…", command=self.choose_outdir)
         self.b_out.grid(row=1, column=2, padx=8, pady=3)
         f3.columnconfigure(1, weight=1)
+        crow = ttk.Frame(f3); crow.grid(row=2, column=0, columnspan=3, sticky="ew", padx=8, pady=(3, 5))
+        ttk.Label(crow, text="mp4 のサムネ（ジャケットなどの画像）：").pack(side="left")
+        self.cover_label = ttk.Label(crow, text="なし", foreground=ui_color("muted"))
+        self.cover_label.pack(side="left", padx=(2, 8))
+        self.b_cover_file = ttk.Button(crow, text="できている mp4 に付ける…", command=self.cover_existing)
+        self.b_cover_file.pack(side="right")
+        self.b_cover_clear = ttk.Button(crow, text="外す", command=lambda: self.set_cover(""))
+        self.b_cover_clear.pack(side="right", padx=4)
+        self.b_cover = ttk.Button(crow, text="選ぶ…", command=self.choose_cover)
+        self.b_cover.pack(side="right")
+        for w, tip in ((self.b_cover, "一覧で選んでいる動画の mp4 に付ける画像を選びます。エンコードが終わったあとで、mp4 に付けます"
+                                      "（エクスプローラーや再生ソフトのサムネになります）。映像と音声は変えません。"),
+                       (self.b_cover_clear, "選んでいる動画のサムネの指定を外します（もう出来ている mp4 は変えません）。"),
+                       (self.b_cover_file, "もうエンコードが終わっている mp4 に、あとから画像を付けます。映像と音声は変えずに写します"
+                                           "（エンコードのやり直しは要りません）。")):
+            ToolTip(w, tip)
 
         # --- 4. エンコード設定
         f_enc = ttk.LabelFrame(self.enc_body, text="④ エンコード（ffmpeg → mp4）")
@@ -10246,7 +10307,7 @@ class App:
         self.seglist.bind("<BackSpace>", lambda e: self.delete_segment())
         self.seglist.bind("<Button-3>", self.on_seg_rightclick)
 
-        ttk.Label(f, text="左端の □ でその区間だけ 24p化 ☑／□。区間名をダブルクリックで移動。\n"
+        ttk.Label(f, text="左端の □ でその区間だけ 24p化 ☑／□。区間名をダブルクリックで移動、右クリックで直す。\n"
                           "（くわしい説明は、リストにマウスを置くと出ます）",
                   foreground=ui_color("muted"), justify="left").pack(anchor="w", padx=8, pady=(2, 8))
 
@@ -10326,6 +10387,8 @@ class App:
             self.mflags[path] = mflags
             self.skins[path] = skins
             self.whites[path] = self.recall_whites(path)
+            if self.recall_cover(path):
+                self.covers[path] = self.recall_cover(path)
         else:
             s = dict(base)
             if tweak_active(s) or cast_active(s):   # 色の補正は引き継いだだけ、という印（自分で変えると消える）
@@ -10369,6 +10432,7 @@ class App:
             finally:
                 self._loading = False
         self.update_edit_label()
+        self.update_cover_label()
         self.on_change()
 
     def update_edit_label(self):
@@ -10518,6 +10582,11 @@ class App:
         data.setdefault("presets", {})
         return data
 
+    def recall_cover(self, path):
+        """記録から、サムネの画像を戻す（画像がまだあるときだけ。古い記録には無い）"""
+        c = (self.record.get("files", {}).get(os.path.basename(path).lower()) or {}).get("cover")
+        return c if isinstance(c, str) and os.path.isfile(c) else ""
+
     def recall_whites(self, path):
         """記録から、白・グレーの見本を戻す（ファイルの大きさが同じ＝同じ中身のときだけ。古い記録には無い）"""
         ent = self.record.get("files", {}).get(os.path.basename(path).lower()) or {}
@@ -10578,6 +10647,7 @@ class App:
                 "mflags": {str(k): v for k, v in self.mflags.get(p, {}).items() if v.get("b") or v.get("w")},
                 "skins": [list(x) for x in self.skins.get(p, [])],
                 "whites": [list(x) for x in self.whites.get(p, [])],
+                "cover": self.covers.get(p, ""),
             }
         if len(files) > RECORD_MAX_FILES:      # 古いものから忘れる
             for k in sorted(files, key=lambda k: files[k].get("updated", 0))[:len(files) - RECORD_MAX_FILES]:
@@ -10624,6 +10694,7 @@ class App:
             self.mflags.pop(p, None)
             self.skins.pop(p, None)
             self.whites.pop(p, None)
+            self.covers.pop(p, None)
         self.select_index(first)             # 消したところの次（なければ前）のファイルを選び直す
         self.update_hint()
         self.save_settings()
@@ -10642,6 +10713,81 @@ class App:
         self.update_hint()
         self.on_select()
         self.save_settings()
+
+    # ---------- mp4 のサムネ
+    def cover_targets(self):
+        return self.sel_paths() or ([self.cur_path] if self.cur_path else [])
+
+    def update_cover_label(self):
+        try:
+            ps = self.cover_targets()
+            cs = {self.covers.get(p, "") for p in ps}
+            if not ps:
+                text = "なし（動画を選ぶと、決められます）"
+            elif len(cs) > 1:
+                text = "選んだ動画で違います"
+            else:
+                c = cs.pop()
+                text = os.path.basename(c) if c else "なし"
+                if len(text) > 30:
+                    text = text[:14] + "…" + text[-14:]
+            self.cover_label.config(text=text)
+        except (AttributeError, tk.TclError):
+            pass
+
+    def set_cover(self, image):
+        for p in self.cover_targets():
+            if image:
+                self.covers[p] = image
+            else:
+                self.covers.pop(p, None)
+        self.update_cover_label()
+        self.save_settings()
+
+    def choose_cover(self):
+        if not self.cover_targets():
+            messagebox.showinfo(APP_TITLE, "先に、一覧で動画を選んでください。")
+            return
+        f = filedialog.askopenfilename(title="mp4 のサムネにする画像を選択",
+                                       filetypes=[("画像", " ".join("*" + e for e in COVER_EXTS)), ("すべて", "*.*")])
+        if f:
+            self.set_cover(os.path.normpath(f))
+
+    def cover_existing(self):
+        """もう出来ている mp4 に、あとから画像を付ける（映像と音声は写すだけ）"""
+        ff = self.tool("ffmpeg")
+        if not ff:
+            messagebox.showwarning(APP_TITLE, "ffmpeg が見つかりません。「④ エンコード」で ffmpeg の場所を指定してください。")
+            return
+        mp4 = filedialog.askopenfilename(title="サムネを付ける mp4 を選択", filetypes=[("mp4", "*.mp4"), ("すべて", "*.*")])
+        if not mp4:
+            return
+        img = filedialog.askopenfilename(title="サムネにする画像を選択",
+                                         filetypes=[("画像", " ".join("*" + e for e in COVER_EXTS)), ("すべて", "*.*")])
+        if not img:
+            return
+        self.status.config(text=f"サムネを付けています：{os.path.basename(mp4)} …")
+        self.root.update_idletasks()
+
+        res, name = [], os.path.basename(mp4)
+
+        def work():
+            res.append(attach_cover(ff, os.path.normpath(mp4), os.path.normpath(img)))
+
+        def check():
+            if not res:
+                self.root.after(200, check)
+                return
+            ok, why = res[0]
+            self.b_cover_file.config(state="normal")
+            if ok:
+                self.status.config(text=f"サムネを付けました：{name}")
+            else:
+                self.status.config(text=f"{name}：サムネは付けられませんでした")
+                messagebox.showwarning(APP_TITLE, f"{name}\n\nサムネは付けられませんでした。mp4 は、そのまま残っています。\n\n{why}")
+        self.b_cover_file.config(state="disabled")
+        threading.Thread(target=work, daemon=True).start()
+        self.root.after(200, check)
 
     def choose_outdir(self):
         d = filedialog.askdirectory(title="avsとmp4の保存先フォルダを選択")
@@ -11428,14 +11574,107 @@ class App:
         self.save_settings()
         return "break"
 
+    def edit_segment(self, i, start=None, end=None):
+        """登録してある区間 i の、開始点か終了点を直す（v1.46.0）。ほかの区間と重なる直し方は、受け付けない
+        （黙ってほかの区間を削ったり、つなげたりしない）。24p化の印はそのまま。区間の形・avs の作り方は変えていない"""
+        info = self.cur_info()
+        lst = list(self.cuts.get(self.cur_path, []))
+        if not info or not (0 <= i < len(lst)):
+            return False
+        s, e, f = lst[i]
+        ns = s if start is None else int(start)
+        ne = e if end is None else int(end)
+        ns, ne = min(max(ns, 0), info["nframes"] - 1), min(max(ne, 0), info["nframes"] - 1)
+        fps = info["fps"]
+        if ne < ns:
+            messagebox.showwarning(APP_TITLE, f"終了点（{fmt_tc(ne, fps)}）が、開始点（{fmt_tc(ns, fps)}）より前になります。\n"
+                                              "先に、もう片方の点を直してください。")
+            return False
+        for j, (a, b, _) in enumerate(lst):
+            if j != i and ns <= b and a <= ne:
+                messagebox.showwarning(
+                    APP_TITLE, f"この直し方だと、区間 {j + 1}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）と重なります。\n"
+                               "重ならない位置にするか、先に区間 " f"{j + 1} を直してください。")
+                return False
+        if (ns, ne) == (s, e):
+            return True
+        lst[i] = (ns, ne, f)
+        lst.sort(key=lambda x: x[0])
+        self.cuts[self.cur_path] = lst
+        self.refresh_cut_list()
+        try:
+            self.seglist.selection_set(str(lst.index((ns, ne, f))))
+        except (ValueError, tk.TclError):
+            pass
+        self.update_pos_labels()
+        self.refresh_preview()
+        self.save_settings()
+        self.status.config(text=f"区間を直しました：{fmt_tc(ns, fps)} 〜 {fmt_tc(ne, fps)}")
+        return True
+
+    def edit_segment_dialog(self, i):
+        """区間の開始点・終了点を、数字（フレーム番号か時間）で直す小さな窓"""
+        info = self.cur_info()
+        lst = self.cuts.get(self.cur_path, [])
+        if not info or not (0 <= i < len(lst)):
+            return
+        s, e, _ = lst[i]
+        fps, n = info["fps"], info["nframes"]
+        win = tk.Toplevel(self.root)
+        win.title(f"区間 {i + 1} を直す")
+        win.transient(self.root)
+        win.resizable(False, False)
+        body = ttk.Frame(win, padding=12); body.pack(fill="both", expand=True)
+        ttk.Label(body, text=f"区間 {i + 1}：フレーム番号（例：18743）か、時間（例：10:25.4）で入れてください。").grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        vs, ve = tk.StringVar(value=str(s)), tk.StringVar(value=str(e))
+        for r, (label, var, val) in enumerate((("開始点", vs, s), ("終了点", ve, e)), start=1):
+            ttk.Label(body, text=label).grid(row=r, column=0, sticky="w", pady=3)
+            ent = ttk.Entry(body, textvariable=var, width=16); ent.grid(row=r, column=1, sticky="w", padx=6)
+            ttk.Label(body, text=f"今：{fmt_tc(val, fps)}（#{val}）", foreground=ui_color("muted")).grid(row=r, column=2, sticky="w")
+            if r == 1:
+                ent.focus_set(); ent.select_range(0, "end")
+
+        def ok(*_):
+            try:
+                a, b = parse_position(vs.get(), fps, n), parse_position(ve.get(), fps, n)
+            except ValueError as err:
+                messagebox.showwarning(APP_TITLE, str(err), parent=win)
+                return
+            if self.edit_segment(i, start=a, end=b):
+                win.destroy()
+
+        brow = ttk.Frame(body); brow.grid(row=3, column=0, columnspan=3, sticky="e", pady=(10, 0))
+        ttk.Button(brow, text="直す", command=ok).pack(side="left", padx=4)
+        ttk.Button(brow, text="やめる", command=win.destroy).pack(side="left")
+        win.bind("<Return>", ok)
+        win.bind("<Escape>", lambda e: win.destroy())
+
+    def goto_segment_end(self, i):
+        lst = self.cuts.get(self.cur_path, [])
+        if 0 <= i < len(lst):
+            self.pos.set(lst[i][1])
+            self.update_pos_labels()
+            self.load_frame()
+
     def on_seg_rightclick(self, event):
-        """右クリックで、その区間を選んで「削除」メニューを出す"""
+        """右クリックで、その区間を選んで、直す・移動する・削除するメニューを出す"""
         iid = self.seglist.identify_row(event.y)
         if not iid:
             return
         if iid not in self.seglist.selection():
             self.seglist.selection_set(iid)
         menu = tk.Menu(self.root, tearoff=0)
+        i, info = int(iid), self.cur_info()
+        if info and len(self.seglist.selection()) == 1:
+            cur, fps = self.cur_frame(), info["fps"]
+            menu.add_command(label=f"開始点を、今の位置（{fmt_tc(cur, fps)}）にする", command=lambda: self.edit_segment(i, start=cur))
+            menu.add_command(label=f"終了点を、今の位置（{fmt_tc(cur, fps)}）にする", command=lambda: self.edit_segment(i, end=cur))
+            menu.add_command(label="数字で直す…", command=lambda: self.edit_segment_dialog(i))
+            menu.add_separator()
+            menu.add_command(label="開始点へ移動", command=self.goto_segment)
+            menu.add_command(label="終了点へ移動", command=lambda: self.goto_segment_end(i))
+            menu.add_separator()
         menu.add_command(label="選んだ区間を削除", command=self.delete_segment)
         try:
             menu.tk_popup(event.x_root, event.y_root)
@@ -11989,6 +12228,7 @@ class App:
 
     def _encode_worker(self, plan, ffs, o, no_uhq):
         results = []
+        self.cover_notes = []       # サムネを付けられなかった mp4（エンコードは完了。終わったときに知らせる）
         for i, item in enumerate(plan):
             src, mp4, part = item["src"], item["mp4"], item["parts"][0]
             name = os.path.basename(src)
@@ -12013,6 +12253,11 @@ class App:
                 code, lines = run_ffmpeg(cmd, part["total"], on_prog, self._set_proc)
             except Exception as e:
                 code, lines = -1, [str(e)]
+            cover_note = ""
+            if code == 0 and not self.cancel_flag and self.covers.get(src):
+                # サムネを付ける（映像と音声は写すだけ）。うまくいかなくても、エンコードは「完了」のまま
+                ok, why = attach_cover(ff, tmp, self.covers[src])
+                cover_note = "" if ok else f"サムネは付けられませんでした（{why}）"
             if code == 0 and not self.cancel_flag:
                 try:
                     os.replace(tmp, mp4)
@@ -12025,6 +12270,8 @@ class App:
                 code = None
             elif code == 0:
                 results.append((name, "完了", mp4))
+                if cover_note:
+                    self.cover_notes.append(f"{os.path.basename(mp4)}: {cover_note}")
             else:
                 log = os.path.splitext(mp4)[0] + "_ffmpeg.log"
                 try:      # あとで原因を調べられるよう、実行したコマンドと出力をそのまま保存する
@@ -12097,7 +12344,10 @@ class App:
             msg += "\n\n【失敗】\n" + "\n".join(f"{n}: {d}" for n, _, d in failed)
         if canceled:
             msg += f"\n\n中止 {len(canceled)} 本"
-        (messagebox.showwarning if failed else messagebox.showinfo)(APP_TITLE, msg)
+        notes = getattr(self, "cover_notes", [])
+        if notes:
+            msg += "\n\n【サムネ】mp4 はできていますが、画像は付けられませんでした：\n" + "\n".join(notes)
+        (messagebox.showwarning if failed or notes else messagebox.showinfo)(APP_TITLE, msg)
 
     def cancel_encode(self):
         self.cancel_flag = True
