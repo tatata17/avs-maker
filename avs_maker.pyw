@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.46.0"
+APP_VERSION = "1.46.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1945,17 +1945,40 @@ def build_part_scripts(path, o, cuts=None, nframes=0):
             for f, c in split_parts(cuts, o.get("anime24"), cpu_deint(o))]
 
 
+def bad_chars(text):
+    """avs（cp932）で扱えない文字を、出てきた順に重ならないように返す（無ければ空）"""
+    out = []
+    for ch in text:
+        try:
+            ch.encode("cp932")
+        except UnicodeEncodeError:
+            if ch not in out:
+                out.append(ch)
+    return "".join(out)
+
+
 def write_avs(out_path, text):
-    """AviSynthは日本語環境のANSI(cp932)で読むことが多いので、まずcp932で保存。
-    無理な文字があればUTF-8(BOM付き)で保存して False を返す"""
+    """avs を cp932（日本語環境の ANSI）で保存する。扱えない文字があるときは、何も書かずに ValueError を出す。
+    UTF-8 では保存しない：BOM 付きは AviSynth（Neo・3.7.5）が受け付けず、BOM なしでは動画のパスを読めない"""
+    bad = bad_chars(text)
+    if bad:
+        raise ValueError(f"ファイルやフォルダの名前に、AviSynth で扱えない文字（{' '.join(bad)}）があります。名前を変えてください。")
+    with open(out_path, "w", encoding="cp932", newline="\r\n") as f:
+        f.write(text)
+
+
+# ---------- 録画・エンコードの間、PC が自動でスリープしないようにする（v1.46.1 から）
+def keep_awake(on):
+    """自動のスリープを止める（on=False で元に戻す）。画面が消えるのは止めない。
+    Windows では、頼んだスレッドが終わると自動で元に戻る。いつも同じスレッド（画面のスレッド）から呼ぶこと"""
+    if os.name != "nt":
+        return
     try:
-        with open(out_path, "w", encoding="cp932", newline="\r\n") as f:
-            f.write(text)
-        return True
-    except UnicodeEncodeError:
-        with open(out_path, "w", encoding="utf-8-sig", newline="\r\n") as f:
-            f.write(text)
-        return False
+        import ctypes
+        # ES_CONTINUOUS = 0x80000000 ／ ES_SYSTEM_REQUIRED = 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(0x80000001 if on else 0x80000000))
+    except (AttributeError, OSError):
+        pass
 
 
 # ---------------------------------------------------------------- プレビュー用の計算
@@ -5840,6 +5863,8 @@ class RecordWindow:
     def out_path(self, folder):
         """録画するファイルの場所。テープの名前があれば、それを名前にする（同じ名前があれば番号を付ける。上書きしない）"""
         name = re.sub(r'[\\/:*?"<>|\r\n\t]', "_", self.v_name.get()).strip().rstrip(".")
+        for ch in bad_chars(name):       # avs で扱えない文字（♡ など）も _ にする（あとでエンコードできなくなるため）
+            name = name.replace(ch, "_")
         if not name:
             return os.path.join(folder, time.strftime("録画_%Y%m%d_%H%M%S.avi"))
         path, k = os.path.join(folder, name + ".avi"), 2
@@ -9508,6 +9533,8 @@ class App:
         self.cur_tmp = None       # エンコード中の、途中のファイル名
         self.q = queue.Queue()
 
+        self._awake = False        # 自動のスリープを止めているか
+        self._closing = False      # 録画を止めて、ファイルが閉じるのを待っているか（閉じたら、窓を閉じる）
         self.recorder = None       # 録画タブの中身（タブを初めて開いたときに作る。機器につなぐのも、そのとき）
         self._tab_saved = None
         self._rec_mark = False
@@ -9528,6 +9555,7 @@ class App:
             var.trace_add("write", lambda *a, k=key: self.on_var(k))
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.watch_awake()
 
     # ---------- ツールチップ
     def add_tooltips(self):
@@ -11765,10 +11793,30 @@ class App:
         self.remember_files()
         self.save_record()
 
+    def watch_awake(self):
+        """録画中・エンコード中だけ、自動のスリープを止める（1秒ごとに見て、変わったときだけ切り替える）"""
+        rec = self.recorder
+        want = bool(self.running or (rec is not None and rec.job))
+        if want != self._awake:
+            self._awake = want
+            keep_awake(want)
+        self.root.after(1000, self.watch_awake)
+
     def on_close(self):
+        rec = self.recorder
+        if self._closing:
+            # 録画のファイルを閉じている途中で、もう一度閉じようとした
+            if messagebox.askyesno(APP_TITLE, "録画のファイルを閉じています。終わると、自動で終了します。\n\n"
+                                              "待たずに、今すぐ終了しますか？（録画したファイルが開けなくなることがあります）",
+                                   icon="warning", default="no"):
+                self._close_now(force=True)
+            return
+        # 先に全部聞いてから止める（途中で「いいえ」のとき、エンコードだけ止まってしまわないように）
+        if self.running and not messagebox.askyesno(APP_TITLE, "エンコード中です。中止して終了しますか？"):
+            return
+        if rec is not None and rec.job and not messagebox.askyesno(APP_TITLE, "録画中です。録画を止めて終了しますか？"):
+            return
         if self.running:
-            if not messagebox.askyesno(APP_TITLE, "エンコード中です。中止して終了しますか？"):
-                return
             self.cancel_encode()
             p, tmp = self.proc, getattr(self, "cur_tmp", None)
             if p is not None:
@@ -11781,25 +11829,33 @@ class App:
         if self.assistant is not None:
             self.assistant.stop_scan()
             self.assistant.stop_real()
-        rec = getattr(self, "recorder", None)
         if rec is not None and rec.job:
-            if not messagebox.askyesno(APP_TITLE, "録画中です。録画を止めて終了しますか？"):
-                return
-            proc, preview = rec.job["proc"], rec.job["preview"]
+            # ふつうに止めるのと同じ流れで、ファイルを閉じて記録（.json）を書き終わるまで待つ（固まったときの見張りも同じ）
+            self._closing = True
+            job = rec.job
+            self.pages.select(self.tab_rec)
             rec.stop()
-            try:
-                proc.wait(timeout=4)
-            except subprocess.TimeoutExpired:
-                if preview:
-                    try:
-                        os.close(proc.stdout.fileno())
-                    except (OSError, ValueError):
-                        pass
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+            self.root.after(200, self._close_after_rec, job)
+            return
+        self._close_now()
+
+    def _close_after_rec(self, job):
+        rec = self.recorder
+        if rec.job is not None:
+            self.root.after(200, self._close_after_rec, job)
+            return
+        if not os.path.isfile(os.path.splitext(job["out"])[0] + SYNC_SUFFIX):
+            messagebox.showwarning(APP_TITLE, "録画を終えるところで、うまくいきませんでした。\n\n" + str(rec.msg.cget("text")))
+        self._close_now()
+
+    def _close_now(self, force=False):
+        rec = self.recorder
         if rec is not None:
+            if force and rec.job:
+                try:
+                    rec.job["proc"].kill()
+                except OSError:
+                    pass
             rec.stop_idle()
             rec.stop_player()
             rec.save_settings()
@@ -12067,8 +12123,30 @@ class App:
             self.upd_note.config(text=f"次に起動すると、v{latest} になります")
 
     # ---------- 出力・エンコード
+    def usable_files(self, o):
+        """avs で扱えない文字が、動画の場所や保存先に無いかを、始める前に調べる。
+        戻り値は、作ってよい動画のリスト（やめるときは None）"""
+        if o["out_mode"] == "folder" and bad_chars(o["out_dir"]):
+            messagebox.showwarning(APP_TITLE, f"保存先フォルダの名前に、AviSynth で扱えない文字（{' '.join(bad_chars(o['out_dir']))}）があります。\n"
+                                              f"別のフォルダを選ぶか、名前を変えてください。\n\n{o['out_dir']}")
+            return None
+        ng = [p for p in self.files if bad_chars(p)]
+        if not ng:
+            return list(self.files)
+        text = ("次の動画は、ファイルかフォルダの名前に AviSynth で扱えない文字があるので、avs を作れません。\n\n"
+                + "\n".join(f"・{p}\n　　扱えない文字：{' '.join(bad_chars(p))}" for p in ng[:6])
+                + (f"\n…ほか {len(ng) - 6} 本" if len(ng) > 6 else "")
+                + "\n\nその文字を使わない名前に変えてから、もう一度追加してください。\n"
+                  "（録画の記録「.録画の記録.json」が横にあるときは、それも動画と同じ名前に変えてください）")
+        ok = [p for p in self.files if p not in ng]
+        if not ok:
+            messagebox.showwarning(APP_TITLE, text)
+            return None
+        return ok if messagebox.askyesno(APP_TITLE, text + f"\n\nこの動画を飛ばして、残りの {len(ok)} 本だけで続けますか？",
+                                         icon="warning") else None
+
     def make_all(self, encode=False):
-        if self.running:
+        if self.running or self._closing:
             return
         if not self.files:
             messagebox.showinfo(APP_TITLE, "先に動画ファイルを追加してください。")
@@ -12082,10 +12160,13 @@ class App:
             if not o["out_dir"] or not os.path.isdir(o["out_dir"]):
                 messagebox.showwarning(APP_TITLE, "保存先フォルダを選んでください。")
                 return
+        srcs = self.usable_files(o)
+        if srcs is None:
+            return
 
         # 動画ごとに、24pと通常のパートに分ける
         splits = {src: split_parts(self.cuts.get(src), self.opts_for(src)["anime24"], cpu_deint(self.opts_for(src)))
-                  for src in self.files}
+                  for src in srcs}
         need = {f for parts in splits.values() for f, _ in parts}      # 必要な処理：False=通常 / True=24p
 
         ffs, no_uhq = {}, set()
@@ -12145,7 +12226,7 @@ class App:
 
         # 出力パスを決める（同名がぶつかったら _2, _3 …。元の動画を上書きしない）
         jobs, used_avs, used_mp4 = [], set(), set()
-        for src in self.files:
+        for src in srcs:
             base = os.path.splitext(os.path.basename(src))[0]
             folder = o["out_dir"] if o["out_mode"] == "folder" else os.path.dirname(src)
             avs = os.path.join(folder, base + ".avs")
@@ -12175,7 +12256,7 @@ class App:
             if not messagebox.askyesno(APP_TITLE, f"次のファイルはすでにあります。上書きしますか？\n\n{names}{more}"):
                 return
 
-        ok, utf8_files, errors, plan = 0, [], [], []
+        ok, errors, plan = 0, [], []
         for src, mp4, files in jobs:
             try:
                 info = self.info_for(src)
@@ -12184,13 +12265,12 @@ class App:
                 scripts = build_part_scripts(src, o_src, self.cuts.get(src), nframes)
                 parts = []
                 for (flag, cuts_, text), (avs, pmp4) in zip(scripts, files):
-                    if not write_avs(avs, text):
-                        utf8_files.append(os.path.basename(avs))
+                    write_avs(avs, text)
                     total = (kept_frames(cuts_, nframes) / info["fps"]) if info else 0
                     parts.append({"flag": flag, "avs": avs, "mp4": pmp4, "total": total})
                 ok += 1
                 plan.append({"src": src, "mp4": mp4, "parts": parts, "o": o_src})
-            except ValueError as e:      # 数字の入力ミス
+            except ValueError as e:      # 数字の入力ミス・avs で扱えない文字
                 messagebox.showwarning(APP_TITLE, f"{os.path.basename(src)} の設定：\n{e}")
                 return
             except OSError as e:
@@ -12200,8 +12280,6 @@ class App:
         if not encode:
             nfiles = ok
             msg = f"{nfiles} 個のavsを作成しました。"
-            if utf8_files:
-                msg += "\n\n※次のファイルはパスに日本語環境で扱えない文字があったため、UTF-8で保存しました。\n" + "\n".join(utf8_files)
             if errors:
                 msg += "\n\n【失敗】\n" + "\n".join(errors)
             self.status.config(text=f"{nfiles} 個作成しました")

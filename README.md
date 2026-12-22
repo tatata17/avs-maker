@@ -65,7 +65,7 @@ Pillow などが入っていなくてもツールは起動しますが、その�
 | `This Avisynth does not support memory type 2 (CUDA)` | Neo 用の avs を 3.7.5 で開いている。通常用 ffmpeg のフォルダに 3.7.5 の `avisynth.dll` を置かない |
 | `Driver does not support the required nvenc API version` | NVIDIA ドライバが古い。610 以降(Studio ドライバ推奨)に更新 |
 | 「このffmpegは -tune uhq に対応していません」 | 古い ffmpeg。「はい」で `-tune hq` で続けられる(差はごくわずか)。新しい ffmpeg を選べば出なくなる |
-| 日本語のパスで avs が開けない | avs は日本語環境の文字コード(cp932)で保存します。扱えない文字があるときは UTF-8 で保存し、作成時にお知らせが出ます |
+| 日本語のパスで avs が開けない | avs は日本語環境の文字コード(cp932)で保存します。「♡」「é」やハングルなど、扱えない文字がファイルやフォルダの名前にあると、作る前にお知らせが出ます。その文字を使わない名前に変えてください |
 
 ffmpeg のエラーで失敗したときは、mp4 と同じ場所に `〇〇_ffmpeg.log` が保存されます。ほかの症状は、[使い方のページ](https://tatata17.github.io/avs-maker/)の「困ったとき」を見てください。
 
