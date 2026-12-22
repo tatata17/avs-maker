@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.46.1"
+APP_VERSION = "1.46.2"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2229,32 +2229,84 @@ COVER_MAX = 1280           # mp4 に付けるサムネの、長いほうの辺�
 COVER_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".gif")
 
 
-def build_cover_cmds(ffmpeg, mp4, image, jpg, out):
+def mp4_streams(ffprobe, path, count=False):
+    """mp4 の中身の一覧を調べる。[(種類, 形式, コマ数か None, 画像か)]。読めなければ None。
+    コマ数は、ふだんは mp4 に書いてある数（すぐ終わる）。count=True なら、最後まで読んで数える（大きいと時間がかかる）"""
+    key = "nb_read_packets" if count else "nb_frames"
+    try:
+        r = subprocess.run([ffprobe, "-v", "error"] + (["-count_packets"] if count else []) + ["-show_entries",
+                            f"stream=codec_type,codec_name,codec_tag_string,{key}:stream_disposition=attached_pic", "-of", "json", path],
+                           capture_output=True, timeout=3600 if count else 120, stdin=subprocess.DEVNULL, creationflags=NOCONSOLE)
+        out = []
+        for st in json.loads(r.stdout.decode("utf-8", "replace")).get("streams", []):
+            kind, nb = st.get("codec_type", "?"), str(st.get(key, ""))
+            out.append((kind, st.get("codec_name" if kind in ("video", "audio", "subtitle") else "codec_tag_string", "?"),
+                        int(nb) if nb.isdigit() and int(nb) > 0 else None,
+                        bool((st.get("disposition") or {}).get("attached_pic"))))
+        return out or None
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return None
+
+
+def cover_lost(before, after):
+    """サムネを付ける前と後の中身（mp4_streams）を比べて、無くなったもの・変わったものを文で返す（問題なければ空）"""
+    names = {"video": "映像", "audio": "音声", "subtitle": "字幕"}
+    for kind, name in names.items():
+        a = [x for x in before if x[0] == kind and not x[3]]
+        b = [x for x in after if x[0] == kind and not x[3]]
+        if [x[1] for x in a] != [x[1] for x in b]:
+            return f"{name}の数か形式が、元と合いませんでした（元 {len(a)} 本・写したもの {len(b)} 本）"
+        # 字幕は、入れ物の都合で「何も出ない所」の数え方が変わることがあるので、コマ数は比べない
+        if kind != "subtitle" and any(x[2] and y[2] and x[2] != y[2] for x, y in zip(a, b)):
+            return f"{name}のコマ数が、元と合いませんでした"
+    # チャプターやタイムコードは、ffmpeg が作り直す（数は変わることがある）。種類ごと無くなっていないかだけを見る
+    lost = {x[1] for x in before if x[0] not in names} - {x[1] for x in after if x[0] not in names}
+    if lost:
+        return f"この mp4 には、写せないデータ（{'・'.join(sorted(lost))}）が入っています"
+    if not any(x[3] for x in after):
+        return "画像が入りませんでした"
+    return ""
+
+
+def build_cover_cmds(ffmpeg, mp4, image, jpg, out, videos=1):
     """mp4 にサムネ（ジャケットなどの画像）を付けるコマンド 2本。
-    1本目：画像を JPEG にする（大きければ縮める）。2本目：mp4 の映像・音声は 1バイトも変えずに写し（-c copy）、画像を足す。
+    1本目：画像を JPEG にする（大きければ縮める）。2本目：mp4 の映像・音声・字幕は 1バイトも変えずに写し（-c copy）、画像を足す。
+    videos は、mp4 に入っている映像の数（前に付けた画像は数えない）。0:V は「付いている画像のほかの映像」。
+    -map 0（全部）にしないのは、タイムコードなどが入った mp4 で、ffmpeg がエラーで止まるため
     エンコードのコマンド（build_ffmpeg_cmd）には手を加えない"""
     a = [ffmpeg, "-hide_banner", "-y", "-nostdin", "-loglevel", "error", "-i", image,
          "-vf", f"scale='min({COVER_MAX},iw)':'min({COVER_MAX},ih)':force_original_aspect_ratio=decrease:flags=lanczos",
          "-frames:v", "1", "-q:v", "2", "-pix_fmt", "yuvj420p", jpg]
     b = [ffmpeg, "-hide_banner", "-y", "-nostdin", "-loglevel", "error", "-i", mp4, "-i", jpg,
-         "-map", "0:v:0", "-map", "0:a?", "-map", "1:v:0", "-c", "copy", "-map_metadata", "0",
-         "-disposition:v:1", "attached_pic", "-f", "mp4", out]
+         "-map", "0:V", "-map", "0:a?", "-map", "0:s?", "-map", "1:v:0", "-c", "copy", "-map_metadata", "0",
+         f"-disposition:v:{videos}", "attached_pic", "-f", "mp4", out]
     return a, b
 
 
 def attach_cover(ffmpeg, mp4, image):
     """mp4 にサムネを付ける。(できたか, 知らせ)。うまくいかなかったら、mp4 はそのまま残す。
-    もう画像が付いている mp4 では、付いていた画像を新しい画像に入れかえる（映像と音声の 1本目だけを写すので）"""
+    もう画像が付いている mp4 では、付いていた画像を新しい画像に入れかえる（前の画像は写さないので）"""
     if not (ffmpeg and os.path.isfile(mp4) and os.path.isfile(image)):
         return False, "ffmpeg・mp4・画像のどれかが見つかりません"
+    ffprobe = find_tool("ffprobe", ffmpeg)
+    before = mp4_streams(ffprobe, mp4) if ffprobe else None
+    if ffprobe and not before:
+        return False, "mp4 の中身を読めませんでした"
+    videos = sum(1 for x in before if x[0] == "video" and not x[3]) if before else 1
     base = os.path.splitext(mp4)[0]
     jpg, out = base + ".cover.tmp.jpg", base + ".cover.tmp.mp4"
     try:
-        for cmd in build_cover_cmds(ffmpeg, mp4, image, jpg, out):
+        for cmd in build_cover_cmds(ffmpeg, mp4, image, jpg, out, videos):
             r = subprocess.run(cmd, capture_output=True, timeout=3600, stdin=subprocess.DEVNULL, creationflags=NOCONSOLE)
             if r.returncode != 0:
                 return False, (r.stderr.decode("utf-8", "replace").strip().splitlines() or ["ffmpeg がエラーで終わりました"])[-1]
-        if os.path.getsize(out) < os.path.getsize(mp4) * 0.98:      # 念のため：写したファイルが元より小さすぎたら使わない
+        if before:      # 写したものの中身が、元とそろっているときだけ使う（大きさでは、字幕が消えても気づけない）
+            why = cover_lost(before, mp4_streams(ffprobe, out) or [])
+            if "コマ数" in why:      # 切り出した mp4 では、再生されない分まで書いてあることがあるので、読んで数え直す
+                why = cover_lost(mp4_streams(ffprobe, mp4, True) or before, mp4_streams(ffprobe, out, True) or [])
+            if why:
+                return False, why
+        elif os.path.getsize(out) < os.path.getsize(mp4) * 0.98:      # ffprobe が無いときだけ、大きさで見る
             return False, "写したファイルの大きさが合いませんでした"
         os.replace(out, mp4)
         return True, ""
@@ -6017,6 +6069,10 @@ class RecordWindow:
         if d:
             self.v_dir.set(os.path.normpath(d))
             self.update_space()
+            bad = bad_chars(os.path.normpath(d))
+            if bad:
+                messagebox.showwarning(APP_TITLE, f"このフォルダの場所には、AviSynth で扱えない文字（{' '.join(bad)}）があります。\n\n{os.path.normpath(d)}\n\n"
+                                                  "録画はできますが、このままではエンコードできません。別のフォルダを選ぶのがおすすめです。", parent=self.win)
 
     def abuf(self):
         """音声の受け取りの大きさ（ミリ秒）。指定なしなら 0"""
@@ -6827,6 +6883,14 @@ class RecordWindow:
             return
         if not retried:
             self.save_settings()
+            bad = bad_chars(folder)
+            if bad and folder != getattr(self, "bad_dir_ok", None):      # 同じフォルダでは、アプリを起動してから 1回だけ聞く
+                if not messagebox.askyesno(
+                        APP_TITLE, f"保存するフォルダの場所に、AviSynth で扱えない文字（{' '.join(bad)}）があります。\n\n{folder}\n\n"
+                                   "録画はできますが、このままではエンコードできません\n（あとでフォルダの名前を変えるか、動画を別のフォルダへ移せば、できます）。\n\n"
+                                   "このまま録画を始めますか？", icon="warning", parent=self.win):
+                    return
+                self.bad_dir_ok = folder
             est = self.space_estimate()
             if est is not None:
                 free_gb, secs, rate = est
@@ -9533,6 +9597,7 @@ class App:
         self.cur_tmp = None       # エンコード中の、途中のファイル名
         self.q = queue.Queue()
 
+        self._covering = False     # できている mp4 に、サムネを付けている最中か
         self._awake = False        # 自動のスリープを止めているか
         self._closing = False      # 録画を止めて、ファイルが閉じるのを待っているか（閉じたら、窓を閉じる）
         self.recorder = None       # 録画タブの中身（タブを初めて開いたときに作る。機器につなぐのも、そのとき）
@@ -10807,6 +10872,7 @@ class App:
                 self.root.after(200, check)
                 return
             ok, why = res[0]
+            self._covering = False
             self.b_cover_file.config(state="normal")
             if ok:
                 self.status.config(text=f"サムネを付けました：{name}")
@@ -10814,6 +10880,7 @@ class App:
                 self.status.config(text=f"{name}：サムネは付けられませんでした")
                 messagebox.showwarning(APP_TITLE, f"{name}\n\nサムネは付けられませんでした。mp4 は、そのまま残っています。\n\n{why}")
         self.b_cover_file.config(state="disabled")
+        self._covering = True
         threading.Thread(target=work, daemon=True).start()
         self.root.after(200, check)
 
@@ -11794,9 +11861,11 @@ class App:
         self.save_record()
 
     def watch_awake(self):
-        """録画中・エンコード中だけ、自動のスリープを止める（1秒ごとに見て、変わったときだけ切り替える）"""
-        rec = self.recorder
-        want = bool(self.running or (rec is not None and rec.job))
+        """録画・エンコードなど、時間のかかる仕事の間だけ、自動のスリープを止める（1秒ごとに見て、変わったときだけ切り替える）"""
+        rec, asst = self.recorder, self.assistant
+        want = bool(self.running or self._covering
+                    or (rec is not None and (rec.job or getattr(rec, "importing", False) or getattr(rec, "streak_job", None)))
+                    or (asst is not None and asst.scan_job))
         if want != self._awake:
             self._awake = want
             keep_awake(want)
