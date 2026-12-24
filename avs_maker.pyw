@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.46.2"
+APP_VERSION = "1.47.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -100,6 +100,7 @@ DEFAULTS = {
     "out_mode": "same",   # same = 動画と同じ場所 / folder = 指定フォルダ
     "out_dir": "",
     "cq": "20",           # エンコードの画質（小さいほど高画質）
+    "del_avs": False,     # エンコードがうまく終わったら、その avs を消す（v1.47.0 から。初期はオフ＝今までどおり残す）
     "encoder": "自動（使えるものを選ぶ）",   # 映像の圧縮に使うもの（v1.40.0 から。NVIDIA のときのコマンドは今までと同じ）
     "cut_disp": "both",   # 残す区間の表示（time = 時間 / frame = フレーム番号 / both = 両方）
     "show_enc": False,    # ③④（保存先・エンコード）の欄を開いておくか（ffmpeg が見つからないときは自動で開く）
@@ -3709,6 +3710,7 @@ REC_SHOW_W, REC_SHOW_H = 640, 480  # 画面に出す絵の、もとの大きさ�
 REC_SHOW_MAX_W = 960               # プレビューを広げる上限（幅）。これより大きい窓でも、絵はここまで
 # テープの終わりを見つける（目安）：録画を始めて END_AFTER 秒より後で、「黒い画面か単色の画面」と「小さい音」が END_HOLD 秒続いたら
 END_AFTER, END_HOLD = 300, 180
+END_STOP_WAIT = 30         # 自動で止めるとき：終わりと見てから、この秒数だけ録り続けてから止める（その間に絵や音が戻ったら、止めない）
 END_BLACK = 19            # プレビューの絵（0〜255 に広げたあと）での明るさ。元の値（16〜235）で 約 32 にあたる
 END_FRAC = 0.90           # 画面のこの割合より多くが、黒い（か、同じ色）
 END_FLAT = 16             # 単色の画面：画面のまん中の色から、この幅の中
@@ -5778,7 +5780,8 @@ class RecordWindow:
                                  "・砂嵐（ザーッという画面）が 3 分続く（黒い画面と入れかわっても、続きとして数えます）\n"
                                  "・テープの最後の「おしらせ」の画面（止まった暗い絵と、ピーという一定の音）が 20 秒続く\n"
                                  "・チェックなし：知らせるだけで、録画は続けます\n"
-                                 "・チェックあり：ファイルをきちんと閉じて止めます\n"
+                                 "・チェックあり：そのあと 30 秒録ってから、ファイルをきちんと閉じて止めます\n"
+                                 "　（その 30 秒の間に絵や音が戻ったら、止めずに続けます。終わりの候補の位置は変わりません）\n"
                                  "どちらでも、ファイルは切りません。終わりの候補の位置（黒い画面が始まった所）を、録画の記録に残します。\n"
                                  "プレビューと音量メーターが出ているときだけ働きます。")
         self.stat = ttk.Label(f2, text="", justify="left", font=("Consolas", 11) if os.name == "nt" else None)
@@ -7355,7 +7358,9 @@ class RecordWindow:
             ew = job.get("endw")
             if ew and ew["found"] is not None and not job["stopping"]:
                 text += (f"\nテープが終わったようです：{fmt_clock(ew['found'])} ごろから（{ew['why']}。目安）。"
-                         "よければ「■ 止める」を押してください。")
+                         + (f"あと {max(0, ew['stop_at'] - time.time()):.0f} 秒録ってから、自動で止めます"
+                            "（その間に絵や音が戻ったら、止めずに続けます）。" if ew.get("stop_at") else
+                            "よければ「■ 止める」を押してください。"))
             self.stat.config(text="\n".join(lines))
             self.health.config(text=text, foreground=ui_color("bad") if bad else ui_color("good"))
         except tk.TclError:
@@ -7825,6 +7830,7 @@ class RecordWindow:
             ew["miss"] += 1
             if ew["miss"] >= 5:                             # 5 秒続けて外れたら、数え直す（1コマだけの乱れでは数え直さない）
                 ew["since"] = ew["found"] = None
+                ew["stop_at"] = None                        # 止めるのを待っている間に絵や音が戻ったら、止めない
                 ew["plain_from"] = ew["notice_from"] = None
         if ew["since"] and not ew["miss"] and ew["found"] is None and now - job["t0"] >= END_AFTER \
                 and (now - ew["since"] >= END_HOLD or ew["notice"] >= END_NOTICE):
@@ -7836,15 +7842,21 @@ class RecordWindow:
                 ew["kind"] = max(ew["kinds"], key=ew["kinds"].get)      # いちばん長く続いた絵の名前
                 ew["why"] = f"{end_phrase(ew['kind'])}が {END_HOLD // 60} 分続いた"
             if self.v_auto_end.get():
-                ew["auto"] = True
-                job["stop_reason"] = (f"{ew['why']}ので、テープの終わりと見て止めました"
-                                      f"（終わりの候補 {fmt_clock(ew['found'])}）")
-                self.stop()
+                ew["stop_at"] = now + END_STOP_WAIT         # すぐには止めない（見まちがいに備えて、もう少し録る）
             else:
                 try:
                     self.win.bell()
                 except tk.TclError:
                     pass
+        # 自動で止める：終わりと見てから END_STOP_WAIT 秒たっても、終わりらしいままなら止める。
+        # 終わりの候補の位置（found）は、見つけたときのまま（待った分だけ後ろにずれたりしない）
+        if ew.get("stop_at") and ew["found"] is not None and now >= ew["stop_at"]:
+            ew["stop_at"] = None
+            if self.v_auto_end.get():
+                ew["auto"] = True
+                job["stop_reason"] = (f"{ew['why']}ので、テープの終わりと見て、{END_STOP_WAIT} 秒待ってから止めました"
+                                      f"（終わりの候補 {fmt_clock(ew['found'])}）")
+                self.stop()
 
     def tape_note(self, job):
         """テープごとの記録に足す分：テープの名前・デッキ・メモと、メーターで見た音声のまとめ（目安）"""
@@ -10102,6 +10114,13 @@ class App:
                 "NVIDIA 以外では、「画質 CQ」の数字を目安としてそのまま使うので、\n"
                 "同じ数字でも、画質やファイルの大きさは NVIDIA のときと同じにはなりません。\n"
                 "インターレース解除は、「QTGMC」を選べば NVIDIA が無くても動きます（② の設定）。")
+        row = ttk.Frame(f_enc); row.pack(fill="x", padx=8, pady=(2, 2))
+        self.c_del_avs = ttk.Checkbutton(row, text="エンコードがうまく終わったら、avs を消す", variable=v["del_avs"])
+        self.c_del_avs.pack(side="left")
+        ToolTip(self.c_del_avs, "チェックすると、mp4 がうまく出来た動画の avs を消します。\n"
+                                "失敗・中止した動画の avs は、原因を調べられるように残します。\n"
+                                "「avsだけ作成」で作った avs は消しません。\n"
+                                "設定は記録ファイルに残っているので、avs はいつでも作り直せます。")
         ttk.Label(f_enc, text="HEVC / Main10 / BT.709 / 音声はFLAC（圧縮レベル8）。avsを直接ffmpegに渡します。NVIDIA のときは NVENC p7。",
                   foreground=ui_color("muted")).pack(anchor="w", padx=8, pady=(0, 2))
         for label, key in (("通常用ffmpeg（Neo）", "ffmpeg"), ("24p用ffmpeg（3.7.5）", "ffmpeg24")):
@@ -12417,6 +12436,8 @@ class App:
                 code = None
             elif code == 0:
                 results.append((name, "完了", mp4))
+                if o.get("del_avs"):        # うまく終わった動画の avs だけ消す（失敗・中止のときは残す）
+                    self._remove(part["avs"])
                 if cover_note:
                     self.cover_notes.append(f"{os.path.basename(mp4)}: {cover_note}")
             else:
