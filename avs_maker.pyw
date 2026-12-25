@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.48.0"
+APP_VERSION = "1.48.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -5856,7 +5856,8 @@ class RecordWindow:
                                  "・テープの最後の「おしらせ」の画面（止まった暗い絵と、ピーという一定の音）が 20 秒続く\n"
                                  "・チェックなし：知らせるだけで、録画は続けます\n"
                                  "・チェックあり：そのあと 30 秒録ってから、ファイルをきちんと閉じて止めます\n"
-                                 "　（その 30 秒の間に絵や音が戻ったら、止めずに続けます。終わりの候補の位置は変わりません）\n"
+                                 "　（その間に、絵や音が 5 秒続けて戻ったら、止めるのをやめます。5 秒より短い戻りでは、そのまま止めます。\n"
+                                 "　　待っている間にチェックを外すと、止めません。終わりの候補の位置は変わりません）\n"
                                  "どちらでも、ファイルは切りません。終わりの候補の位置（黒い画面が始まった所）を、録画の記録に残します。\n"
                                  "プレビューと音量メーターが出ているときだけ働きます。")
         self.stat = ttk.Label(f2, text="", justify="left", font=("Consolas", 11) if os.name == "nt" else None)
@@ -7434,7 +7435,7 @@ class RecordWindow:
             if ew and ew["found"] is not None and not job["stopping"]:
                 text += (f"\nテープが終わったようです：{fmt_clock(ew['found'])} ごろから（{ew['why']}。目安）。"
                          + (f"あと {max(0, ew['stop_at'] - time.time()):.0f} 秒録ってから、自動で止めます"
-                            "（その間に絵や音が戻ったら、止めずに続けます）。" if ew.get("stop_at") else
+                            "（その間に、絵や音が 5 秒続けて戻ったら、止めるのをやめます。チェックを外しても、止めません）。" if ew.get("stop_at") and self.v_auto_end.get() else
                             "よければ「■ 止める」を押してください。"))
             self.stat.config(text="\n".join(lines))
             self.health.config(text=text, foreground=ui_color("bad") if bad else ui_color("good"))
@@ -7916,22 +7917,24 @@ class RecordWindow:
             else:
                 ew["kind"] = max(ew["kinds"], key=ew["kinds"].get)      # いちばん長く続いた絵の名前
                 ew["why"] = f"{end_phrase(ew['kind'])}が {END_HOLD // 60} 分続いた"
-            if self.v_auto_end.get():
-                ew["stop_at"] = now + END_STOP_WAIT         # すぐには止めない（見まちがいに備えて、もう少し録る）
-            else:
+            if not self.v_auto_end.get():
                 try:
                     self.win.bell()
                 except tk.TclError:
                     pass
-        # 自動で止める：終わりと見てから END_STOP_WAIT 秒たっても、終わりらしいままなら止める。
+        # 自動で止める：終わりと見てから END_STOP_WAIT 秒たっても、終わりらしいままなら止める（すぐには止めない。見まちがいに備えて）。
+        # 待つかどうかは、毎秒、チェックに合わせる：外したら待ちを取り消す／入れた（入れ直した）ら、そこから END_STOP_WAIT 秒待つ。
         # 終わりの候補の位置（found）は、見つけたときのまま（待った分だけ後ろにずれたりしない）
-        if ew.get("stop_at") and ew["found"] is not None and now >= ew["stop_at"]:
+        if ew["found"] is None or not self.v_auto_end.get():
             ew["stop_at"] = None
-            if self.v_auto_end.get():
-                ew["auto"] = True
-                job["stop_reason"] = (f"{ew['why']}ので、テープの終わりと見て、{END_STOP_WAIT} 秒待ってから止めました"
-                                      f"（終わりの候補 {fmt_clock(ew['found'])}）")
-                self.stop()
+        elif not ew.get("stop_at"):
+            ew["stop_at"] = now + END_STOP_WAIT
+        elif now >= ew["stop_at"]:
+            ew["stop_at"] = None
+            ew["auto"] = True
+            job["stop_reason"] = (f"{ew['why']}ので、テープの終わりと見て、{END_STOP_WAIT} 秒待ってから止めました"
+                                  f"（終わりの候補 {fmt_clock(ew['found'])}）")
+            self.stop()
 
     def tape_note(self, job):
         """テープごとの記録に足す分：テープの名前・デッキ・メモと、メーターで見た音声のまとめ（目安）"""
