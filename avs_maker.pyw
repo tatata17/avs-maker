@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.49.0"
+APP_VERSION = "1.49.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3854,6 +3854,8 @@ END_NOTICE_DARK, END_STILL = 0.70, 3.0
 END_NOTICE_BLACK = 48     # おしらせの画面の「暗い」：END_BLACK より広く取る。黒が少し浮いたテープ（実機の 2本目：地の明るさが 19 前後）では、
                           # END_BLACK（19）だと半分しか暗いと数えられず、見つけられなかった。止まった絵と一定の音が要るので、広げても本編では起きにくい
 END_TONE_SECS, END_TONE_SPREAD = 8, 3.0     # 音の大きさが一定：この秒数のあいだ、1 秒ごとのピークの幅がこの dB の中
+END_PURE_SPREAD, END_PURE_CREST = 1.5, 10.5    # おしらせの画面の音（ピー）：1 秒ごとの音の強さ（RMS）の幅がこの dB の中で、ピーク ÷ 強さ がこの dB 以下。
+                          # 実物 2本のピー音は 幅 0.3 dB・8.2〜9.3 dB。黒い地に字が出る終わりの歌（実機で誤って止まった録画）は 幅 5 dB 以上・11〜20 dB
 END_NOTICE, END_NOTICE_SPAN = 20, 30       # 直近 END_NOTICE_SPAN 秒のうち、END_NOTICE 秒がおしらせの画面なら
 
 
@@ -3910,11 +3912,11 @@ def end_scene(rgb, dim, prev=None):
     return kind, luma
 
 
-def end_judge(kind, quiet, tone):
+def end_judge(kind, quiet, tone, pure=True):
     """絵（end_scene の名前）と音（小さいか・大きさが一定か）から、(終わりらしい 1 秒ならその名前, おしらせの画面か, まだ決められないか)。
     黒・単色 ＋ 小さい音 ／ 砂嵐 ＋ 小さい音か一定の音 ／ 暗くて止まった絵（黒・単色も）＋ 一定の音（＝おしらせの画面）"""
     dark = kind in ("おしらせの画面", "黒い画面", "単色の画面")
-    notice = dark and tone and not quiet
+    notice = dark and tone and pure and not quiet       # pure：ピーという音か（音楽ではないか）。砂嵐の「一定の音」には使わない
     if notice:
         return "おしらせの画面", True, False
     if kind == "砂嵐":
@@ -3927,6 +3929,23 @@ def end_judge(kind, quiet, tone):
 def end_phrase(kind):
     """結果に書く言い方"""
     return {"おしらせの画面": "おしらせの画面（止まった暗い絵と、大きさが一定の音）", "砂嵐": "砂嵐"}.get(kind, f"{kind}と小さい音")
+
+
+def pure_tone(rms, peaks):
+    """1 秒ごとの音の強さ（RMS）とピークの並びが、ピーという音（強さがほとんど変わらず、とがった所の無い音）か。
+    音楽は、ピークがそろっていても、強さが秒ごとに変わり、ピークが強さよりずっと大きい"""
+    n = END_TONE_SECS
+    if len(rms) < n or len(peaks) < n:
+        return False
+    r, p = list(rms)[-n:], list(peaks)[-n:]
+    mid = sorted(r)[n // 2]
+    if mid <= 0:
+        return False
+    half = 10 ** (END_PURE_SPREAD / 2 / 20)
+    if sum(1 for v in r if mid / half <= v <= mid * half) < n - 2:
+        return False
+    crest = sorted(pk / max(v, 1e-9) for pk, v in zip(p, r))[n // 2]
+    return crest <= 10 ** (END_PURE_CREST / 20)
 
 
 def steady_tone(peaks):
@@ -5584,6 +5603,7 @@ class RecordWindow:
         self.saver, self.saver_imgs = None, {}
         self.loud_time, self.endw_time = 0.0, 0.0
         self.sec_peak = 0.0
+        self.sec_sq, self.sec_n = 0.0, 0                    # 同じく：この 1 秒の音の強さ（2乗の合計と数）
         self.level_time = 0.0
         self.tkimg = None
         self.v_sound_on = True
@@ -6384,6 +6404,8 @@ class RecordWindow:
             n = min(len(L), len(R))
             L, R = L[:n], R[:n]
             pl, pr = float((L * L).sum()), float((R * R).sum())
+            self.sec_sq += pl + pr                          # テープの終わりを見つけるため：この 1 秒の音の強さ
+            self.sec_n += 2 * n
             if n and pl > n * 900 and pr > n * 900:         # 両方に音があるときだけ（−60 dB より小さい音は見ない）
                 cor = float((L * R).sum()) / math.sqrt(pl * pr)
                 self.phase = cor if self.phase is None or now - self.phase_time > 1.5 else self.phase * 0.85 + cor * 0.15
@@ -7919,7 +7941,8 @@ class RecordWindow:
         ew = job.setdefault("endw", {"since": None, "miss": 0, "found": None, "kind": "", "auto": False,
                                      "prev": None, "peaks": [], "notice": 0, "why": "", "nlist": [], "wait": 0, "kinds": {}})
         ew["peaks"] = (ew["peaks"] + [self.sec_peak])[-30:]
-        self.sec_peak = 0.0
+        ew["rms"] = (ew.get("rms", []) + [math.sqrt(self.sec_sq / self.sec_n) / 32768.0 if self.sec_n else 0.0])[-30:]
+        self.sec_peak, self.sec_sq, self.sec_n = 0.0, 0.0, 0
         frame, dim, kind, plain = self.pv_frame, self.pv_dim, None, False
         quiet, tone = now - self.loud_time > 1.0, steady_tone(ew["peaks"])
         if frame is not None and now - self.pv_time < 3 and now - self.level_time < 3:
@@ -7931,7 +7954,7 @@ class RecordWindow:
         else:
             ew["prev"] = None
         # 終わりらしい 1 秒か： 黒・単色 ＋ 小さい音 ／ 砂嵐 ＋ 小さい音か一定の音 ／ 暗くて止まった絵（黒・単色も）＋ 一定の音（おしらせ）
-        kind, notice, wait = end_judge(kind, quiet, tone)
+        kind, notice, wait = end_judge(kind, quiet, tone, pure_tone(ew["rms"], ew["peaks"]))
         ew["nlist"] = (ew["nlist"] + [notice])[-END_NOTICE_SPAN:]
         ew["notice"] = sum(ew["nlist"])
         ew["wait"] = ew["wait"] + 1 if wait else 0
