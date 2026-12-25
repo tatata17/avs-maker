@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.47.0"
+APP_VERSION = "1.48.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3568,6 +3568,47 @@ def plan_real(path, o, cuts, nframes, n):
     return ff, text, s, e, flag
 
 
+# ---------------------------------------------------------------- 通常用の ffmpeg が、AviSynth Neo を読めているか
+# KFMDeint（CUDA）は AviSynth Neo でしか動かない。ふつうの AviSynth+ が読まれていると、avs の 1行目で
+# 「This Avisynth does not support memory type 2 (CUDA)」と出て止まる（2026-12-24 に実機で出た）。調べるだけで、何も変えない。
+AVS_NOT_NEO = ("does not support memory type", "DEV_TYPE_CUDA")
+_neo_cache = {}
+
+
+def avs_error_hint(text):
+    """AviSynth のエラーの文に、原因が分かるものがあれば、説明を返す（無ければ空）"""
+    if any(k in (text or "") for k in AVS_NOT_NEO):
+        return ("「通常用ffmpeg（Neo）」が、AviSynth Neo ではない AviSynth を読んでいます（KFMDeint は Neo でしか動きません）。\n"
+                "・「④ エンコード」の「通常用ffmpeg（Neo）」が、24p用と同じ ffmpeg になっていないか\n"
+                "・最近 AviSynth+ を入れて、Neo の avisynth.dll が入れかわっていないか\n"
+                "を確かめてください。")
+    return ""
+
+
+def neo_check(ffmpeg, timeout=30.0):
+    """通常用の ffmpeg で、avs の 1行目と同じ指定を試しに動かす。Neo でないと分かったときだけ、その文を返す
+    （ほかの理由で動かなかったときは、ここでは何も言わない。結果は ffmpeg ごとに覚える）"""
+    if ffmpeg not in _neo_cache:
+        why = ""
+        tmp = tempfile.mkdtemp(prefix="avs_maker_neo_")
+        try:
+            avs = os.path.join(tmp, "neo.avs")
+            write_avs(avs, 'SetMemoryMax(2048, type=DEV_TYPE_CUDA)\nBlankClip(length=1, width=64, height=64, pixel_type="YV12")\n')
+            r = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-i", avs, "-frames:v", "1", "-f", "null", "-"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               timeout=timeout, creationflags=NOCONSOLE)
+            err = r.stderr.decode(errors="replace")
+            if r.returncode != 0 and avs_error_hint(err):
+                why = next((x.strip() for x in err.splitlines() if any(k in x for k in AVS_NOT_NEO)), "")
+                why = re.sub(r"^\[[^\]]*\]\s*", "", why).replace(tmp + os.sep, "")
+        except Exception:
+            why = ""
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        _neo_cache[ffmpeg] = why
+    return _neo_cache[ffmpeg]
+
+
 def real_summary(st):
     """比較画像に書く、実際の結果とプレビューの差のひとこと"""
     text = f"実際−見本：明るさ {st['dy']:+.1f}"
@@ -3635,7 +3676,9 @@ def real_frame(ffmpeg, text, o, n, s, e, holder):
                 # 理由は最初のほうの行に出る（例：プラグインが無い、avs の何行目か）。一時フォルダの名前は消す
                 msg = [re.sub(r"^\[[^\]]*\]\s*", "", x).replace(tmp + os.sep, "") for x in msg
                        if not x.lstrip().startswith(("Error opening input", "[in#")) or "Error opening" not in x]
-                raise RuntimeError("\n".join(msg[:5]) if msg else "AviSynth が映像を返しませんでした")
+                text = "\n".join(msg[:5]) if msg else "AviSynth が映像を返しませんでした"
+                hint = avs_error_hint(text)
+                raise RuntimeError(text + ("\n→ " + hint if hint else ""))
         # 出てきたコマ数は、インターレース解除（2倍）や24p化で変わるので、場面の位置を割合で合わせる
         k = int((n - s + 0.5) / (e - s + 1) * count)
         k = max(0, min(count - 1, k))
@@ -3671,6 +3714,38 @@ def compare_real(raw, real, o):
         "coff": float(abs((cb - ca).mean())),        # 画面全体が同じ向きにずれている分（色かぶりのようなずれ）
         "rgb": [float(x) for x in (b - a).mean(axis=0)],
     }
+
+
+REAL_CLIP_MANY = 5.0     # 色の張りつきが、画面のこの割合（%）以上なら「多め」と書く（目安）
+REAL_WHITE_MANY = 0.5    # 白飛び（明るさ 250 以上）が、この割合（%）以上なら「白飛び」と書く（目安）
+
+
+def real_clip(real):
+    """実際の AviSynth の結果（RGB の絵）で、色が上限・下限に張りついている所と、白飛びを数える（見るだけ・目安）。
+    hi = 赤緑青のどれかが上限（253 以上）の画素の割合。白い所（明るさ 225 以上）は白飛びとして別に数えるので、入れない
+    lo = 赤緑青のどれかが下限（2 以下）の画素の割合。もともと暗い所（明るさ 40 以下）は入れない
+    white = 明るさが 250 以上の画素の割合、top = いちばん明るい所（上から 0.5% の所の明るさ）"""
+    a = np.asarray(real.convert("RGB")).astype(np.int16)
+    y0, y1, x0, x1 = judge_area(a.shape[0], a.shape[1])
+    a = a[y0:y1, x0:x1].reshape(-1, 3)
+    if not len(a):
+        return {"hi": 0.0, "lo": 0.0, "white": 0.0, "top": 0.0}
+    y = a.astype(np.float32) @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    return {"hi": float(((a >= 253).any(axis=1) & (y < 225)).mean() * 100),
+            "lo": float(((a <= 2).any(axis=1) & (y > 40)).mean() * 100),
+            "white": float((y >= 250).mean() * 100), "top": float(np.percentile(y, 99.5))}
+
+
+def real_clip_many(c):
+    """色の張りつきか白飛びが「多め」か（目安）"""
+    return c["hi"] >= REAL_CLIP_MANY or c["lo"] >= REAL_CLIP_MANY or c["white"] >= REAL_WHITE_MANY
+
+
+def real_clip_summary(c):
+    """比較画像に書く、色の張りつきと白のひとこと"""
+    return (f"色の張りつき：上限 {c['hi']:.1f}%・下限 {c['lo']:.1f}%／いちばん明るい所 {c['top']:.0f}"
+            + (f"（白飛び {c['white']:.1f}%）" if c["white"] >= REAL_WHITE_MANY else "")
+            + ("（多め）" if real_clip_many(c) else ""))
 
 
 def real_verdict(st):
@@ -8550,6 +8625,10 @@ class AssistWindow:
                     + f"・赤 {st['rgb'][0]:+.1f} 緑 {st['rgb'][1]:+.1f} 青 {st['rgb'][2]:+.1f}。"
                     + ("プレビューとほぼ同じです（目安）。" if ok else
                        "プレビューとの差が大きめです。上の「実際の結果と比べる」で見比べてください。"))
+            clip = res.get("clip")
+            if clip:
+                text += ("\n実際の結果の" + real_clip_summary(clip) + "。"
+                         + ("色が濃すぎる（彩度が高い）か、明るすぎる（「入力 白」が低い）かもしれません（目安）。" if real_clip_many(clip) else ""))
             if res.get("mixed"):
                 text += "\n※24p化する区間が混ざった動画です。通常の区間は、実際のエンコードとは別のインターレース解除で確かめています（色の処理は同じです）。"
             if stale:
@@ -8586,7 +8665,7 @@ class AssistWindow:
             try:
                 img, count = real_frame(ff, text, o, n, s, e, job["holder"])
                 q.put((job, {"key": text, "img": img, "count": count, "mixed": mixed,
-                             "st": compare_real(raw, img, o)}, None))
+                             "st": compare_real(raw, img, o), "clip": real_clip(img)}, None))
             except Exception as ex:
                 q.put((job, None, str(ex)))
         threading.Thread(target=work, daemon=True).start()
@@ -11473,7 +11552,7 @@ class App:
                             res = known.get(n)
                             try:
                                 real = res["img"] if (res and res["key"] == text) else real_frame(ff, text, o, n, s, e, {})[0]
-                                title += "　" + real_summary(compare_real(raw, real, o))
+                                title += "　" + real_summary(compare_real(raw, real, o)) + "　" + real_clip_summary(real_clip(real))
                             except Exception as ex:
                                 real = str(ex)
                         if isinstance(real, str):
@@ -12281,6 +12360,17 @@ class App:
                         "このままだと、パソコンに入っている AviSynth（Neo）が使われ、\n"
                         "SRestore のエラーになる可能性があります。続けますか？"):
                     return
+            # KFMDeint を使う動画があるとき：通常用の ffmpeg が AviSynth Neo を読めているかを、先に確かめる
+            if False in ffs and any(self.opts_for(src)["deint"] for src, parts in splits.items() if any(not f for f, _ in parts)):
+                self.status.config(text="AviSynth を調べています…")
+                self.root.update_idletasks()
+                why = neo_check(ffs[False])
+                if why and not messagebox.askyesno(
+                        APP_TITLE,
+                        avs_error_hint(why) + f"\n\n{ffs[False]}\n出ていた文：{why}\n\n"
+                        "このまま始めますか？（たぶん、すぐエラーで止まります）", icon="warning", default="no"):
+                    self.status.config(text="")
+                    return
             try:                      # 設定のまちがいを、始める前に見つける
                 build_ffmpeg_cmd(next(iter(ffs.values())), "x.avs", "x.mp4", o)
             except ValueError as e:
@@ -12450,7 +12540,8 @@ class App:
                 except OSError:
                     note = ""
                 detail = "\n".join(lines[-6:]) if lines else "ffmpegがエラーメッセージを出さずに終了しました"
-                results.append((name, "失敗", f"{exit_code_text(code)}\n{detail}{note}"))
+                hint = avs_error_hint("\n".join(lines))
+                results.append((name, "失敗", f"{exit_code_text(code)}\n{detail}" + (f"\n→ {hint}" if hint else "") + note))
             if code != 0 and tmp:       # 途中までのファイルは残さない
                 self._remove(tmp)
             self.cur_tmp = None
