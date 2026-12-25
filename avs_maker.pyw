@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.49.1"
+APP_VERSION = "1.50.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -501,6 +501,22 @@ def read_ui_theme():
             return normalize_ui_theme(json.load(f).get(UI_THEME_SETTING))
     except (OSError, ValueError, AttributeError):
         return UI_THEME_DEFAULT
+
+def read_panes():
+    """設定ファイルに入っている、列の境目の位置（右の列の幅, プレビューの枠の高さ）。無ければ 0 ＝ 自動"""
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return max(0, int(d.get("pane_right_w") or 0)), max(0, int(d.get("pane_top_h") or 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0, 0
+
+
+PANE_PAD_L, PANE_PAD_R = 2, 10     # 右の列の左右の余白
+PANE_LEFT_MIN = 600                # 境目を動かしても、左の列（設定）に残す幅
+PANE_TABS_MIN = 150                # 同じく、下のタブに残す高さ（収まらない分は、スクロールで見る）
+PANE_IMG_MIN_H = 150               # 同じく、プレビューの絵の高さ
+PANE_IMG_MAX_W = 1440              # プレビューの絵は、ここまで（幅）
 
 # 動画ごとの設定とプリセットをまとめて保存するファイル（ツールと同じフォルダに1つだけ）
 RECORD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -3642,7 +3658,7 @@ def avs_error_hint(text):
 
 def neo_check(ffmpeg, timeout=30.0):
     """通常用の ffmpeg で、avs の 1行目と同じ指定を試しに動かす。Neo でないと分かったときだけ、その文を返す
-    （ほかの理由で動かなかったときは、ここでは何も言わない。結果は ffmpeg ごとに覚える）"""
+    （ほかの理由で動かなかったときは、ここでは何も言わない。問題が無かった結果だけ、ffmpeg ごとに覚える）"""
     if ffmpeg not in _neo_cache:
         why = ""
         tmp = tempfile.mkdtemp(prefix="avs_maker_neo_")
@@ -3660,6 +3676,8 @@ def neo_check(ffmpeg, timeout=30.0):
             why = ""
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+        if why:                 # Neo でないと分かった結果は、覚えない：avisynth.dll を直したあと、次のエンコードで調べ直して、知らせが消えるように
+            return why
         _neo_cache[ffmpeg] = why
     return _neo_cache[ffmpeg]
 
@@ -9857,29 +9875,82 @@ class App:
             self.root.after_cancel(self._pv_job)
         self._pv_job = self.root.after(120, self.fit_preview)
 
+    def pane_limits(self):
+        """境目を動かせる範囲と、動かしていないときの位置。表示がくずれない広さより、小さくはしない"""
+        total_w, total_h = self.hpane.winfo_width(), self.vpane.winfo_height()
+        f5, holder = self.pv_box, self.pv_holder
+        other_h = f5.winfo_reqheight() - holder.winfo_reqheight()          # 絵のほか（つまみ・ボタン）の高さ
+        rows_w = max([c.winfo_reqwidth() for c in f5.winfo_children() if c not in (holder, self.note)]
+                     + [self.tabs.winfo_reqwidth()])
+        side = PANE_PAD_L + PANE_PAD_R
+        min_rw = rows_w + 16 + side                                        # ボタンの行が切れない幅
+        max_rw = max(min_rw, total_w - PANE_LEFT_MIN)
+        min_top = other_h + PANE_IMG_MIN_H
+        max_top = max(min_top, total_h - PANE_TABS_MIN)
+        # 自動：今までと同じ決め方（下のタブが全部見える高さを残して、絵をできるだけ大きく）
+        h_auto = total_h - other_h - self.tabs.winfo_reqheight() - 14
+        w_auto = max(320, min(int(h_auto * 4 / 3), self.root.winfo_width() - 1120, 960))
+        rw = self.pane_w if self.pane_w else max(min_rw, w_auto + 24 + side)
+        top = self.pane_h if self.pane_h else other_h + int(w_auto * 3 / 4) + 6
+        rw = max(min_rw, min(rw, max_rw))
+        top = max(min_top, min(top, max_top))
+        return total_w, total_h, other_h, side, rw, top
+
     def fit_preview(self):
-        """右の列の空いている高さと、ウインドウの幅に合わせて、プレビューをできるだけ大きくする"""
+        """右の列の広さ（境目の位置）に合わせて、プレビューの絵をできるだけ大きくする"""
         self._pv_job = None
         try:
-            avail_h = self.rcol.canvas.winfo_height()
-            if avail_h < 50:
+            if self.hpane.winfo_width() < 300 or self.vpane.winfo_height() < 150:
                 return
-            other = self.right.winfo_reqheight() - self.pv_holder.winfo_reqheight()
-            h_by_height = avail_h - other - 6
-            w_by_width = self.root.winfo_width() - 1120          # 左の列の設定が隠れない幅を残す
-            w = min(int(h_by_height * 4 / 3), w_by_width, 960)
-            w = max(w, 320)
+            total_w, total_h, other_h, side, rw, top = self.pane_limits()
+            if abs(self.hpane.sashpos(0) - (total_w - rw)) > 1:
+                self.hpane.sashpos(0, total_w - rw)
+            if abs(self.vpane.sashpos(0) - top) > 1:
+                self.vpane.sashpos(0, top)
+            w = min(rw - side - 24, int((top - other_h - 6) * 4 / 3), PANE_IMG_MAX_W)
+            w = max(w, 160)
             h = int(w * 3 / 4)
             if abs(w - self.pv_w) < 6 and abs(h - self.pv_h) < 6:
                 return
             self.pv_w, self.pv_h = w, h
             self.pv_holder.config(width=w, height=h)
-            self.img_label.config(wraplength=w - 40)
-            self.note.config(wraplength=w)
+            self.img_label.config(wraplength=max(120, w - 40))
+            self.note.config(wraplength=max(200, rw - side - 30))
             self.render_preview()
             self.root.after_idle(self.fit_main)
         except (tk.TclError, AttributeError):
             pass
+
+    def on_sash(self, which, done=False):
+        """境目をつまんで動かした：その広さを覚えて、絵の大きさを合わせる（離したときに、設定に残す）"""
+        try:
+            if which == "w":
+                self.pane_w = max(1, self.hpane.winfo_width() - self.hpane.sashpos(0))
+            else:
+                self.pane_h = max(1, self.vpane.sashpos(0))
+        except tk.TclError:
+            return
+        if done:
+            try:                                    # 覚えるのは、実際に取れる広さ（動かせる範囲に収めたあと）
+                rw, top = self.pane_limits()[4:6]
+                if which == "w":
+                    self.pane_w = rw
+                else:
+                    self.pane_h = top
+            except (tk.TclError, AttributeError):
+                pass
+            self.fit_preview()
+            self.schedule_save()
+        else:
+            self.schedule_fit_preview()
+
+    def reset_sash(self, which):
+        """境目をダブルクリック：自動の広さに戻す"""
+        if which == "w":
+            self.pane_w = 0
+        else:
+            self.pane_h = 0
+        self.root.after(150, lambda: (self.fit_preview(), self.schedule_save()))
 
     # ---------- ③④ をたたむ
     def toggle_enc(self):
@@ -9981,12 +10052,27 @@ class App:
             bg = "#f0f0f0"
         # 左の列（動画・設定）と右の列（プレビュー・場面・カット編集）は、別々にスクロールする。
         # 右の列は、ふつうの画面なら全部収まるので、スクロールバーは出ない
-        self.rcol = ScrollColumn(holder, bg, fill_width=False)
-        self.rcol.outer.pack(side="right", fill="y", padx=(0, 10), pady=5)
-        self.lcol = ScrollColumn(holder, bg, fill_width=True)
-        self.lcol.outer.pack(side="left", fill="both", expand=True)
+        # v1.50.0 から：列の境目（左右）と、プレビューと下のタブの境目（上下）は、つまんで動かせる。
+        # 動かしていない間は、今までどおり窓の大きさから自動で決める（境目をダブルクリックすると、自動に戻る）
+        self.hpane = ttk.PanedWindow(holder, orient="horizontal")
+        self.hpane.pack(side="top", fill="both", expand=True)
+        self.lcol = ScrollColumn(self.hpane, bg, fill_width=True)
+        self.hpane.add(self.lcol.outer, weight=1)
+        rside = ttk.Frame(self.hpane)
+        self.hpane.add(rside, weight=0)
+        self.vpane = ttk.PanedWindow(rside, orient="vertical")
+        self.vpane.pack(fill="both", expand=True, padx=(PANE_PAD_L, PANE_PAD_R), pady=5)
+        self.right_top = ttk.Frame(self.vpane)          # 上：画像プレビュー
+        self.vpane.add(self.right_top, weight=0)
+        self.rcol = ScrollColumn(self.vpane, bg, fill_width=True)      # 下：タブ（収まらないときは、縦にスクロール）
+        self.vpane.add(self.rcol.outer, weight=1)
         self.canvas, self.main = self.lcol.canvas, self.lcol.inner
         self.right = self.rcol.inner
+        self.pane_w, self.pane_h = read_panes()         # 自分で決めた広さ（0 ＝ 自動）
+        for pane, which in ((self.hpane, "w"), (self.vpane, "h")):
+            pane.bind("<B1-Motion>", lambda e, k=which: self.on_sash(k), add="+")
+            pane.bind("<ButtonRelease-1>", lambda e, k=which: self.on_sash(k, True), add="+")
+            pane.bind("<Double-Button-1>", lambda e, k=which: self.reset_sash(k), add="+")
         root.bind_all("<MouseWheel>", self.on_main_wheel, add="+")
         main = self.main
 
@@ -10330,8 +10416,9 @@ class App:
         self.b_avs.pack(side="right", padx=8, ipadx=6, ipady=4)
 
     def build_image_preview(self):
-        f5 = ttk.LabelFrame(self.right, text="画像プレビュー（補正のかかり具合）")
-        f5.pack(fill="x")
+        f5 = ttk.LabelFrame(self.right_top, text="画像プレビュー（補正のかかり具合）")
+        f5.pack(fill="both", expand=True)
+        self.pv_box = f5
 
         self.pv_w, self.pv_h = PREVIEW_MAX_W, PREVIEW_MAX_H    # 画面の大きさに合わせて、あとで広げる
         self._pv_job = None
@@ -12029,6 +12116,7 @@ class App:
         self._save_job = None
         data = self.options()        # 動画ごとの項目は「次に追加する動画の初期値」として残る
         data[UI_THEME_SETTING] = ui_theme_key()
+        data["pane_right_w"], data["pane_top_h"] = int(self.pane_w or 0), int(self.pane_h or 0)   # 列の境目の位置（0 ＝ 自動）
         try:      # 書いている途中で止まっても壊れないよう、別名で書いてから入れ替える
             tmp = SETTINGS_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
