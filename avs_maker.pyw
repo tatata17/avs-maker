@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.48.1"
+APP_VERSION = "1.49.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2634,6 +2634,61 @@ def pick_encoder(ffmpeg, choice):
     return "nvenc", False
 
 
+# ---------------------------------------------------------------- デッキの名前を、動画のファイルの中に書く（v1.49.0 から）
+# 録画の AVI と、エンコードした mp4 の「コメント」に「デッキ: （名前）」と入れる。映像・音声の中身は変えない（付け足すのは文字だけ）。
+# デッキの名前が空のときは、何も足さない（コマンドは今までと同じ）。
+DECK_TAG = "デッキ: "
+
+
+def deck_meta(deck):
+    """ffmpeg に渡す、デッキの名前の指定（名前が空なら、何も足さない）"""
+    d = " ".join(str(deck or "").split())[:120]
+    return ["-metadata", f"comment={DECK_TAG}{d}"] if d else []
+
+
+def avi_comment(path):
+    """AVI の中の「コメント」（RIFF の INFO の ICMT）を読む。無ければ空"""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(1 << 20)
+    except OSError:
+        return ""
+    if head[:4] != b"RIFF" or head[8:12] != b"AVI ":
+        return ""
+    i = head.find(b"INFO")
+    while i >= 0:
+        if i >= 8 and head[i - 8:i - 4] == b"LIST":
+            end = min(len(head), i - 4 + int.from_bytes(head[i - 4:i], "little"))
+            p = i + 4
+            while p + 8 <= end:
+                size = int.from_bytes(head[p + 4:p + 8], "little")
+                if head[p:p + 4] == b"ICMT":
+                    raw = head[p + 8:p + 8 + size].split(b"\x00")[0]
+                    for enc in ("utf-8", "cp932"):
+                        try:
+                            return raw.decode(enc).strip()
+                        except UnicodeDecodeError:
+                            pass
+                    return ""
+                p += 8 + size + (size & 1)
+            return ""
+        i = head.find(b"INFO", i + 4)
+    return ""
+
+
+def read_deck(path):
+    """その動画を録ったデッキの名前。動画の中の「コメント」→ 横の「.録画の記録.json」の順に探す。無ければ空"""
+    c = avi_comment(path)
+    if c.startswith(DECK_TAG.strip()):
+        return c[len(DECK_TAG.strip()):].strip()
+    try:
+        with open(os.path.splitext(path)[0] + ".録画の記録.json", encoding="utf-8") as f:
+            d = json.load(f).get("deck", "")
+        return " ".join(str(d or "").split())
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
 # ffmpeg に「入力はすでに BT.709（放送レンジ）」と伝える指定（映像の中身は変えず、印だけを付けるフィルタ）
 FFMPEG_ALREADY_BT709 = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
 
@@ -2667,9 +2722,9 @@ def build_ffmpeg_cmd(ffmpeg, avs, out_mp4, o, video_args=None):
         cmd += ["-aspect", asp]
     cmd += ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
             "-color_range", "tv",
-            "-c:a", "flac", "-compression_level", "8",
-            out_mp4]
-    return cmd
+            "-c:a", "flac", "-compression_level", "8"]
+    cmd += deck_meta(o.get("_deck"))         # 録ったデッキの名前（分かるときだけ。映像・音声には関係しない）
+    return cmd + [out_mp4]
 
 
 _PROGRESS_LINE = re.compile(r"^[A-Za-z0-9_]+=\S*$")   # frame=… / stream_0_0_q=… / speed=… などの進捗情報
@@ -3978,7 +4033,7 @@ def crossbar_label(name):
 
 
 def build_record_cmd(ffmpeg, video, audio, out_path, codec_args, video_pin=None, audio_pin=None, limit_sec=0,
-                     progress="pipe:1", preview=False, meter_port=None, measure=False, delay_ms=0, audio_buf=0):
+                     progress="pipe:1", preview=False, meter_port=None, measure=False, delay_ms=0, audio_buf=0, meta=()):
     """録画の ffmpeg コマンド。
     ・機器からは 720x480・29.97fps・YUY2 で受け取る（指定しないと、GV-USB2 は 59.94fps で出してくる）
     ・-fps_mode cfr：機器の時刻どおりにコマを並べ、足りない所は同じコマを足し（dup）、多い所は捨てる（drop）。
@@ -3996,7 +4051,7 @@ def build_record_cmd(ffmpeg, video, audio, out_path, codec_args, video_pin=None,
     cmd += list(codec_args) + ["-fps_mode", "cfr", "-r", REC_FPS]
     if audio:
         cmd += ["-af", record_audio_filter(delay_ms), "-c:a", "pcm_s16le"]
-    cmd += [out_path]
+    cmd += list(meta) + [out_path]          # meta：ファイルの中に書く文字（デッキの名前。空なら何も足さない）
     if preview:
         cmd += preview_output_args(audio, meter_port)
     if measure and audio:
@@ -4987,7 +5042,7 @@ def build_live_capture_cmd(ffmpeg, video, audio, video_pin=None, audio_pin=None,
     return cmd
 
 
-def build_live_writer_cmd(ffmpeg, out_path, codec_args, audio_port=None, progress="pipe:2", size=None, pixfmt=None):
+def build_live_writer_cmd(ffmpeg, out_path, codec_args, audio_port=None, progress="pipe:2", size=None, pixfmt=None, meta=()):
     """つなぎっぱなしの ffmpeg から受け取った映像と音声を、圧縮して AVI に書く ffmpeg のコマンド。
     映像は標準入力から、音声はこのパソコン内の通信から読む。コマは来たまま（足し引きしない）、音声は値をそのまま書く"""
     cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "warning", "-progress", progress, "-nostats",
@@ -5000,7 +5055,7 @@ def build_live_writer_cmd(ffmpeg, out_path, codec_args, audio_port=None, progres
     cmd += list(codec_args) + ["-fps_mode", "passthrough"]
     if audio_port:
         cmd += ["-c:a", "pcm_s16le"]
-    return cmd + [out_path]
+    return cmd + list(meta) + [out_path]
 
 
 class AudioClock:
@@ -7026,7 +7081,7 @@ class RecordWindow:
         srv = self.open_meter() if (preview and audio) else None
         cmd = build_record_cmd(ff, video, audio, out, codec[1], vpin, apin, minutes * 60, progress=prog_path,
                                preview=preview, meter_port=srv.getsockname()[1] if srv else None, measure=True,
-                               delay_ms=delay, audio_buf=self.abuf())
+                               delay_ms=delay, audio_buf=self.abuf(), meta=deck_meta(self.v_deck.get()))
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE if preview else subprocess.DEVNULL,
@@ -7083,7 +7138,7 @@ class RecordWindow:
         fsize = getattr(feed, "size", None)      # ドライバを通さないとき：取得側が知らせてきた大きさ（フルなら 720x484）
         rec_size = "%dx%d" % fsize if fsize and fsize != (720, 480) else None
         cmd = build_live_writer_cmd(ff, out, codec[1], asrv.getsockname()[1] if asrv else None, progress=prog_path,
-                                    size=rec_size, pixfmt=getattr(feed, "pixfmt", None))
+                                    size=rec_size, pixfmt=getattr(feed, "pixfmt", None), meta=deck_meta(self.v_deck.get()))
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=logf,
                                     creationflags=NOCONSOLE)
@@ -12508,7 +12563,7 @@ class App:
             try:
                 cmd = build_ffmpeg_cmd(ff, part["avs"], tmp,
                                        dict(item.get("o", o), uhq=(ff not in no_uhq), _encoder=getattr(self, "enc_name", "nvenc"),
-                                            _full_rows=load_full_rows(item["src"])))
+                                            _full_rows=load_full_rows(item["src"]), _deck=read_deck(item["src"])))
                 code, lines = run_ffmpeg(cmd, part["total"], on_prog, self._set_proc)
             except Exception as e:
                 code, lines = -1, [str(e)]
