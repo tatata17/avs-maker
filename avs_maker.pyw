@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.50.0"
+APP_VERSION = "1.50.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3720,14 +3720,16 @@ def real_script(path, o, n, nframes, flag):
 
 def real_frame(ffmpeg, text, o, n, s, e, holder):
     """avs を実際に動かして、場面 n にあたる1コマを RGB 画像で返す。
-    色は、avs の出力（「色空間変換」がオンなら BT.709、オフなら BT.601）を、そのとおりに RGB に直す"""
+    色は、avs の出力（「色空間変換」がオンなら BT.709、オフなら BT.601）を、そのとおりに RGB に直す
+    （v1.50.1 から accurate_rnd と full_chroma_int を付ける：付けないと、ffmpeg の速い計算のせいで、絵が 2 ほど暗く出る。
+    　見るための絵だけの話で、avs・エンコードには関係しない）"""
     tmp = tempfile.mkdtemp(prefix="avs_maker_check_")
     avs = os.path.join(tmp, "check.avs")
     try:
         write_avs(avs, text)
         matrix = "bt709" if o.get("color") else "bt601"
         cmd = [ffmpeg, "-v", "error", "-nostdin", "-i", avs, "-an", "-sn",
-               "-vf", f"scale={REAL_W}:{REAL_H}:in_color_matrix={matrix}:in_range=tv:out_range=pc:flags=bilinear,format=rgb24",
+               "-vf", f"scale={REAL_W}:{REAL_H}:in_color_matrix={matrix}:in_range=tv:out_range=pc:flags=bilinear+accurate_rnd+full_chroma_int,format=rgb24",
                "-f", "rawvideo", "-"]
         with tempfile.TemporaryFile() as errf:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, stdin=subprocess.DEVNULL,
