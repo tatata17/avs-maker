@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.52.0"
+APP_VERSION = "1.52.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -9954,8 +9954,9 @@ class FlickWindow:
     """「この範囲の明るさの揺れをならす」の窓（v1.52.0）。ならした動画を作って、前と後を見比べてから、使うかを決める。
     元の動画は変えない。使うと決めるまで、エンコードには何も影響しない"""
 
-    def __init__(self, app, path, s, e):
+    def __init__(self, app, path, s, e, drop_on_cancel=False):
         self.app, self.path, self.s, self.e = app, path, int(s), int(e)
+        self.drop_on_cancel = drop_on_cancel      # 「やめる」で、この範囲の印も消すか（開始点〜終了点から、新しく決めた範囲のとき）
         self.final = flick_path(path, s, e)
         self.tmp = self.final + ".part"
         self.q = queue.Queue()
@@ -10131,6 +10132,8 @@ class FlickWindow:
     def cancel(self):
         self.stop = True
         self.close()
+        if self.drop_on_cancel and self.app.cur_path == self.path and not flick_ready(self.path, self.s, self.e):
+            self.app.flick_drop(self.s, self.e, ask=False)
         # 書いている途中の ffmpeg が終わってから消す（少し待ってからも、もう一度）
         def rm(k=0):
             try:
@@ -11060,6 +11063,10 @@ class App:
         self.b_e.pack(side="left", padx=4)
         self.b_add = ttk.Button(row, text="この区間を残す ＋", command=self.add_segment)
         self.b_add.pack(side="right")
+        # 区間を分けなくても、開始点〜終了点を決めて、その範囲の明るさの揺れをならせる（v1.52.1）
+        frow = ttk.Frame(f); frow.pack(fill="x", padx=8, pady=(0, 2))
+        self.b_flick_pend = ttk.Button(frow, text="開始点〜終了点の、明るさの揺れをならす…", command=self.flick_from_pend)
+        self.b_flick_pend.pack(side="left")
 
         # 削除ボタンは、画面が低くても隠れないよう、リストの上に置く
         row2 = ttk.Frame(f); row2.pack(fill="x", padx=8, pady=(2, 0))
@@ -11093,13 +11100,14 @@ class App:
         self.seglist.bind("<Button-3>", self.on_seg_rightclick)
         self.seglist.bind("<<TreeviewSelect>>", lambda e: self.update_flick_button(), add="+")
 
-        ttk.Label(f, text="左端の □ でその区間だけ 24p化 ☑／□。「揺れをならす」の □ は、その区間の明るさの揺れをならす印。\n"
+        ttk.Label(f, text="左端の □ でその区間だけ 24p化 ☑／□。「揺れをならす」の □ は、その区間の明るさの揺れをならす印\n"
+                          "（区間の一部だけなら、開始点・終了点を決めて、上の「開始点〜終了点の、明るさの揺れをならす…」）。\n"
                           "区間名をダブルクリックで移動、右クリックで直す・分ける。\n"
                           "（くわしい説明は、リストにマウスを置くと出ます）",
                   foreground=ui_color("muted"), justify="left").pack(anchor="w", padx=8, pady=(2, 8))
 
         if not HAS_PREVIEW:
-            for b in (self.b_s, self.b_e, self.b_add):
+            for b in (self.b_s, self.b_e, self.b_add, self.b_flick_pend):
                 b.config(state="disabled")
         self.update_pos_labels()
 
@@ -11403,64 +11411,133 @@ class App:
         if not (self.cur_path and 0 <= i < len(lst)):
             return "break"
         s, e, _ = lst[i]
-        fl = list(self.flicks.get(self.cur_path, []))
+        fl = [tuple(x) for x in self.flicks.get(self.cur_path, [])]
         if (s, e) in fl:
-            fl.remove((s, e))
-            f = flick_path(self.cur_path, s, e)
-            if os.path.exists(f) and messagebox.askyesno(
-                    APP_TITLE, "この区間の、ならした動画が残っています。消しますか？\n\n"
-                               f"{os.path.basename(f)}\n\n「いいえ」なら残します（もう一度 ☑ を入れると、そのまま使えます）。"):
-                try:
-                    os.remove(f)
-                except OSError:
-                    pass
+            self.flick_drop(s, e)
         else:
+            clash = self.flick_clash(s, e)
+            if clash:
+                messagebox.showinfo(APP_TITLE, "この区間は、もうある「揺れをならす範囲」"
+                                               f"（#{clash[0]} 〜 #{clash[1]}）と重なっています。\n先に、そちらをやめてください。")
+                return "break"
             fl.append((s, e))
-        self.flicks[self.cur_path] = fl
+            self.flicks[self.cur_path] = fl
+            self.refresh_cut_list()
+            self.refresh_preview()
+            self.save_settings()
+        if self.seglist.exists(str(i)):
+            self.seglist.selection_set(str(i))
+        return "break"
+
+    def flick_loose(self):
+        """残す区間と同じ範囲ではない「揺れをならす範囲」（開始点〜終了点で決めたもの・あとで区間を直したもの）"""
+        if not self.cur_path:
+            return []
+        segs = {(s, e) for s, e, _ in self.cuts.get(self.cur_path, [])}
+        return sorted(tuple(x) for x in self.flicks.get(self.cur_path, []) if tuple(x) not in segs)
+
+    def flick_loose_selected(self):
+        loose = self.flick_loose()
+        for iid in self.seglist.selection():
+            if iid.startswith("f") and int(iid[1:]) < len(loose):
+                return loose[int(iid[1:])]
+        return None
+
+    def flick_clash(self, s, e):
+        """(s, e) と重なる、ほかの「揺れをならす範囲」（無ければ None）"""
+        for a, b in (tuple(x) for x in self.flicks.get(self.cur_path, [])):
+            if (a, b) != (s, e) and a <= e and s <= b:
+                return a, b
+        return None
+
+    def flick_drop(self, s, e, ask=True):
+        """範囲 (s, e) の揺れをならすのをやめる（ならした動画が残っていれば、消すかを聞く）"""
+        path = self.cur_path
+        fl = [tuple(x) for x in self.flicks.get(path, []) if tuple(x) != (s, e)]
+        f = flick_path(path, s, e)
+        if ask and os.path.exists(f) and messagebox.askyesno(
+                APP_TITLE, "この範囲の、ならした動画が残っています。消しますか？\n\n"
+                           f"{os.path.basename(f)}\n\n「いいえ」なら残します（同じ範囲にもう一度印を付けると、そのまま使えます）。"):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+        self.flicks[path] = fl
         self.refresh_cut_list()
-        self.seglist.selection_set(str(i))
         self.refresh_preview()
         self.save_settings()
-        return "break"
+
+    def flick_from_pend(self):
+        """「ここを開始点に」「ここを終了点に」で決めた範囲の、明るさの揺れをならす（残す区間は変えない。v1.52.1）"""
+        info = self.cur_info()
+        s, e = self.pend["s"], self.pend["e"]
+        if not (self.cur_path and info):
+            return
+        if s is None or e is None:
+            messagebox.showinfo(APP_TITLE, "先に、「ここを開始点に」と「ここを終了点に」で、揺れている所の前後を決めてください。\n\n"
+                                           "（揺れていない所から始めて、揺れていない所で終えると、きれいにつながります。"
+                                           "「この区間を残す ＋」は押さなくてかまいません。残す区間は変わりません）")
+            return
+        s, e = int(s), int(e)
+        new = (s, e) not in [tuple(x) for x in self.flicks.get(self.cur_path, [])]
+        clash = self.flick_clash(s, e)
+        if clash:
+            messagebox.showinfo(APP_TITLE, f"もうある「揺れをならす範囲」（#{clash[0]} 〜 #{clash[1]}）と重なっています。\n"
+                                           "重ならない範囲にするか、先に、そちらをやめてください。")
+            return
+        if not self.flick_open(s, e, drop_on_cancel=new):
+            return
+        if new:
+            self.flicks[self.cur_path] = [tuple(x) for x in self.flicks.get(self.cur_path, [])] + [(s, e)]
+            self.refresh_cut_list()
+            self.save_settings()
 
     def flick_target(self):
         """ボタンで開く区間：選んでいる区間に印があればそれ、無ければ、印が 1つだけのときその区間"""
-        fl = self.flicks.get(self.cur_path, []) if self.cur_path else []
+        fl = [tuple(x) for x in self.flicks.get(self.cur_path, [])] if self.cur_path else []
         lst = self.cuts.get(self.cur_path, []) if self.cur_path else []
+        t = self.flick_loose_selected()
+        if t:
+            return t
         for iid in self.seglist.selection():
-            i = int(iid)
-            if i < len(lst) and tuple(lst[i][:2]) in fl:
-                return tuple(lst[i][:2])
-        return tuple(fl[0]) if len(fl) == 1 else None
+            if iid.isdigit() and int(iid) < len(lst) and tuple(lst[int(iid)][:2]) in fl:
+                return tuple(lst[int(iid)][:2])
+        return fl[0] if len(fl) == 1 else None
 
     def update_flick_button(self):
         on = bool(self.cur_path and self.flicks.get(self.cur_path))
         self.b_flick.config(state="normal" if on else "disabled")
 
     def open_flick(self):
+        t = self.flick_target()
+        if not t or not self.cur_info():
+            if not self.flick_win:
+                messagebox.showinfo(APP_TITLE, "「カット編集」のリストで、「揺れをならす」に ☑ がある行を選んでから押してください。")
+            return
+        self.flick_open(*t)
+
+    def flick_open(self, s, e, drop_on_cancel=False):
+        """範囲 (s, e) の、確かめる窓を開く。開けたら True"""
         if not HAS_PREVIEW:
             messagebox.showinfo(APP_TITLE, "この機能には、Pillow と numpy が要ります。")
-            return
+            return False
         if self.flick_win:
             self.flick_win.win.lift()
-            return
-        t = self.flick_target()
+            return False
         info = self.cur_info()
-        if not t or not info:
-            messagebox.showinfo(APP_TITLE, "「カット編集」のリストで、「揺れをならす」に ☑ を入れた区間を選んでから押してください。")
-            return
-        s, e = t
         if (e - s + 1) / info["fps"] > FLICK_MAX_SEC:
             messagebox.showinfo(
-                APP_TITLE, f"この区間は {fmt_dur((e - s + 1) / info['fps'])} あります。1回にならせるのは {FLICK_MAX_SEC:.0f} 秒までです。\n\n"
-                           "揺れている所の前後だけの短い区間にしてください\n"
-                           "（区間を右クリック →「今の位置で 2つに分ける」で、揺れている所だけを分けられます）。")
-            return
+                APP_TITLE, f"この範囲は {fmt_dur((e - s + 1) / info['fps'])} あります。1回にならせるのは {FLICK_MAX_SEC:.0f} 秒までです。\n\n"
+                           "揺れている所の前後だけの短い範囲にしてください。\n"
+                           "「カット編集」で「ここを開始点に」「ここを終了点に」を決めて、"
+                           "「開始点〜終了点の、明るさの揺れをならす…」を押すと、残す区間を分けずに、その範囲だけをならせます。")
+            return False
         if flick_ready(self.cur_path, s, e) and not messagebox.askyesno(
-                APP_TITLE, "この区間は、もう ならした動画が出来ています。作り直しますか？\n\n"
+                APP_TITLE, "この範囲は、もう ならした動画が出来ています。作り直しますか？\n\n"
                            "（作り直しても、「この直しを使う」を押すまでは、今のものが残ります）"):
-            return
-        self.flick_win = FlickWindow(self, self.cur_path, s, e)
+            return False
+        self.flick_win = FlickWindow(self, self.cur_path, s, e, drop_on_cancel=drop_on_cancel)
+        return True
 
     def flick_changed(self, text=""):
         self.refresh_cut_list()
@@ -11967,6 +12044,9 @@ class App:
                 if b - a >= 16:
                     bar.create_text((a + b) / 2, h / 2, text=str(i + 1), fill="#111",
                                     font=("Consolas", 9, "bold"))
+        for a_, b_ in self.flicks.get(self.cur_path, []):      # 揺れをならす範囲：帯の下に、白い線（v1.52.1）
+            a, b = self.seg_bar_x(min(a_, last)), self.seg_bar_x(min(b_, last))
+            bar.create_rectangle(a, h - 4, max(b, a + 3), h, fill="#ffffff", outline="#000000", width=1)
         s, e = self.pend["s"], self.pend["e"]
         if s is not None or e is not None:       # 選んでいる途中の範囲（まだ登録していない）
             a = self.seg_bar_x(s if s is not None else 0)
@@ -12446,16 +12526,24 @@ class App:
             self.save_settings()
 
     def seg_selection(self):
-        return sorted(int(i) for i in self.seglist.selection())
+        return sorted(int(i) for i in self.seglist.selection() if i.isdigit())
 
     def any_cut_24(self):
         return any(c[2] for c in self.cuts.get(self.cur_path, []) or [])
 
     def on_seg_click(self, event):
         """左端のチェック欄を押したら、その区間の24p化を切り替える"""
-        if self.seglist.identify_region(event.x, event.y) != "tree":
-            return
         iid = self.seglist.identify_row(event.y)
+        if self.seglist.identify_region(event.x, event.y) not in ("tree", "cell"):
+            return
+        if iid.startswith("f"):          # 区間と合わない「揺れをならす範囲」の行：印を押すと、その範囲をやめる
+            if self.seglist.identify_column(event.x) == "#1":
+                loose = self.flick_loose()
+                k = int(iid[1:])
+                if k < len(loose):
+                    self.flick_drop(*loose[k])
+                return "break"
+            return
         if iid and self.seglist.identify_column(event.x) == "#1":
             return self.toggle_flick(int(iid))
         if not iid or self.seglist.identify_column(event.x) != "#0":
@@ -12610,6 +12698,20 @@ class App:
         if iid not in self.seglist.selection():
             self.seglist.selection_set(iid)
         menu = tk.Menu(self.root, tearoff=0)
+        if iid.startswith("f"):          # 区間と合わない「揺れをならす範囲」の行
+            t = self.flick_loose_selected()
+            if not t:
+                return
+            menu.add_command(label="この範囲の頭へ移動", command=lambda: self.goto_frame(t[0]))
+            menu.add_command(label="この範囲の終わりへ移動", command=lambda: self.goto_frame(t[1]))
+            menu.add_command(label="ならした動画を作る・作り直す…", command=self.open_flick)
+            menu.add_separator()
+            menu.add_command(label="この範囲をやめる（揺れをならさない）", command=lambda: self.flick_drop(*t))
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+            return
         i, info = int(iid), self.cur_info()
         if info and len(self.seglist.selection()) == 1:
             cur, fps = self.cur_frame(), info["fps"]
@@ -12637,6 +12739,9 @@ class App:
     def on_seg_double(self, event):
         if self.seglist.identify_column(event.x) in ("#0", "#1"):
             return "break"
+        t = self.flick_loose_selected()
+        if t:
+            return self.goto_frame(t[0])
         self.goto_segment()
 
     def goto_segment(self):
@@ -12677,16 +12782,21 @@ class App:
                 return f"#{n}"
             return f"{fmt_tc(n, fps)} (#{n})"
 
-        # 明るさの揺れをならす印は、区間（開始・終了）がそのままの間だけ残す（直した・分けた区間からは外れる）
-        fl = [x for x in self.flicks.get(self.cur_path, []) if any((s, e) == tuple(x) for s, e, _ in lst)]
-        if fl or self.cur_path in self.flicks:
-            self.flicks[self.cur_path] = fl
+        # 明るさの揺れをならす範囲：区間と同じ範囲のものは、その区間の行の印として出す。
+        # 区間と合わないもの（開始点〜終了点で決めた範囲・あとで区間を直したもの）は、下に別の行として出す（v1.52.1）
+        fl = [tuple(x) for x in self.flicks.get(self.cur_path, [])]
         for i, (s, e, f) in enumerate(lst):
             length = f"{e - s + 1} コマ" if mode == "frame" else fmt_dur((e - s + 1) / fps)
             mark = "☐" if (s, e) not in fl else ("☑ 済" if flick_ready(self.cur_path, s, e) else "☑ まだ")
             self.seglist.insert(
                 "", "end", iid=str(i), text="☑" if f else "☐", image=self.seg_chip(i),
                 values=(mark, f"{i + 1}: {pos_text(s)} 〜 {pos_text(e)}   （{length}）"))
+        for k, (s, e) in enumerate(self.flick_loose()):
+            length = f"{e - s + 1} コマ" if mode == "frame" else fmt_dur((e - s + 1) / fps)
+            self.seglist.insert(
+                "", "end", iid=f"f{k}", text="",
+                values=("☑ 済" if flick_ready(self.cur_path, s, e) else "☑ まだ",
+                        f"揺れをならす範囲: {pos_text(s)} 〜 {pos_text(e)}   （{length}）"))
         n = kept_frames(lst, info["nframes"])
         self.cut_total.config(
             text=f"残す合計 {fmt_dur(n / fps)} ／ 全体 {fmt_dur(info['nframes'] / fps)}" if lst
