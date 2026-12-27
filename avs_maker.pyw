@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.52.1"
+APP_VERSION = "1.53.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1612,6 +1612,94 @@ def flick_lines(fixes):
             "    b = (e < c.FrameCount() - 1) ? a + c.KillAudio().Trim(e + 1, 0) : a",
             "    return c.HasAudio() ? AudioDub(b, c) : b",
             "}", ""]
+
+
+# ---------- 動画全体から、明るさの揺れを探す（v1.53.0。見るだけ・目安。設定・avs・動画には触らない）
+FSCAN_W, FSCAN_H = 32, 24        # 1フィールドを、この大きさに縮めて見る（面で平均する）
+FSCAN_JUMP = 0.02                # となりのフィールドとの明るさの比が、これ以上変わったら「飛び」
+FSCAN_JOIN = 120                 # これ以内（フィールド数。約 2 秒）の飛びは、ひとまとめにする
+FSCAN_MIN_JUMPS = 4              # ひとまとめの中の飛びが、これ以上
+FSCAN_MIN_SIZE = 0.04            # いちばん大きい飛びが、これ以上（4%）
+FSCAN_FLAT = 0.8                 # 画面のこの割合以上が、地の明るさの近くなら「地が 1色の場面」（ならせる見込み）
+FSCAN_PAD = 45                   # 候補を「開始点〜終了点」に入れるとき、前後に足すコマ数（約 1.5 秒）
+
+
+def flick_scan(ffmpeg, path, nframes, progress=None, stop=None):
+    """動画を最初から最後まで読み、フィールドごとの明るさと、画面全体の明るさが一様に飛んだ所を調べる。
+    戻り値：dict（mean = フィールドごとの明るさ・g = となりのフィールドとの明るさの比の対数・jump = 一様な飛びか・flat = 地が 1色の割合）"""
+    n = FSCAN_W * FSCAN_H
+    p = subprocess.Popen([ffmpeg, "-v", "error", "-i", path, "-an",
+                          "-vf", f"extractplanes=y,separatefields,scale={FSCAN_W}:{FSCAN_H}:flags=area",
+                          "-pix_fmt", "gray", "-f", "rawvideo", "-"],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NOCONSOLE)
+    means, gs, jumps, flats = [], [], [], []
+    prev, done, total = None, 0, max(1, nframes * 2)
+    try:
+        while True:
+            if stop and stop():
+                raise InterruptedError
+            buf = p.stdout.read(n * 512)
+            if not buf:
+                break
+            a = np.frombuffer(buf[:len(buf) // n * n], np.uint8).reshape(-1, n).astype(np.float32)
+            if not len(a):
+                break
+            b = a if prev is None else np.concatenate([prev[None], a])
+            med = np.median(a, axis=1, keepdims=True)
+            flats.extend(((np.abs(a - med) < 0.12 * np.maximum(med - 16.0, 0.0) + 3.0).mean(1)).tolist())
+            means.extend(a.mean(1).tolist())
+            x, y = b[:-1], b[1:]
+            ok = (x > 40) & (y > 28)
+            lr = np.where(ok, np.log(np.maximum(y - 16.0, 1.0) / np.maximum(x - 16.0, 1.0)), np.nan)
+            enough = ok.sum(1) >= n * 0.25
+            g = np.zeros(len(lr), np.float32)
+            sp = np.full(len(lr), 9.0, np.float32)
+            if enough.any():
+                q = np.nanpercentile(lr[enough], [25, 50, 75], axis=1)
+                g[enough], sp[enough] = q[1], q[2] - q[0]
+            j = (np.abs(g) > FSCAN_JUMP) & (sp < 0.4 * np.abs(g) + 0.006)
+            if prev is None:                 # 最初のフィールドには、比べる相手が無い
+                gs.append(0.0); jumps.append(False)
+            gs.extend(g.tolist()); jumps.extend(j.tolist())
+            prev = a[-1]
+            done += len(a)
+            if progress:
+                progress(min(1.0, done / total))
+    finally:
+        try:
+            p.stdout.close()
+            p.kill()
+        except OSError:
+            pass
+        p.wait()
+    if not means:
+        raise RuntimeError("動画を読めませんでした")
+    return {"mean": np.array(means, np.float32), "g": np.array(gs, np.float32),
+            "jump": np.array(jumps, bool), "flat": np.array(flats, np.float32)}
+
+
+def flick_candidates(scan):
+    """調べた結果から、明るさの揺れの候補を出す：[(開始のコマ, 終了のコマ, 飛びの数, いちばん大きい飛び, 地が 1色の場面か)]。
+    「揺れ」＝ 画面全体の明るさが、絵はそのままで、短い間に何度も上がったり下がったりする所（上がるだけ・下がるだけのフェードは入れない）"""
+    g, flat = scan["g"], scan["flat"]
+    idx = np.nonzero(scan["jump"])[0]
+    groups = []
+    for i in idx.tolist():
+        if groups and i - groups[-1][-1] <= FSCAN_JOIN:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+    out = []
+    for grp in groups:
+        v = g[grp]
+        if len(grp) < FSCAN_MIN_JUMPS or not ((v < 0).any() and (v > 0).any()):
+            continue
+        size = float(np.exp(np.abs(v).max()) - 1.0)
+        if size < FSCAN_MIN_SIZE:
+            continue
+        f = float(flat[grp[0]:grp[-1] + 1].mean())
+        out.append((grp[0] // 2, grp[-1] // 2, len(grp), size, f >= FSCAN_FLAT))
+    return out
 
 
 def load_sync_curve(path, nframes=0):
@@ -9950,6 +10038,210 @@ class ScrollColumn:
             self.canvas.yview_scroll(-1 if delta > 0 else 1, "units")
 
 
+class FlickScanWindow:
+    """「動画全体から、明るさの揺れを探す」の窓（v1.53.0）。見るだけ。候補を選んで、その場所へ移ったり、ならす窓へ進んだりできる"""
+    GW, GH = 760, 110
+
+    def __init__(self, app, path):
+        self.app, self.path = app, path
+        info = app.finfo.get(path) or {}
+        self.fps = info.get("fps") or 29.97
+        self.nframes = info.get("nframes") or 0
+        self.ff = app.tool("ffmpeg")
+        self.q = queue.Queue()
+        self.stop = False
+        self.job = False
+        self.cands = []
+        w = self.win = tk.Toplevel(app.root)
+        w.title("動画全体から、明るさの揺れを探す")
+        w.transient(app.root)
+        w.resizable(False, False)
+        w.protocol("WM_DELETE_WINDOW", self.close)
+        pad = dict(padx=10, pady=4)
+        ttk.Label(w, text=os.path.basename(path), font=app.font_bold).pack(anchor="w", **pad)
+        ttk.Label(w, text="動画を最初から最後まで読んで、「絵はそのままなのに、画面全体の明るさが、短い間に何度も上がり下がりする所」を探します。\n"
+                          "見るだけです（設定・動画は変えません）。目安なので、候補の場所は、必ず目で確かめてください。\n"
+                          "絵の側の演出（光の点滅など）を拾うことや、ゆるい揺れを見逃すことがあります。暗い場面は調べられません。",
+                  foreground=ui_color("muted"), justify="left", wraplength=self.GW).pack(anchor="w", **pad)
+        self.bar = ttk.Progressbar(w, maximum=1.0, length=self.GW)
+        self.bar.pack(**pad)
+        self.note = ttk.Label(w, text="", justify="left", wraplength=self.GW)
+        self.note.pack(anchor="w", **pad)
+        self.graph = tk.Canvas(w, width=self.GW, height=self.GH, bg="#101418", highlightthickness=0)
+        self.graph.pack(padx=10)
+        self.graph.bind("<Button-1>", self.on_graph)
+        ttk.Label(w, text="グラフ：動画全体の明るさ（左が頭・右が終わり）。黄色の印が、候補の場所です。押すと、その位置へ移ります。",
+                  foreground=ui_color("muted")).pack(anchor="w", padx=10)
+        lrow = ttk.Frame(w); lrow.pack(fill="x", **pad)
+        self.tree = ttk.Treeview(lrow, columns=("at", "len", "size", "kind"), show="headings", height=8, selectmode="browse")
+        for c, t, wd in (("at", "場所", 250), ("len", "長さ", 80), ("size", "揺れの大きさ", 150), ("kind", "見立て", 260)):
+            self.tree.heading(c, text=t, anchor="w")
+            self.tree.column(c, width=wd, anchor="w")
+        sb = ttk.Scrollbar(lrow, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="x", expand=True)
+        sb.pack(side="left", fill="y")
+        self.tree.bind("<Double-Button-1>", lambda e: self.goto())
+        self.v_all = tk.BooleanVar(value=False)
+        ttk.Checkbutton(w, text="地が 1色でない場面の候補も出す（絵の側の演出のことが多く、ならす機能は使えません）",
+                        variable=self.v_all, command=self.fill).pack(anchor="w", padx=10)
+        row = ttk.Frame(w); row.pack(fill="x", padx=10, pady=(6, 10))
+        ttk.Button(row, text="その場所へ移動", command=self.goto).pack(side="left")
+        ttk.Button(row, text="開始点〜終了点に入れる", command=self.to_pend).pack(side="left", padx=6)
+        ttk.Button(row, text="この候補をならす…", command=self.fix).pack(side="left")
+        ttk.Button(row, text="閉じる", command=self.close).pack(side="right")
+        self.b_again = ttk.Button(row, text="調べ直す", command=self.start)
+        self.b_again.pack(side="right", padx=6)
+        if path in app.flick_scans:
+            self.show_result()
+        else:
+            self.start()
+        self.tick()
+
+    def start(self):
+        if self.job:
+            return
+        if not self.ff:
+            self.note.config(text="「通常用ffmpeg」が見つかりません。「④ エンコード」で選んでください。", foreground=ui_color("bad"))
+            return
+        self.job, self.stop = True, False
+        self.app.flick_scan_job = True
+        self.b_again.config(state="disabled")
+        self.note.config(text="調べています…（ほかの操作をしていてかまいません。閉じると中止します）", foreground="")
+        self.t0 = time.time()
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def work(self):
+        try:
+            res = flick_scan(self.ff, self.path, self.nframes,
+                             progress=lambda f: self.q.put(("prog", f)), stop=lambda: self.stop)
+            self.q.put(("done", res))
+        except InterruptedError:
+            self.q.put(("stopped",))
+        except Exception as ex:
+            self.q.put(("error", str(ex)))
+
+    def tick(self):
+        try:
+            while True:
+                m = self.q.get_nowait()
+                if m[0] == "prog":
+                    self.bar.config(value=m[1])
+                    el = time.time() - self.t0
+                    if m[1] > 0.02:
+                        self.note.config(text=f"調べています… {m[1] * 100:.0f}%（あと 約{fmt_dur(el / m[1] * (1 - m[1]))}。閉じると中止します）")
+                else:
+                    self.job = False
+                    self.app.flick_scan_job = False
+                    self.b_again.config(state="normal")
+                    if m[0] == "done":
+                        self.app.flick_scans[self.path] = m[1]
+                        self.show_result()
+                    elif m[0] == "error":
+                        self.note.config(text="できませんでした：" + m[1], foreground=ui_color("bad"))
+        except queue.Empty:
+            pass
+        try:
+            self.win.after(150, self.tick)
+        except tk.TclError:
+            pass
+
+    def show_result(self):
+        self.bar.config(value=1.0)
+        scan = self.app.flick_scans[self.path]
+        self.cands = flick_candidates(scan)
+        good = sum(1 for c in self.cands if c[4])
+        text = (f"調べ終わりました。地が 1色の場面の揺れの候補：{good} か所" if good
+                else "調べ終わりました。地が 1色の場面の揺れは、見つかりませんでした")
+        if len(self.cands) > good:
+            text += f"（ほかの場面の候補：{len(self.cands) - good} か所。下のチェックで出せます）"
+        self.note.config(text=text + "。", foreground="")
+        self.draw_graph(scan)
+        self.fill()
+
+    def shown(self):
+        return [c for c in self.cands if c[4] or self.v_all.get()]
+
+    def fill(self):
+        self.tree.delete(*self.tree.get_children())
+        for k, (s, e, n, size, flat) in enumerate(self.shown()):
+            self.tree.insert("", "end", iid=str(k), values=(
+                f"{fmt_tc(s, self.fps)} 〜 {fmt_tc(e, self.fps)}", f"{(e - s + 1) / self.fps:.1f} 秒",
+                f"最大 {size * 100:.0f}%・{n} 回",
+                "地が 1色の場面（ならせる見込み）" if flat else "絵のある場面（演出かもしれません）"))
+        kids = self.tree.get_children()
+        if kids:
+            self.tree.selection_set(kids[0])
+
+    def draw_graph(self, scan):
+        g, W, H = self.graph, self.GW, self.GH
+        g.delete("all")
+        m = scan["mean"]
+        n = len(m)
+        cols = np.minimum((np.arange(n) * W // max(n, 1)), W - 1)
+        lo = np.full(W, 255.0); hi = np.zeros(W)
+        np.minimum.at(lo, cols, m); np.maximum.at(hi, cols, m)
+        y = lambda v: H - 14 - (min(max(v, 16.0), 235.0) - 16.0) / 219.0 * (H - 20)
+        for x in range(W):
+            if hi[x] >= lo[x]:
+                g.create_line(x, y(lo[x]), x, y(hi[x]) - 1, fill="#7fb4d8")
+        for s, e, _n, _size, flat in self.cands:
+            a, b = s * 2 * W / max(n, 1), e * 2 * W / max(n, 1)
+            g.create_rectangle(a - 1, H - 10, max(b, a + 2) + 1, H - 2, fill="#ffd54a" if flat else "#8a7a3a", width=0)
+
+    def on_graph(self, event):
+        if self.nframes:
+            self.app.goto_frame(max(0, min(self.nframes - 1, int(event.x / self.GW * self.nframes))))
+
+    def picked(self):
+        sel = self.tree.selection()
+        lst = self.shown()
+        if not sel or int(sel[0]) >= len(lst):
+            messagebox.showinfo(APP_TITLE, "先に、一覧から候補を選んでください。", parent=self.win)
+            return None
+        return lst[int(sel[0])]
+
+    def ready(self):
+        """メインの画面が、まだこの動画を出しているか"""
+        if self.app.cur_path != self.path:
+            messagebox.showinfo(APP_TITLE, "メインの画面で、この動画を選び直してから押してください。", parent=self.win)
+            return False
+        return True
+
+    def goto(self):
+        c = self.picked()
+        if c and self.ready():
+            self.app.goto_frame(c[0])
+
+    def to_pend(self, quiet=False):
+        """候補の前後に約 1.5 秒ずつ足して、メインの「開始点」「終了点」に入れる（残す区間は変えない）"""
+        c = self.picked()
+        if not (c and self.ready()):
+            return False
+        s = max(0, c[0] - FSCAN_PAD)
+        e = min(max(self.nframes - 1, 0), c[1] + FSCAN_PAD)
+        self.app.pend = {"s": s, "e": e}
+        self.app.goto_frame(s)
+        if not quiet:
+            self.app.status.config(text="揺れの候補を、開始点〜終了点に入れました（前後に約 1.5 秒ずつ足してあります。"
+                                        "揺れていない所から始まって終わるように、前後を見て直してください）。")
+        return True
+
+    def fix(self):
+        if self.to_pend(quiet=True):
+            self.app.flick_from_pend()
+
+    def close(self):
+        self.stop = True
+        self.app.flick_scan_win = None
+        if self.job:
+            self.app.flick_scan_job = False
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+
 class FlickWindow:
     """「この範囲の明るさの揺れをならす」の窓（v1.52.0）。ならした動画を作って、前と後を見比べてから、使うかを決める。
     元の動画は変えない。使うと決めるまで、エンコードには何も影響しない"""
@@ -10172,6 +10464,9 @@ class App:
         self.cuts = {}             # 動画のパス → [(開始フレーム, 終了フレーム), ...]
         self.flicks = {}           # 動画のパス → 明るさの揺れをならす区間 [(開始, 終了)]（v1.52.0）
         self.flick_win = None
+        self.flick_scans = {}      # 動画のパス → 「動画全体から、明るさの揺れを探す」の結果（起動している間だけ覚える。v1.53.0）
+        self.flick_scan_win = None
+        self.flick_scan_job = False
         self.covers = {}           # 動画のパス → mp4 に付けるサムネの画像（無ければ付けない）
         self.fsets = {}            # 動画のパス → その動画の設定（FILE_KEYS の分）
         self.marks = {}            # 動画のパス → チェックする場面（フレーム番号のリスト）
@@ -11067,6 +11362,8 @@ class App:
         frow = ttk.Frame(f); frow.pack(fill="x", padx=8, pady=(0, 2))
         self.b_flick_pend = ttk.Button(frow, text="開始点〜終了点の、明るさの揺れをならす…", command=self.flick_from_pend)
         self.b_flick_pend.pack(side="left")
+        self.b_flick_scan = ttk.Button(frow, text="動画全体から探す…", command=self.open_flick_scan)
+        self.b_flick_scan.pack(side="left", padx=6)
 
         # 削除ボタンは、画面が低くても隠れないよう、リストの上に置く
         row2 = ttk.Frame(f); row2.pack(fill="x", padx=8, pady=(2, 0))
@@ -11107,7 +11404,7 @@ class App:
                   foreground=ui_color("muted"), justify="left").pack(anchor="w", padx=8, pady=(2, 8))
 
         if not HAS_PREVIEW:
-            for b in (self.b_s, self.b_e, self.b_add, self.b_flick_pend):
+            for b in (self.b_s, self.b_e, self.b_add, self.b_flick_pend, self.b_flick_scan):
                 b.config(state="disabled")
         self.update_pos_labels()
 
@@ -11538,6 +11835,21 @@ class App:
             return False
         self.flick_win = FlickWindow(self, self.cur_path, s, e, drop_on_cancel=drop_on_cancel)
         return True
+
+    def open_flick_scan(self):
+        """動画全体を読んで、明るさの揺れの候補を探す窓（見るだけ。v1.53.0）"""
+        if not HAS_PREVIEW:
+            messagebox.showinfo(APP_TITLE, "この機能には、Pillow と numpy が要ります。")
+            return
+        if self.flick_scan_win:
+            if self.flick_scan_win.path == self.cur_path:
+                self.flick_scan_win.win.lift()
+                return
+            self.flick_scan_win.close()
+        if not (self.cur_path and self.cur_info()):
+            messagebox.showinfo(APP_TITLE, "先に、動画を選んでください。")
+            return
+        self.flick_scan_win = FlickScanWindow(self, self.cur_path)
 
     def flick_changed(self, text=""):
         self.refresh_cut_list()
@@ -12839,7 +13151,7 @@ class App:
         rec, asst = self.recorder, self.assistant
         want = bool(self.running or self._covering
                     or (rec is not None and (rec.job or getattr(rec, "importing", False) or getattr(rec, "streak_job", None)))
-                    or (asst is not None and asst.scan_job))
+                    or (asst is not None and asst.scan_job) or self.flick_scan_job)
         if want != self._awake:
             self._awake = want
             keep_awake(want)
