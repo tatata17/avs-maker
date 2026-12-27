@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.53.0"
+APP_VERSION = "1.54.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3416,15 +3416,91 @@ def levels_params(o):
     return c.get("levels", (16.0, 1.0, 235.0, 16.0, 235.0))
 
 
-def analyze_scene(raw, o):
-    """1場面の判定。白飛び・黒潰れの割合（%）、補正後の一番暗い所、元の暗い所・明るい所"""
+def yuv_area(yuv):
+    """スコープと同じ取り出し方の 1コマ (Y, U, V) から、判定する範囲だけを切り出す"""
+    Y, U, V = yuv
+    y0, y1, x0, x1 = judge_area(*Y.shape)
+    return Y[y0:y1, x0:x1], U[y0:y1, x0:x1], V[y0:y1, x0:x1]
+
+
+def yuv_to_rgb(Y, U, V):
+    """映像の値（Y は 16〜235 が基準、U・V は中心 0）を、切り捨てずに RGB（0〜255 が基準）に直す（BT.601）"""
+    Yf = (Y - 16) * (255 / 219)
+    R = Yf + 1.402 * (255 / 224) * V
+    B = Yf + 1.772 * (255 / 224) * U
+    G = (Yf - 0.299 * R - 0.114 * B) / 0.587
+    return np.stack([R, G, B], axis=-1)
+
+
+def gamut_out_pct(yuv, c, new_only=True):
+    """色の範囲を出る所の割合（%）。動画に入っている値のまま、avs と同じ順番（Levels → Tweak → 色かぶり補正）で計算して、
+    RGB に直したときに赤・緑・青のどれかが 0〜255 をはみ出す画素を数える。決まりは color_clip_mask と同じ：
+    白飛び・黒潰れの所と、暗い所の下限は数えない。new_only なら、元の絵でその色がもう上限・下限いっぱいの所も数えない"""
+    src = yuv_to_rgb(*yuv)
+    Y, U, V = apply_yuv(*yuv, c)
+    pre = yuv_to_rgb(Y, U, V)
+    over = pre > 255 + COLOR_CLIP_TOL
+    if "cast" in c:
+        over = over | (np.clip(pre, 0, 255) * np.array(c["cast"], dtype=np.float32) > 255 + COLOR_CLIP_TOL)
+    under = pre < -COLOR_CLIP_TOL
+    if new_only:
+        over, under = over & (src < 254), under & (src > 1)
+    bad = (over.any(axis=-1) & (Y < 234)) | (under.any(axis=-1) & (Y > COLOR_CLIP_DARK))
+    return float(bad.mean() * 100)
+
+
+def color_only(o, sat=None):
+    """parse_color の結果。sat を渡すと、その彩度（色相は今のまま）にしたときのもの"""
+    return parse_color(o if sat is None else dict(o, tweak=True, sat=f"{sat:.3f}"))
+
+
+def suggest_sat_yuv(yuvs, o, margin=0.3):
+    """suggest_sat と同じ考え方を、動画に入っている値のまま（スコープと同じ測り方）で行う。
+    彩度 1.0 のときの「色の範囲を出る所」から margin（%）以内に収まる、いちばん大きい彩度（今の値より上げない。1.0 が下限）"""
+    try:
+        cur = float(o.get("sat", 1))
+    except (TypeError, ValueError):
+        return None
+    if not yuvs or cur <= 1.0:
+        return None
+    out = lambda y, sat: gamut_out_pct(y, color_only(o, sat))
+    limits = [max(out(y, 1.0) + margin, COLOR_CLIP_WARN * 0.5) for y in yuvs]
+    ok = lambda sat: all(out(y, sat) <= lim for y, lim in zip(yuvs, limits))
+    lo, hi = 1.0, cur
+    for _ in range(7):
+        mid = (lo + hi) / 2
+        if ok(mid):
+            lo = mid
+        else:
+            hi = mid
+    return math.floor(lo * 20 + 1e-6) / 20
+
+
+def analyze_scene(raw, o, yuv=None):
+    """1場面の判定。白飛び・黒潰れの割合（%）、補正後の一番暗い所、元の暗い所・明るい所。
+    yuv（スコープと同じ取り出し方の 1コマ）があれば、明るさは動画に入っている値のままで測る（16 未満・235 超えも見える）。
+    無ければ、今までどおり画面用の絵（RGB）から測る"""
     a = np.asarray(raw)
     y0, y1, x0, x1 = judge_area(*a.shape[:2])
-    yv = video_luma(a[y0:y1, x0:x1])
+    extra = {}
+    if yuv is not None:
+        area = yuv_area(yuv)
+        yv = area[0]
+        c = parse_color(o)
+        mag0 = np.hypot(area[1], area[2])
+        _, U1, V1 = scope_after(*area, c) if c else area
+        mag1 = np.hypot(U1, V1)
+        extra = {"raw": True, "over": float((yv > 235.5).mean() * 100), "under": float((yv < 15.5).mean() * 100),
+                 "sat0": float(mag0.mean()), "sat1": float(mag1.mean()), "satmax": float(np.percentile(mag1, 99.5)),
+                 "gout": gamut_out_pct(area, c), "gout_src": gamut_out_pct(area, {}, new_only=False),
+                 "gout_base": gamut_out_pct(area, parse_color(dict(o, tweak=False, cast=False)))}
+    else:
+        yv = video_luma(a[y0:y1, x0:x1])
     il, g, ih, ol, oh = levels_params(o)
     t = np.clip((yv - il) / max(ih - il, 1e-6), 0, 1) ** (1.0 / g)
     out_disp = (ol + t * (oh - ol) - 16.0) * (255.0 / 219.0)
     return {
+        **extra,
         "white": float((yv >= ih - 0.5).mean() * 100),
         "black": float((yv <= il + 0.5).mean() * 100),
         "darkest": float(np.percentile(out_disp, 0.5)),
@@ -3440,8 +3516,10 @@ def recommend_levels(stats, flags):
     stats: {フレーム: analyze_scene の結果} / flags: {フレーム: {"b": 黒は演出, "w": 白は演出}}"""
     lows = {n: s["src_lo"] for n, s in stats.items() if not flags.get(n, {}).get("b")}
     highs = {n: s["src_hi"] for n, s in stats.items() if not flags.get(n, {}).get("w")}
+    # 動画の値のままで測った場面だけなら、235 を超える白も見えているので、「入力 白」は 235 より上も出す
+    top = 255 if stats and all(s.get("raw") for s in stats.values()) else 235
     lo = int(min(max(math.floor(min(lows.values())) - 1, 16), 80)) if lows else 16
-    hi = int(max(min(math.ceil(max(highs.values())) + 1, 235), lo + 40)) if highs else 235
+    hi = int(max(min(math.ceil(max(highs.values())) + 1, top), lo + 40)) if highs else 235
     lo_by = min(lows, key=lows.get) if lows else None     # 黒の値を決めた場面
     hi_by = max(highs, key=highs.get) if highs else None  # 白の値を決めた場面
     return lo, hi, len(lows), len(highs), lo_by, hi_by
@@ -3647,6 +3725,9 @@ SCAN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "avs_maker_s
 SCAN_KEEP = 40                   # 残しておく記録の数（古いものから消す）
 SCAN_FORMAT = 1
 (F_LO, F_HI, F_MEAN, F_STD, F_U, F_V, F_SAT, F_SATM, F_WFRAC, F_WT, F_WM, F_ROUGH) = range(12)
+# v1.54.0 から足した 4つ（動画に入っている値のままの明るさ。前に調べた記録には無い）：暗い所・明るい所・235 超えの割合・16 未満の割合
+(F_RLO, F_RHI, F_ROVER, F_RUNDER) = range(12, 16)
+SCAN_COLS = 16
 SCAN_SPAN_MIN = 40.0             # 暗い所と明るい所の差がこれより小さいコマは使わない（真っ黒・単色・ブルーバックなど）
 SCAN_FADE = 4.0                  # 前後 0.5 秒で、全体の明るさがこれより変わるコマは使わない（フェード・場面の変わり目・点滅）
 SCAN_ROUGH = 0.7                 # 隣どうしの画素の差が大きすぎるコマは使わない（砂嵐など。ふつうの絵は 0.1〜0.4）
@@ -3691,6 +3772,50 @@ def scan_features(buf):
     return out
 
 
+def scan_features_yuv(buf):
+    """小さくしたコマ（n, 3, 高さ, 幅 の uint8。Y・U・V は動画に入っている値のまま）から、コマごとの特徴（n, 16）を出す。
+    前からの 12 個は、今までと同じ計算（画面用の RGB に直してから）。あとの 4 個は、Y をそのまま測ったもの"""
+    a = buf.astype(np.float32)
+    Y, U, V = a[:, 0], a[:, 1] - 128.0, a[:, 2] - 128.0
+    Yf = (Y - 16.0) * (255.0 / 219.0)
+    R = Yf + 1.402 * (255.0 / 224.0) * V
+    B = Yf + 1.772 * (255.0 / 224.0) * U
+    G = (Yf - 0.299 * R - 0.114 * B) / 0.587
+    rgb = np.clip(np.rint(np.stack([R, G, B], axis=-1)), 0, 255).astype(np.uint8)
+    out = np.zeros((len(buf), SCAN_COLS), dtype=np.float32)
+    out[:, :12] = scan_features(rgb)
+    y0, y1, x0, x1 = judge_area(SCAN_H, SCAN_W)
+    flat = Y[:, y0:y1, x0:x1].reshape(len(buf), -1)
+    out[:, F_RLO] = np.percentile(flat, 0.5, axis=1)
+    out[:, F_RHI] = np.percentile(flat, 99.9, axis=1)
+    out[:, F_ROVER] = (flat > 235.5).mean(axis=1)
+    out[:, F_RUNDER] = (flat < 15.5).mean(axis=1)
+    return out
+
+
+SCAN_LV_LO, SCAN_LV_HI = 1.0, 99.5     # 動画全体からの「入力 黒」「入力 白」：暗いほうから 1%・明るいほうから 0.5% のコマで決める
+
+
+def scan_levels(scan):
+    """動画全体を調べた記録から、「入力 黒」「入力 白」の目安を出す。記録が古くて、動画の値のままの明るさが入っていなければ None。
+    場面の候補と同じコマだけを使う（真っ黒・単色、砂嵐、前後 0.5 秒で明るさが変わるコマ ＝ フェード・点滅・テープの乱れ、は外す）。
+    1コマだけの傷で決まらないように、前後 1コマとの中央値を使い、端のごく少ないコマは見ない"""
+    feats = scan.get("feats")
+    if feats is None or feats.ndim != 2 or feats.shape[1] < SCAN_COLS:
+        return None
+    keep, _ = scan_valid(scan["frames"], feats, float(scan.get("fps") or 29.97))
+    if int(keep.sum()) < 30:
+        return None
+    rlo, rhi = _median3(feats[:, F_RLO])[keep], _median3(feats[:, F_RHI])[keep]
+    dark, bright = float(np.percentile(rlo, SCAN_LV_LO)), float(np.percentile(rhi, SCAN_LV_HI))
+    lo = int(min(max(math.floor(dark) - 1, 16), 80))
+    hi = int(max(min(math.ceil(bright) + 1, 255), lo + 40))
+    return {"lo": lo, "hi": hi, "dark": dark, "bright": bright, "n": int(keep.sum()),
+            "all": int(len(feats)), "min": float(rlo.min()), "max": float(rhi.max()),
+            "above": int((rhi > hi).sum()), "below": int((rlo < lo).sum()),
+            "over": float((feats[keep, F_ROVER] > 0.001).mean() * 100), "under": float((feats[keep, F_RUNDER] > 0.001).mean() * 100)}
+
+
 def scan_ranges(cuts, nframes):
     """調べる範囲 [(開始, 終了), …]（両端を含む）。「残す区間」があればその中だけ、なければ動画全体"""
     last = max(int(nframes) - 1, 0)
@@ -3708,7 +3833,7 @@ def scan_video(ffmpeg, path, fps, ranges, on_progress, stop, holder):
     """動画（の ranges の中）を全コマ読んで、(フレーム番号の配列, 特徴の配列) を返す。
     stop（threading.Event）が立ったら ffmpeg を止めて ScanCancelled。holder["proc"] に、動いている ffmpeg を入れる"""
     total = ranges_frames(ranges)
-    size = SCAN_W * SCAN_H * 3
+    size = SCAN_W * SCAN_H * 3              # yuv444p：Y・U・V の 3面
     batch = 48
     frames, feats, done = [], [], 0
     for s, e in ranges:
@@ -3717,8 +3842,8 @@ def scan_video(ffmpeg, path, fps, ranges, on_progress, stop, holder):
         if s > 0:
             cmd += ["-ss", f"{max(0.0, (s - 0.3) / fps):.4f}"]
         cmd += ["-i", path, "-frames:v", str(want), "-an", "-sn",
-                "-vf", f"scale={SCAN_W}:{SCAN_H}:flags=neighbor",
-                "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+                "-vf", f"scale={SCAN_W}:{SCAN_H}:flags=neighbor:in_range=tv:out_range=tv,format=yuv444p",
+                "-f", "rawvideo", "-"]              # 動画に入っている値のまま（スコープと同じ。RGB には、こちらで直す）
         with tempfile.TemporaryFile() as errf:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, stdin=subprocess.DEVNULL,
                                     creationflags=NOCONSOLE)
@@ -3735,8 +3860,8 @@ def scan_video(ffmpeg, path, fps, ranges, on_progress, stop, holder):
                     k = len(data) // size
                     rest = data[k * size:]
                     if k:
-                        buf = np.frombuffer(data, dtype=np.uint8, count=k * size).reshape(k, SCAN_H, SCAN_W, 3)
-                        feats.append(scan_features(buf))
+                        buf = np.frombuffer(data, dtype=np.uint8, count=k * size).reshape(k, 3, SCAN_H, SCAN_W)
+                        feats.append(scan_features_yuv(buf))
                         frames.append(np.arange(s + got, s + got + k, dtype=np.int32))
                         got += k
                         done += k
@@ -3912,7 +4037,7 @@ def load_scan(path, sig):
             return None
         with np.load(base + ".npz") as d:
             frames, feats = d["frames"].astype(np.int32), d["feats"].astype(np.float32)
-        if frames.ndim != 1 or feats.shape != (len(frames), 12) or not len(frames):
+        if frames.ndim != 1 or feats.ndim != 2 or feats.shape[0] != len(frames) or feats.shape[1] not in (12, SCAN_COLS) or not len(frames):
             return None
         return {
             "format": SCAN_FORMAT, "base": base, "name": str(meta.get("name", "")),
@@ -8723,6 +8848,10 @@ class AssistWindow:
         self.win.minsize(900, 600)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.raws = {}            # フレーム → 1コマ
+        self.yuvs = {}            # フレーム → 動画に入っている値のままの 1コマ（Y, U, V。スコープと同じ取り出し方）
+        self.scope_key = None     # 今出しているスコープの絵が、どの場面・どの設定のものか
+        self.scope_img = None
+        self.rec_all = None       # 動画全体からの「入力 黒」「入力 白」
         self.stats = {}           # フレーム → 判定
         self.cur = None           # 表示中の場面（フレーム番号）
         self.key = None           # 読み込んだ条件（動画・インターレース解除など）
@@ -8838,6 +8967,18 @@ class AssistWindow:
         self.summary_box = ttk.Frame(f1)        # まとめ（1行ずつ色を変えられるように、行ごとのラベルにする）
         self.summary_box.pack(fill="x", padx=6, pady=(0, 6))
 
+        f7 = ttk.LabelFrame(side, text="スコープ（選んだ場面。左＝補正前／右＝補正後）")
+        f7.pack(fill="x", pady=(0, 6))
+        self.scope_blank = ImageTk.PhotoImage(Image.new("RGB", (SCOPE_PW * 2 + 10, SCOPE_WH + 8 + SCOPE_VS), "#181818"))
+        self.scope_on = tk.BooleanVar(value=True)       # 保存しない（窓を開くたびに、出す）
+        self.scope_check = ttk.Checkbutton(f7, text="スコープを出す（外すと、下の欄が上に詰まります）", variable=self.scope_on,
+                                           command=self.toggle_scope)
+        self.scope_check.pack(anchor="w", padx=6, pady=(4, 0))
+        self.scope_label = tk.Label(f7, bg="#181818", image=self.scope_blank, bd=0)
+        self.scope_label.pack(padx=6, pady=(4, 2))
+        self.scope_text = ttk.Label(f7, text="", wraplength=430, justify="left", foreground=ui_color("muted"))
+        self.scope_text.pack(anchor="w", padx=6, pady=(0, 6))
+
         f6 = ttk.LabelFrame(side, text="動画全体を調べる（場面を自動で選ぶ）")
         f6.pack(fill="x", pady=(0, 6))
         self.scan_label = ttk.Label(f6, text="", wraplength=430, justify="left")
@@ -8859,6 +9000,10 @@ class AssistWindow:
         self.rec_label.pack(anchor="w", padx=6, pady=(6, 2))
         self.b_rec = ttk.Button(f2, text="この値を使う", command=self.apply_rec, state="disabled")
         self.b_rec.pack(anchor="w", padx=6, pady=(0, 6))
+        self.rec_all_label = ttk.Label(f2, text="", wraplength=430, justify="left")
+        self.rec_all_label.pack(anchor="w", padx=6, pady=(2, 2))
+        self.b_rec_all = ttk.Button(f2, text="動画全体からの値を使う", command=self.apply_rec_all, state="disabled")
+        self.b_rec_all.pack(anchor="w", padx=6, pady=(0, 6))
 
         f4 = ttk.LabelFrame(side, text="色の濃さ（色相・彩度・色かぶり）")
         f4.pack(fill="x", pady=(0, 6))
@@ -8909,6 +9054,12 @@ class AssistWindow:
                         "「黒は演出」「白は演出」の欄を押すと ☑ になり、その場面のその判定を、おすすめ値の計算から外します\n"
                         "（夜の場面の真っ黒な空、光っている物など、潰れていて正しい場面に使います）。"),
             (self.b_rec, "おすすめの値を、メイン画面の「明るさ補正」に入れます（選んでいる動画に反映）。"),
+            (self.b_rec_all, "「動画全体を調べる」の記録から出した値を、メイン画面の「明るさ補正」に入れます（選んでいる動画に反映）。\n"
+                             "覚えた場面に入っていない所の、いちばん暗い所・明るい所も見た値です（目安）。\n"
+                             "ボタンを押したときだけ入ります。"),
+            (self.scope_label, "選んでいる場面の、波形（上。明るさ）とベクトルスコープ（下。色）です。メイン画面の「スコープ」と同じものです。\n"
+                               "動画に入っている値のまま測るので、16 未満・235 超えの所も見えます。\n"
+                               "この窓の判定（白飛び・黒潰れ・おすすめの明るさ）も、同じ値から出しています。"),
             (self.b_real, "今の設定どおりの avs を、表示している場面のまわりだけ実際に AviSynth で動かして、1コマ取り出します。\n"
                           "プレビュー（このソフトの計算）と実際の結果を見比べて、明るさ・色の濃さ・色相がどのくらい違うかを数字で出します。\n"
                           "インターレース解除・リサイズ・色空間変換・CCD も、実際のとおりに掛かります。\n"
@@ -8929,7 +9080,8 @@ class AssistWindow:
                                "明るすぎる所（白飛び）・暗すぎる所・色が濃い所・模様や輪郭にかかった所は、計算に使いません。\n"
                                "アニメでは、白い物にわざと色が付けてあることがあります（夕方の場面など）。提案は目安です。"),
             (self.b_sat, "彩度による色の張り付きがほぼ出ない、いちばん大きい彩度（目安）を、メイン画面の「色相・彩度の補正」に入れます。\n"
-                         "覚えた場面のプレビュー用の画像から計算した目安です。最後は見た目で決めてください。"),
+                         "覚えた場面の、プレビュー用の画像と、動画に入っている値のままの 1コマ（スコープと同じ）の両方から計算して、\n"
+                         "小さいほうを出します。目安です。最後は見た目で決めてください。"),
             (self.b_notweak, "「色相・彩度の補正」と「色かぶり補正」のチェックを外して、値を 0（彩度は 1.0）に戻します（選んでいる動画に反映）。"),
         ):
             ToolTip(wdg, tip)
@@ -8981,12 +9133,14 @@ class AssistWindow:
         if reload:
             self.key = self.load_key()
             self.raws, self.stats = {}, {}
+            self.yuvs, self.scope_key = {}, None
             self.real, self.real_note = {}, ""
             self.loading = set()
         frames = self.frames()
         for n in list(self.raws):
             if n not in frames:
                 self.raws.pop(n, None)
+                self.yuvs.pop(n, None)
                 self.stats.pop(n, None)
         if self.cur not in frames:
             self.cur = frames[0] if frames else None
@@ -9255,6 +9409,7 @@ class AssistWindow:
                 else:
                     self.scan_note = f"調べられませんでした：{data}"
                 self.update_scan_ui()
+                self.update_rec_all()
         except queue.Empty:
             pass
 
@@ -9301,25 +9456,36 @@ class AssistWindow:
         _, deint, field, ffmpeg = self.key or (None, None, None, None)
         need = []
         for n in self.frames():
-            if n in self.raws or n in self.loading:
+            if n in self.loading:
                 continue
-            cached = self.app.frame_cache.get((path, n, deint, field, ffmpeg))
-            if cached is not None:
-                self.raws[n] = cached
-            else:
-                need.append(n)
+            if n not in self.raws:
+                cached = self.app.frame_cache.get((path, n, deint, field, ffmpeg))
+                if cached is not None:
+                    self.raws[n] = cached
+            if n not in self.yuvs:
+                cached = self.app.scope_cache.get((path, n, ffmpeg))
+                if cached is not None:
+                    self.yuvs[n] = cached
+            if n not in self.raws or n not in self.yuvs:
+                need.append((n, n not in self.raws, n not in self.yuvs))
         if not need or not ffmpeg or not path:
             return
-        self.loading.update(need)
+        self.loading.update(n for n, _, _ in need)
         key = self.key
 
         def work():
-            for n in need:
+            for n, want_img, want_yuv in need:
+                t = max(0.0, (n - 0.3) / info["fps"]) if info else 0.0
+                yuv = None
+                if want_yuv:                 # 取れなくても止めない（そのときは、今までどおり画面用の絵から測る）
+                    try:
+                        yuv = grab_yuv(ffmpeg, path, t)
+                    except Exception:
+                        yuv = False
                 try:
-                    t = max(0.0, (n - 0.3) / info["fps"]) if info else 0.0
-                    self.q.put((key, n, grab_frame(ffmpeg, path, t, deint, field), None))
+                    self.q.put((key, n, grab_frame(ffmpeg, path, t, deint, field) if want_img else None, None, yuv))
                 except Exception as e:
-                    self.q.put((key, n, None, e))
+                    self.q.put((key, n, None, e, yuv))
         threading.Thread(target=work, daemon=True).start()
 
     def poll(self):
@@ -9331,10 +9497,18 @@ class AssistWindow:
         changed = False
         try:
             while True:
-                key, n, img, err = self.q.get_nowait()
+                key, n, img, err, yuv = self.q.get_nowait()
                 if key != self.key:
                     continue
                 self.loading.discard(n)
+                if yuv is not None:
+                    self.yuvs[n] = yuv           # False ＝ 取り出せなかった（もう試さない）
+                    if yuv is not False:
+                        cache = self.app.scope_cache
+                        cache[(key[0], n, key[3])] = yuv
+                        while len(cache) > 24:
+                            cache.pop(next(iter(cache)))
+                    changed = True
                 if img is not None:
                     self.raws[n] = img
                     self.app.cache_frame((key[0], n, key[1], key[2], key[3]), img)
@@ -9359,9 +9533,11 @@ class AssistWindow:
         except ValueError as e:
             self.set_summary([(f"設定にまちがいがあります：{e}", True)])
             return
-        self.stats = {n: analyze_scene(img, o) for n, img in self.raws.items() if n in self.frames()}
+        self.stats = {n: analyze_scene(img, o, self.yuvs.get(n) or None) for n, img in self.raws.items() if n in self.frames()}
         self.update_tree()
         self.update_recommend(o)
+        self.update_rec_all(o)
+        self.update_scope(o)
         self.update_color(o)
         self.update_skin(o)
         self.update_white(o)
@@ -9429,6 +9605,15 @@ class AssistWindow:
             lines.append(("黒の浮き：問題なし", False))
         lines.append((f"色の張り付き：{'多めかもしれない場面が ' + str(nc) + ' つ（下の「色の濃さ」を見てください）' if nc else '問題なし'}",
                       bool(nc)))
+        raws = [s for s in self.stats.values() if s.get("raw")]
+        if raws and len(raws) == len(self.stats):
+            no = sum(1 for s in raws if s["over"] >= 0.1)
+            nu = sum(1 for s in raws if s["under"] >= 0.1)
+            lines.append(("測り方：動画に入っている値のまま（スコープと同じ）。"
+                          + (f"235 を超える明るい所がある場面 {no} つ（いちばん明るい所 {max(s['src_hi'] for s in raws):.0f}）。" if no else "235 を超える所はありません。")
+                          + (f"16 未満の所がある場面 {nu} つ。" if nu else ""), False))
+        elif self.stats:
+            lines.append(("測り方：画面用の絵から（動画の値のままの 1コマを取り出せなかった場面があります。16 未満・235 超えは見えていません）。", False))
         self.set_summary(lines)
 
     def update_recommend(self, o):
@@ -9452,8 +9637,98 @@ class AssistWindow:
             text += "\n※演出のチェックで、計算に使える場面がなくなっています。"
         if len(self.stats) < 3:
             text += "\n※場面が少ないと当てにならないので、明るい場面と暗い場面を足してください。"
+        if hi > 235:
+            text += ("\n※235 を超える明るい所が入っている場面があるので、「入力 白」が 235 より上になっています"
+                     "（その明るい所の濃淡を、白飛びさせずに残す値です）。")
         self.rec_label.config(text=nb(text))
         self.b_rec.config(state="normal")
+
+    def update_rec_all(self, o=None):
+        """動画全体を調べた記録からの「入力 黒」「入力 白」（表示だけ。ボタンを押したときだけ入れる）"""
+        path = self.path()
+        scan = self.app.get_scan(path) if path else None
+        self.rec_all = None
+        try:
+            if not scan:
+                self.rec_all_label.config(foreground=ui_color("muted"), text=nb(
+                    "動画全体から：上の「動画全体を調べる」を押すと、動画全体のいちばん暗い所・明るい所からの値も、ここに出ます。"))
+                self.b_rec_all.config(state="disabled")
+                return
+            lv = scan_levels(scan)
+            if not lv:
+                self.rec_all_label.config(foreground=ui_color("muted"), text=nb(
+                    "動画全体から：前に調べた記録には、動画の値のままの明るさが入っていません。"
+                    "「もう一度調べる」を押すと、ここに値が出ます。" if scan["feats"].shape[1] < SCAN_COLS else
+                    "動画全体から：値を出せるコマが足りません。"))
+                self.b_rec_all.config(state="disabled")
+                return
+            self.rec_all = (lv["lo"], lv["hi"])
+            part = "「残す区間」の中" if len(scan["ranges"]) != 1 or scan["ranges"][0][0] > 0 or scan["ranges"][0][1] < scan["nframes"] - 1 else "動画全体"
+            text = (f"動画全体から：入力 黒 {lv['lo']}・入力 白 {lv['hi']}\n"
+                    f"調べた {lv['all']:,} コマ（{part}）から、真っ黒・単色、乱れ、明るさが変わる途中のコマを外した {lv['n']:,} コマで見ています。"
+                    f"暗いほうから {SCAN_LV_LO:g}% のコマの暗い所 {lv['dark']:.0f}・"
+                    f"明るいほうから {100 - SCAN_LV_HI:g}% のコマの明るい所 {lv['bright']:.0f} で決めています"
+                    f"（いちばん暗い所 {lv['min']:.0f}・いちばん明るい所 {lv['max']:.0f}）。")
+            if lv["above"]:
+                text += f"\nこの「入力 白」より明るい所があるコマ：{lv['above']:,} コマ（光・フラッシュなど。そこは白飛びします）。"
+            text += f"\n235 を超える所があるコマ {lv['over']:.1f}%・16 未満の所があるコマ {lv['under']:.1f}%。"
+            if self.rec and self.rec != self.rec_all:
+                text += ("\n※上の値（覚えた場面から）と違うときは、覚えた場面に入っていない明るい所・暗い所があるか、演出の ☑ で外した場面があります。"
+                         "テープの頭や終わりの乱れが入っていると、その明るさで決まることもあります（「残す区間」で外してから調べ直すと入りません）。目安です。")
+            self.rec_all_label.config(foreground="", text=nb(text))
+            self.b_rec_all.config(state="normal")
+        except tk.TclError:
+            pass
+
+    def apply_rec_all(self):
+        if not self.rec_all:
+            return
+        lo, hi = self.rec_all
+        v = self.app.vars
+        v["levels"].set(True)
+        v["in_low"].set(str(lo))
+        v["in_high"].set(str(hi))
+        self.app.status.config(text=f"明るさ補正を 入力 黒 {lo}・入力 白 {hi}（動画全体から）にしました")
+
+    def toggle_scope(self):
+        if self.scope_on.get():
+            self.scope_label.pack(padx=6, pady=(4, 2))
+            self.scope_text.pack(anchor="w", padx=6, pady=(0, 6))
+            self.scope_key = None
+            self.update_scope()
+        else:
+            self.scope_label.pack_forget()
+            self.scope_text.pack_forget()
+
+    def update_scope(self, o=None):
+        """選んでいる場面のスコープ（メイン画面の「スコープ」と同じ絵）。同じ場面・同じ設定なら描き直さない"""
+        if not self.scope_on.get():
+            return
+        n = self.cur
+        yuv = self.yuvs.get(n) if n is not None else None
+        try:
+            if not yuv:
+                self.scope_key = None
+                self.scope_label.config(image=self.scope_blank)
+                self.scope_text.config(text="（場面を読み込むと表示されます）" if yuv is None else "この場面は、スコープ用の 1コマを取り出せませんでした。")
+                return
+            try:
+                c = parse_color(o if o is not None else self.options())
+            except ValueError:
+                c = {}
+            key = (n, repr(sorted(c.items())))
+            if key == self.scope_key:
+                return
+            after = scope_after(*yuv, c) if c else yuv
+            self.scope_img = ImageTk.PhotoImage(scope_image(yuv, after))
+            self.scope_label.config(image=self.scope_img)
+            a, b = scope_stats(*yuv), scope_stats(*after)
+            line = lambda name, s_: (f"{name}  黒 {s_['lo']:5.1f} ／ 白 {s_['hi']:5.1f} ／ 16 未満 {s_['under']:4.1f}% ／ "
+                                     f"235 超え {s_['over']:4.1f}% ／ 色の濃さ {s_['sat']:4.1f}")
+            self.scope_text.config(text=line("補正前", a) + "\n" + line("補正後", b))
+            self.scope_key = key
+        except tk.TclError:
+            pass
 
     def update_color(self, o):
         """色の濃さ：引き継いだ値の注意と、色の張り付きの判定（覚えた場面の映像を実際に計算して判断する）"""
@@ -9527,6 +9802,28 @@ class AssistWindow:
         if bad:
             lines.append("※プレビュー用の画像から計算した目安です（実際の結果とは少し違うことがあります）。"
                          "元の絵で、すでに上限いっぱいの色は数えていません。")
+        # スコープと同じ測り方（動画に入っている値のまま）でも見る：色の濃さと、色の範囲（RGB の 0〜255）を出る所
+        ys = {n: s_ for n, s_ in self.stats.items() if s_.get("raw")}
+        if ys and len(ys) == len(self.stats):
+            deep = max(ys, key=lambda n: ys[n]["satmax"])
+            wy = max(ys, key=lambda n: ys[n]["gout"] - ys[n]["gout_base"])
+            y_now, y_base = ys[wy]["gout"], ys[wy]["gout_base"]
+            most = max(s_["gout"] for s_ in ys.values())
+            lines.append(f"動画の値のまま測ると（スコープと同じ）：色の濃さの平均 {np.mean([s_['sat0'] for s_ in ys.values()]):.1f} → "
+                         f"{np.mean([s_['sat1'] for s_ in ys.values()]):.1f}（補正前 → 補正後）、いちばん濃い場面は {tc(deep)}（濃い所で {ys[deep]['satmax']:.0f}）。"
+                         f"補正で色の範囲（赤・緑・青の 0〜255）を出る所は、多い場面で {most:.1f}%"
+                         f"（元の絵でもう出ている所は、多い場面で {max(s_['gout_src'] for s_ in ys.values()):.1f}%）。")
+            y_grown = sat > 1.0 and y_now - y_base >= 0.5 and y_now >= COLOR_CLIP_WARN
+            if y_grown:
+                rec2 = suggest_sat_yuv([yuv_area(self.yuvs[n]) for n in ys], o)
+                if rec2 is not None and rec2 < sat - 0.001 and (self.sat_rec is None or rec2 < self.sat_rec - 0.001):
+                    self.cc_grown = True
+                    self.sat_rec = rec2
+                    self.b_sat.config(state="normal", text=f"彩度を {fmt_sat(rec2)} にする")
+                    lines.append(f"色の補正で、色の範囲を出る所が増えています（{tc(wy)} の場面：補正なしなら {y_base:.1f}% → 今 {y_now:.1f}%）。"
+                                 + (f"目安：彩度を {fmt_sat(rec2)} くらいまで下げると、彩度による分はほぼ出ない見込みです。" if rec2 > 1.0 else
+                                    "目安：彩度は 1.0（そのまま）にすると、彩度による分は出ません。"))
+                    bad = True
         self.color_label.config(foreground=ui_color("bad") if bad else "", text=nb("\n".join(lines)))
 
     def apply_sat(self):
@@ -9606,6 +9903,7 @@ class AssistWindow:
             if n != self.cur:
                 self.cur = n
                 self.schedule_render()
+                self.update_scope()
 
     def on_tree_click(self, event):
         if self.tree.identify_region(event.x, event.y) != "cell":
