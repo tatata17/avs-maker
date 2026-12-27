@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.51.0"
+APP_VERSION = "1.51.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -10750,6 +10750,11 @@ class App:
             self.whites[path] = self.recall_whites(path)
             if self.recall_cover(path):
                 self.covers[path] = self.recall_cover(path)
+            if not cuts and self.recall_other(path):    # 同じ名前で録り直した動画（v1.51.1）：前の区間は使わないので、
+                ec = end_cut_from_record(path)          # はじめて読む録画と同じに、記録の「終わりの候補」から区間を入れる
+                if ec:
+                    self.cuts[path] = [ec[0]]
+                    self._end_cuts.append((os.path.basename(path), ec[1]))
         else:
             s = dict(base)
             if tweak_active(s) or cast_active(s):   # 色の補正は引き継いだだけ、という印（自分で変えると消える）
@@ -10958,6 +10963,12 @@ class App:
             return [[int(a), float(b), float(c)] for a, b, c in ent.get("whites") or []]
         except (ValueError, TypeError):
             return []
+
+    def recall_other(self, path):
+        """記録にあるのは、同じ名前の別の中身（大きさが違う = 録り直した）の動画か"""
+        ent = self.record.get("files", {}).get(os.path.basename(path).lower())
+        sig = self._file_sig(path)
+        return bool(ent and sig and ent.get("size") != sig[0])
 
     def recall(self, path):
         """記録から、この動画の設定とカット区間を探す。(設定 or None, 区間 or None)
