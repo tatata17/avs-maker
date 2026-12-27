@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.54.0"
+APP_VERSION = "1.54.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -13240,8 +13240,22 @@ class App:
         """区間 i と、すぐ後ろにつながっている区間 i+1 を、1つに戻す（v1.51.0）。間にコマが空いているときは、つなげない
         （カットした所が黙って戻らないように）。24p化の印は、前の区間のもの"""
         lst = list(self.cuts.get(self.cur_path, []))
-        if not (0 <= i < len(lst) - 1) or lst[i][1] + 1 != lst[i + 1][0]:
+        if not (0 <= i < len(lst) - 1):
             return False
+        gap = lst[i + 1][0] - lst[i][1] - 1
+        if gap < 0:
+            return False
+        if gap > 0 or bool(lst[i][2]) != bool(lst[i + 1][2]):
+            # v1.54.1：間が空いている・24p化の印が違うときは、黙ってつなげず、何が変わるかを見せて聞く
+            info = self.cur_info()
+            notes = []
+            if gap > 0:
+                notes.append(f"・間の {gap:,} コマ" + (f"（{fmt_dur(gap / info['fps'])}）" if info else "") + "は、今はカットされる所です。つなげると、そこも残ります。")
+            if bool(lst[i][2]) != bool(lst[i + 1][2]):
+                notes.append(f"・24p化の印が違います。つなげると、前の区間に合わせて、全体が「24p化{'する' if lst[i][2] else 'しない'}」になります。")
+            if not messagebox.askyesno(APP_TITLE, f"区間 {i + 1} と {i + 2} を 1つにつなげます。\n\n" + "\n".join(notes) + "\n\nつなげますか？",
+                                       default="no", parent=self.root):
+                return False
         lst[i:i + 2] = [(lst[i][0], lst[i + 1][1], lst[i][2])]
         self.cuts[self.cur_path] = lst
         self.refresh_cut_list()
@@ -13334,8 +13348,15 @@ class App:
                 inside = lst[i][0] < cur <= lst[i][1]
                 menu.add_command(label=f"今の位置（{fmt_tc(cur, fps)}）で 2つに分ける", command=lambda: self.split_segment(i, cur),
                                  state="normal" if inside else "disabled")
-                if i + 1 < len(lst) and lst[i][1] + 1 == lst[i + 1][0]:
-                    menu.add_command(label=f"次の区間（{i + 2}）と 1つにつなげる", command=lambda: self.join_segment(i))
+                # v1.54.1：つなげる項目は、前・次の区間があれば、いつも出す（出たり出なかったりしないように）。
+                # 間が空いているときは、項目にそう書き、押したときに確かめる
+                def gap_note(a, b):
+                    g = lst[b][0] - lst[a][1] - 1
+                    return f"（間の {g:,} コマも残ります）" if g > 0 else ""
+                if i > 0:
+                    menu.add_command(label=f"前の区間（{i}）と 1つにつなげる{gap_note(i - 1, i)}", command=lambda: self.join_segment(i - 1))
+                if i + 1 < len(lst):
+                    menu.add_command(label=f"次の区間（{i + 2}）と 1つにつなげる{gap_note(i, i + 1)}", command=lambda: self.join_segment(i))
                 menu.add_separator()
             menu.add_command(label="開始点へ移動", command=self.goto_segment)
             menu.add_command(label="終了点へ移動", command=lambda: self.goto_segment_end(i))
