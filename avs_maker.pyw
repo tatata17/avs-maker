@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.50.1"
+APP_VERSION = "1.51.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -10668,7 +10668,7 @@ class App:
         self.seglist.bind("<BackSpace>", lambda e: self.delete_segment())
         self.seglist.bind("<Button-3>", self.on_seg_rightclick)
 
-        ttk.Label(f, text="左端の □ でその区間だけ 24p化 ☑／□。区間名をダブルクリックで移動、右クリックで直す。\n"
+        ttk.Label(f, text="左端の □ でその区間だけ 24p化 ☑／□。区間名をダブルクリックで移動、右クリックで直す・分ける。\n"
                           "（くわしい説明は、リストにマウスを置くと出ます）",
                   foreground=ui_color("muted"), justify="left").pack(anchor="w", padx=8, pady=(2, 8))
 
@@ -11975,6 +11975,51 @@ class App:
         self.status.config(text=f"区間を直しました：{fmt_tc(ns, fps)} 〜 {fmt_tc(ne, fps)}")
         return True
 
+    def split_segment(self, i, at):
+        """区間 i を、フレーム at の手前で 2つに分ける（v1.51.0）。前半は at の 1つ前まで、後半は at から。
+        残すコマは 1つも変わらない。24p化の印は両方に引きつぐ（分けたあと、片方だけ切り替えられる）"""
+        info = self.cur_info()
+        lst = list(self.cuts.get(self.cur_path, []))
+        if not info or not (0 <= i < len(lst)):
+            return False
+        s, e, f = lst[i]
+        at = int(at)
+        if not (s < at <= e):
+            messagebox.showinfo(APP_TITLE, f"今の位置が、区間 {i + 1} の中（開始点より後ろ）にあるときだけ分けられます。")
+            return False
+        lst[i:i + 1] = [(s, at - 1, f), (at, e, f)]
+        self.cuts[self.cur_path] = lst
+        self.refresh_cut_list()
+        try:
+            self.seglist.selection_set(str(i + 1))
+        except tk.TclError:
+            pass
+        self.update_pos_labels()
+        self.refresh_preview()
+        self.save_settings()
+        fps = info["fps"]
+        self.status.config(text=f"区間 {i + 1} を {fmt_tc(at, fps)} で 2つに分けました（左端の □ で、片方だけ 24p化を切り替えられます）")
+        return True
+
+    def join_segment(self, i):
+        """区間 i と、すぐ後ろにつながっている区間 i+1 を、1つに戻す（v1.51.0）。間にコマが空いているときは、つなげない
+        （カットした所が黙って戻らないように）。24p化の印は、前の区間のもの"""
+        lst = list(self.cuts.get(self.cur_path, []))
+        if not (0 <= i < len(lst) - 1) or lst[i][1] + 1 != lst[i + 1][0]:
+            return False
+        lst[i:i + 2] = [(lst[i][0], lst[i + 1][1], lst[i][2])]
+        self.cuts[self.cur_path] = lst
+        self.refresh_cut_list()
+        try:
+            self.seglist.selection_set(str(i))
+        except tk.TclError:
+            pass
+        self.update_pos_labels()
+        self.refresh_preview()
+        self.save_settings()
+        self.status.config(text=f"区間 {i + 1} と {i + 2} を 1つにつなげました")
+        return True
+
     def edit_segment_dialog(self, i):
         """区間の開始点・終了点を、数字（フレーム番号か時間）で直す小さな窓"""
         info = self.cur_info()
@@ -12035,6 +12080,14 @@ class App:
             menu.add_command(label=f"終了点を、今の位置（{fmt_tc(cur, fps)}）にする", command=lambda: self.edit_segment(i, end=cur))
             menu.add_command(label="数字で直す…", command=lambda: self.edit_segment_dialog(i))
             menu.add_separator()
+            lst = self.cuts.get(self.cur_path, [])
+            if i < len(lst):
+                inside = lst[i][0] < cur <= lst[i][1]
+                menu.add_command(label=f"今の位置（{fmt_tc(cur, fps)}）で 2つに分ける", command=lambda: self.split_segment(i, cur),
+                                 state="normal" if inside else "disabled")
+                if i + 1 < len(lst) and lst[i][1] + 1 == lst[i + 1][0]:
+                    menu.add_command(label=f"次の区間（{i + 2}）と 1つにつなげる", command=lambda: self.join_segment(i))
+                menu.add_separator()
             menu.add_command(label="開始点へ移動", command=self.goto_segment)
             menu.add_command(label="終了点へ移動", command=lambda: self.goto_segment_end(i))
             menu.add_separator()
