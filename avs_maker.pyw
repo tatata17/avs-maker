@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.54.1"
+APP_VERSION = "1.54.2"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -10548,7 +10548,10 @@ class FlickWindow:
         self.app, self.path, self.s, self.e = app, path, int(s), int(e)
         self.drop_on_cancel = drop_on_cancel      # 「やめる」で、この範囲の印も消すか（開始点〜終了点から、新しく決めた範囲のとき）
         self.final = flick_path(path, s, e)
-        self.tmp = self.final + ".part"
+        # 作りかけの名前は、窓ごとに別にする（v1.54.2）。同じ範囲を「やめる」→ すぐ作り直したとき、
+        # 前の窓のあと片づけ（少し遅れて消す）が、新しい窓の作りかけを消してしまうことがあった
+        FlickWindow.serial = getattr(FlickWindow, "serial", 0) + 1
+        self.tmp = f"{self.final}.{os.getpid()}-{FlickWindow.serial}.part"
         self.q = queue.Queue()
         self.stop = False
         self.res = None
@@ -11779,7 +11782,7 @@ class App:
             self.whites[path] = self.recall_whites(path)
             if self.recall_cover(path):
                 self.covers[path] = self.recall_cover(path)
-            if cuts and self.recall_flicks(path):
+            if self.recall_flicks(path):                # 残す区間が無くても戻す（v1.54.2。開始点〜終了点で決めた範囲は、区間なしでも付く）
                 self.flicks[path] = self.recall_flicks(path)
             if not cuts and self.recall_other(path):    # 同じ名前で録り直した動画（v1.51.1）：前の区間は使わないので、
                 ec = end_cut_from_record(path)          # はじめて読む録画と同じに、記録の「終わりの候補」から区間を入れる
