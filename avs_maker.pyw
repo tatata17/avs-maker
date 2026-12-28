@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.55.0"
+APP_VERSION = "1.55.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -8037,12 +8037,23 @@ class RecordWindow:
         waited = time.time() - job["stop_t"]
         r = job["r"]
         busy = r["vq"].qsize() > 0                       # まだ書く分が残っている（遅いディスクなど）
+        # v1.55.1：ファイルがまだ大きくなっている間（この 30 秒に増えた）も待つ。
+        # （書き込みが遅いディスクで、映像を渡し終えた 20 秒後に、あと少しで書き終わる ffmpeg を止めてしまい、
+        #   索引の無いファイルになったことがあった）
+        try:
+            fr = os.path.getsize(job["out"])             # ファイルがまだ大きくなっている ＝ ffmpeg はまだ書いている
+        except OSError:
+            fr = -1
+        if fr != job.get("stop_fr"):
+            job["stop_fr"], job["stop_fr_t"] = fr, time.time()
+        if time.time() - job.get("stop_fr_t", 0) < 30:
+            busy = True
         if waited > 3:
             try:
                 self.msg.config(text=f"止めています…（{waited:.0f} 秒）\n" + self.live_state(job))
             except tk.TclError:
                 pass
-        if (waited > 20 and not busy) or waited > 240:
+        if (waited > 20 and not busy) or waited > 900:
             job["killed"] = True
             job["bad"] = True
             job["stuck"] = self.live_state(job)
