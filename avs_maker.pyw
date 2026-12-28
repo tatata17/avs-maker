@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.54.2"
+APP_VERSION = "1.54.3"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -12010,8 +12010,12 @@ class App:
             return "break"
         s, e, _ = lst[i]
         fl = [tuple(x) for x in self.flicks.get(self.cur_path, [])]
-        if (s, e) in fl:
-            self.flick_drop(s, e)
+        own = self.flick_of_segment(i)
+        if own:
+            n = self.flick_segments(*own)
+            self.flick_drop(*own)
+            if len(n) > 1:
+                self.status.config(text=f"区間 {n[0] + 1}〜{n[-1] + 1} にまたがる、揺れをならす範囲（#{own[0]} 〜 #{own[1]}）をやめました")
         else:
             clash = self.flick_clash(s, e)
             if clash:
@@ -12031,8 +12035,25 @@ class App:
         """残す区間と同じ範囲ではない「揺れをならす範囲」（開始点〜終了点で決めたもの・あとで区間を直したもの）"""
         if not self.cur_path:
             return []
-        segs = {(s, e) for s, e, _ in self.cuts.get(self.cur_path, [])}
-        return sorted(tuple(x) for x in self.flicks.get(self.cur_path, []) if tuple(x) not in segs)
+        return sorted(tuple(x) for x in self.flicks.get(self.cur_path, []) if not self.flick_segments(*x))
+
+    def flick_segments(self, a, b):
+        """範囲 (a, b) が、すき間なく続く残す区間でちょうど埋まるとき、その区間の番号の一覧（そうでなければ []）。
+        区間を分けた・つなげたあとも、印がその区間の行に残るように（v1.54.3）"""
+        lst = self.cuts.get(self.cur_path, []) if self.cur_path else []
+        ins = [i for i, (s, e, _) in enumerate(lst) if a <= s and e <= b]
+        if not ins or lst[ins[0]][0] != a or lst[ins[-1]][1] != b:
+            return []
+        if any(lst[j][0] != lst[i][1] + 1 for i, j in zip(ins, ins[1:])):
+            return []
+        return ins
+
+    def flick_of_segment(self, i):
+        """区間 i にかかっている「揺れをならす範囲」（その区間だけ・またはその区間を含む続きの区間でちょうど埋まる範囲）"""
+        for x in self.flicks.get(self.cur_path, []) if self.cur_path else []:
+            if i in self.flick_segments(*x):
+                return tuple(x)
+        return None
 
     def flick_loose_selected(self):
         loose = self.flick_loose()
@@ -12098,8 +12119,8 @@ class App:
         if t:
             return t
         for iid in self.seglist.selection():
-            if iid.isdigit() and int(iid) < len(lst) and tuple(lst[int(iid)][:2]) in fl:
-                return tuple(lst[int(iid)][:2])
+            if iid.isdigit() and int(iid) < len(lst) and self.flick_of_segment(int(iid)):
+                return self.flick_of_segment(int(iid))
         return fl[0] if len(fl) == 1 else None
 
     def update_flick_button(self):
@@ -13418,10 +13439,10 @@ class App:
 
         # 明るさの揺れをならす範囲：区間と同じ範囲のものは、その区間の行の印として出す。
         # 区間と合わないもの（開始点〜終了点で決めた範囲・あとで区間を直したもの）は、下に別の行として出す（v1.52.1）
-        fl = [tuple(x) for x in self.flicks.get(self.cur_path, [])]
         for i, (s, e, f) in enumerate(lst):
             length = f"{e - s + 1} コマ" if mode == "frame" else fmt_dur((e - s + 1) / fps)
-            mark = "☐" if (s, e) not in fl else ("☑ 済" if flick_ready(self.cur_path, s, e) else "☑ まだ")
+            own = self.flick_of_segment(i)      # 分けた・つなげた区間でも、範囲がちょうど埋まれば、その行に印（v1.54.3）
+            mark = "☐" if not own else ("☑ 済" if flick_ready(self.cur_path, *own) else "☑ まだ")
             self.seglist.insert(
                 "", "end", iid=str(i), text="☑" if f else "☐", image=self.seg_chip(i),
                 values=(mark, f"{i + 1}: {pos_text(s)} 〜 {pos_text(e)}   （{length}）"))
