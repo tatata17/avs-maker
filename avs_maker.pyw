@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.55.1"
+APP_VERSION = "1.55.2"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -5578,6 +5578,20 @@ def write_log_lines(r):
         out.append("書く側が遅れた所（録画の時間／渡したコマ／待ち／かかった秒）: " + "、".join(
             f"{fmt_clock(e[0])} {e[1]} {e[2]:,}コマ目 待ち{e[3]} {e[4]:.2f}秒" for e in log[:16])
             + (f" ほか {len(log) - 16} 件（記録の .json に全部あります）" if len(log) > 16 else ""))
+    ws = [e for e in r.get("wsum", []) if e[1] >= 30 or e[2] >= 0.25]
+    if ws:
+        # v1.55.2：遅れが続いた時間帯（10 秒ごとのまとめを、間が 30 秒以内ならひとつづきに）
+        spans = []
+        for k, q, s in ws:
+            if spans and k - spans[-1][1] <= 30:
+                spans[-1][1] = k + 10
+                spans[-1][2] = max(spans[-1][2], q)
+                spans[-1][3] = max(spans[-1][3], s)
+            else:
+                spans.append([k, k + 10, q, s])
+        out.append("書く側が遅れていた時間帯（10 秒きざみ）: " + "、".join(
+            f"{fmt_clock(a)}〜{fmt_clock(b)}（待ちの最大 {q}・最長 {s:.2f}秒）" for a, b, q, s in spans[:12])
+            + (f" ほか {len(spans) - 12} か所" if len(spans) > 12 else ""))
     return out
 
 
@@ -5585,11 +5599,25 @@ def live_writers(r, proc, asrv):
     """受け渡しの列から、ファイルに書く ffmpeg へ流す2本のスレッドを動かす（映像は標準入力、音声はこのパソコン内の通信）。
     書く側が先に終わってしまったときも、列は空にし続ける（つないでいる ffmpeg を詰まらせないため）"""
     # 書く側の様子の記録（詰まったとき、いつから・どちら側で・どのくらい、を後から読めるように。録画の中身には関係しない）
-    r.update({"wlog": [], "wframes": 0, "wslow": 0.0, "aslow": 0.0, "amax": 0, "wt0": time.time()})
+    r.update({"wlog": [], "wsum": [], "wframes": 0, "wslow": 0.0, "aslow": 0.0, "amax": 0, "wt0": time.time()})
+    lock = threading.Lock()
 
     def note(kind, took, q):
-        if len(r["wlog"]) < 240:
-            r["wlog"].append([round(time.time() - r["wt0"], 2), kind, r["wframes"], q, round(took, 3)])
+        # v1.55.2：くわしい行は 6000 行まで（前は 240 行で、長い詰まりの終わりが残らなかった）。
+        # それとは別に、10 秒ごとのまとめ（その 10 秒の、映像の待ちの最大と、いちばん長くかかった秒）を残す。
+        # まとめは、遅れがあった 10 秒だけ。詰まりがいつ解けたかは、まとめの最後の行で分かる
+        t = time.time() - r["wt0"]
+        with lock:
+            if len(r["wlog"]) < 6000:
+                r["wlog"].append([round(t, 2), kind, r["wframes"], q, round(took, 3)])
+            k = int(t // 10) * 10
+            vq = q if kind == "映像" else 0
+            ws = r["wsum"]
+            if ws and ws[-1][0] == k:
+                ws[-1][1] = max(ws[-1][1], vq)
+                ws[-1][2] = max(ws[-1][2], round(took, 3))
+            elif len(ws) < 3000:
+                ws.append([k, vq, round(took, 3)])
 
     def video():
         ok = True
@@ -8731,6 +8759,7 @@ class RecordWindow:
                          "live_write_slowest_seconds": round(r.get("wslow", 0.0), 3),
                          "live_audio_send_slowest_seconds": round(r.get("aslow", 0.0), 3),
                          "live_audio_queue_max": r.get("amax", 0), "live_write_log": list(r.get("wlog", [])),
+                         "live_write_summary": [list(e) for e in r.get("wsum", [])],
                          "audio_start": job["head"], "live_overflow": r["overflow"],
                          "live_received_samples": job.get("received"), "live_untouched": job.get("untouched"),
                          "session_short_list": list(job["idle"]["clock"].short_list),
