@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.55.4"
+APP_VERSION = "1.56.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -11076,6 +11076,7 @@ class App:
         self.clip = None           # 「設定をコピー」で覚えた設定
         self._loading = False      # 動画を選び替えて設定欄を書き換えている最中か
         self._save_job = None
+        self.prev_list, self.prev_auto = [], False     # 前の一覧（load_settings が入れる）／次の起動で自動で戻すか
         self.vars = {}
         for key, val in DEFAULTS.items():
             self.vars[key] = tk.BooleanVar() if isinstance(val, bool) else tk.StringVar()
@@ -11422,7 +11423,12 @@ class App:
 
         self.hint = ttk.Label(f1, foreground=ui_color("muted"))
         self.hint.pack(anchor="w", padx=8, pady=(0, 6))
+        self.b_prev = ttk.Button(f1, command=self.restore_prev_list)      # 前の一覧があるときだけ出す（v1.56.0）
+        ToolTip(self.b_prev, "前にこのアプリを閉じたとき、一覧に入っていた動画を入れ直します。\n"
+                             "動画ごとの設定・残す区間・覚えた場面は、いつもどおり記録から戻ります。\n"
+                             "見つからない動画（ドライブを外している など）は飛ばします。")
         self.update_hint()
+        self.root.after(400, self.offer_prev_list)
 
         self.listbox.bind("<<TreeviewSelect>>", lambda e: self.on_select())
         self.listbox.bind("<Delete>", lambda e: self.remove_selected())
@@ -12011,6 +12017,40 @@ class App:
         else:
             self.hint.config(text="※ドラッグ＆ドロップするには、コマンドプロンプトで  pip install tkinterdnd2  を実行して再起動してください")
 
+    def offer_prev_list(self):
+        """起動したとき：更新で開き直したのなら、前の一覧を自動で戻す。ふつうの起動なら、戻すボタンを出すだけ"""
+        if self.prev_auto:
+            self.prev_auto = False
+            if self.prev_list and not self.files:
+                self.restore_prev_list()
+            self.schedule_save()            # 自動で戻すのは 1回だけ
+        self.show_prev_button()
+
+    def show_prev_button(self):
+        if self.prev_list and not self.files:
+            self.b_prev.config(text=f"前の一覧を戻す（{len(self.prev_list)} 本）")
+            if not self.b_prev.winfo_manager():
+                self.b_prev.pack(anchor="w", padx=8, pady=(0, 6))
+        elif self.b_prev.winfo_manager():
+            self.b_prev.pack_forget()
+
+    def restore_prev_list(self):
+        """前の一覧の動画を入れ直す（見つからないものは飛ばして知らせる）"""
+        paths, self.prev_list = list(self.prev_list), []
+        have = [p for p in paths if os.path.isfile(p)]
+        gone = [p for p in paths if p not in have]
+        if have:
+            self.add_files(have)
+        text = f"前の一覧から、{len(have)} 本を戻しました" if have else "前の一覧の動画は、1本も見つかりませんでした"
+        if gone:
+            text += (f"（見つからなかった {len(gone)} 本は飛ばしました：" + "、".join(os.path.basename(p) for p in gone[:3])
+                     + (" ほか" if len(gone) > 3 else "") + "）")
+            if not have:
+                self.prev_list = paths      # 1本も無いとき（ドライブを外している など）は、あとでもう一度押せるように残す
+        self.status.config(text=text)
+        self.show_prev_button()
+        self.schedule_save()
+
     def add_files(self, paths):
         added = 0
         self._restored = 0
@@ -12038,6 +12078,8 @@ class App:
                         + "）から後ろを外す区間を入れました（「カット編集」で直せます）")
             self.status.config(text=msg)
         if added:                            # 追加したファイルを選んで、プレビューに出す
+            self.prev_list = []              # 新しく入れたら、前の一覧はもう出さない
+            self.show_prev_button()
             self.select_index(first_new)
         elif self.files and not self.listbox.selection():
             self.select_index(0)
@@ -12598,6 +12640,8 @@ class App:
             self.flicks.pop(p, None)
         self.select_index(first)             # 消したところの次（なければ前）のファイルを選び直す
         self.update_hint()
+        if not self.files:
+            self.prev_list = []              # 自分で全部消したときは、次に「前の一覧」として出さない
         self.save_settings()
 
     def clear_all(self):
@@ -12611,6 +12655,7 @@ class App:
             self.skins.pop(p, None)
             self.whites.pop(p, None)
         self.files.clear()
+        self.prev_list = []                  # 自分で空にしたときは、次に「前の一覧」として出さない
         self.update_hint()
         self.on_select()
         self.save_settings()
@@ -13769,6 +13814,12 @@ class App:
         for k, var in self.vars.items():
             if k in data:
                 var.set(data[k])
+        # v1.56.0：前に開いていたときの、動画の一覧（戻すのは、更新で開き直したときか、ボタンを押したときだけ）
+        try:
+            self.prev_list = [str(p) for p in (data.get("last_list") or []) if isinstance(p, str)]
+            self.prev_auto = bool(data.get("last_list_restore"))
+        except (TypeError, AttributeError):
+            self.prev_list, self.prev_auto = [], False
         try:   # 古い版で保存したカット区間（パスごと）も読み込んでおく
             self.cuts = {p: normalize_cuts(c) for p, c in data.get("_cuts", {}).items()}
         except (ValueError, TypeError, AttributeError):
@@ -13780,6 +13831,9 @@ class App:
         data = self.options()        # 動画ごとの項目は「次に追加する動画の初期値」として残る
         data[UI_THEME_SETTING] = ui_theme_key()
         data["pane_right_w"], data["pane_top_h"] = int(self.pane_w or 0), int(self.pane_h or 0)   # 列の境目の位置（0 ＝ 自動）
+        # 動画の一覧（v1.56.0）。一覧が空の間は、まだ戻していない「前の一覧」をそのまま残す
+        data["last_list"] = list(self.files) or list(self.prev_list)
+        data["last_list_restore"] = bool(self.prev_auto)
         try:      # 書いている途中で止まっても壊れないよう、別名で書いてから入れ替える
             tmp = SETTINGS_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -14105,6 +14159,7 @@ class App:
             self.b_update.config(state="normal")
             messagebox.showwarning(APP_TITLE, f"入れ替えに失敗しました（今の版のままです）。\n{e}")
             return
+        self.prev_auto = True                # 更新のあとの起動で、今の一覧を自動で戻す（v1.56.0）
         self.save_settings()
         self.status.config(text=f"v{latest} に更新しました")
         if messagebox.askyesno(APP_TITLE, f"v{latest} に更新しました。\n"
