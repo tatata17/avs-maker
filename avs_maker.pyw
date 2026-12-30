@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.55.3"
+APP_VERSION = "1.55.4"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -4384,7 +4384,10 @@ def real_frame(ffmpeg, text, o, n, s, e, holder):
                 hint = avs_error_hint(text)
                 raise RuntimeError(text + ("\n→ " + hint if hint else ""))
         # 出てきたコマ数は、インターレース解除（2倍）や24p化で変わるので、場面の位置を割合で合わせる
-        k = int((n - s + 0.5) / (e - s + 1) * count)
+        # v1.55.4：コマ数が 2倍（59.94p）のときは、そのコマの「先のフィールド」（TFF なら上の行）の絵を選ぶ。見本と同じ側。
+        # v1.55.3 までは +0.5 で「後のフィールド」を選んでいた。上と下の行で色が少し違うテープ（実物で約 3°）では、
+        # その差が「色相のずれ」として出ていた。コマ数が同じとき（解除なし）に選ぶコマは、前と同じ
+        k = int((n - s + 0.25) / (e - s + 1) * count)
         k = max(0, min(count - 1, k))
         arr = np.frombuffer(data, dtype=np.uint8, count=size, offset=k * size).reshape(REAL_H, REAL_W, 3)
         return Image.fromarray(arr.copy()), count
