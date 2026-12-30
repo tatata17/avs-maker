@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.56.0"
+APP_VERSION = "1.56.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1422,6 +1422,8 @@ FLICK_P_STEP = 6                 # 「ふだんの絵」を作り直す間隔（
 FLICK_P_CUT = 0.6                # 色が変わった区画がこの割合を超えたら、場面の切りかわり
 FLICK_P_KNEE = 110.0             # これより明るい所は、白い字の明るさに合わせて別に戻す
 FLICK_P_MIN_A, FLICK_P_MIN_B = 0.03, 2.0   # 倍率が 3%・ずれが 2 より小さいフィールドは、そのままにする（動く絵での誤りを減らす）
+FLICK_P_NEAR = 45                 # 揺れたフィールドの前後このフィールド数（約 0.75 秒）は、小さなずれも続けて戻す（v1.56.1）
+FLICK_P_FADE = 15                 # そのうち、端のこのフィールド数で、だんだん弱める
 FLICK_P_BANDS = 8                # 1フィールドの途中で明るさが変わっているとき、上下に分ける帯の高さ（区画の行数）
 
 
@@ -1529,12 +1531,32 @@ def _flick_fit(x, y):
     return float(a), float(b), float((np.abs(r) < 4.0).mean())
 
 
+def _flick_rows(pred, y):
+    """合わせた絵（pred）と実際の絵（y）の、行ごとの明るさの比（黒 16 を軸に）。1フィールドの途中で明るさが変わった分を拾う"""
+    g = np.median((y - 16.0) / np.maximum(pred - 16.0, 8.0), axis=1)
+    g = _flick_blur(_flick_median(g[None].astype(np.float32), 5, 1), 1.0, 1)[0]
+    return np.clip(g, 0.8, 1.25)
+
+
+def _flick_white(ref, y):
+    """明るい所（白い服 など）の、行ごとの「ふだんの明るさ・このフィールドの明るさ」。手がかりが足りない行は nan。戻り値：2 × 行"""
+    nr = len(ref)
+    out = np.full((2, nr), np.nan)
+    m = ref > FLICK_P_KNEE + 30
+    for r in range(nr):
+        lo, hi = max(0, r - 2), min(nr, r + 3)
+        k = m[lo:hi]
+        if int(k.sum()) >= 20:
+            out[0, r], out[1, r] = np.median(ref[lo:hi][k]), np.median(y[lo:hi][k])
+    return out
+
+
 def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
     """絵のある場面の、明るさの揺れの戻し方を出す（v1.55.0）。
     yg ＝ 区画ごとの明るさ[フィールド × 行 × 列]、ug・vg ＝ 区画ごとの色、pw ＝ フィールドごとの白い所の明るさ。
     同じ場面の前後から「ふだんの絵」を作り、各フィールドがそれの何倍・どれだけずれているか（a, b）を、上下の帯ごとに出す。
     場面の切りかわりは、色の変わり方で見つける（明るさの揺れでは、色は変わらないので）。
-    戻り値：(A[フィールド × 帯], B[同じ], ふだんの白の明るさ[フィールド], 合った割合[フィールド], 場面の境目の一覧)"""
+    戻り値：(A[フィールド × 帯], B[同じ], ふだんの白の明るさ[フィールド], 合った割合[フィールド], 場面の境目の一覧, 残った行ごとの倍率[フィールド × 行], 明るい所の行ごとの明るさ)"""
     n, nr, nc = yg.shape
     c3 = yg.astype(np.float64)
     c = c3.reshape(n, -1)
@@ -1548,6 +1570,8 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
     hb = FLICK_P_BANDS
     nb = max(1, nr // hb)
     A, B, Q = np.ones((n, nb)), np.zeros((n, nb)), np.zeros(n)
+    G = np.ones((n, nr))                 # 合わせたあとに残る、行ごとの違い（v1.56.1）
+    Wt = np.full((n, 2, nr), np.nan)     # 明るい所の、行ごとの明るさ（同じ）
     rows = (np.arange(nr) + 0.5) / hb - 0.5
 
     def corrected():
@@ -1573,8 +1597,10 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
                 if ref is None or (i - s0) % FLICK_P_STEP == 0:
                     ref = np.median(cc[max(s0, i - FLICK_P_WIN):min(s1, i + FLICK_P_WIN + 1)], axis=0)
                 a, b, q = _flick_fit(ref, c[i])
+                Wt[i] = _flick_white(ref.reshape(nr, nc), c3[i])
                 if q >= 0.8 and 0.4 < a < 2.5:
                     A[i], B[i], Q[i] = a, b, q
+                    G[i] = _flick_rows(ref.reshape(nr, nc) * a + b, c3[i])
                     continue
                 r3, qs = ref.reshape(nr, nc), []          # 1フィールドの途中で変わっている：上下の帯ごとに合わせる
                 for k in range(nb):
@@ -1587,28 +1613,59 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
                 Q[i] = float(np.mean(qs))
                 if Q[i] < 0.6:                # 合わない（字が消えている間・動きの大きい所 など）：そのままにする
                     A[i], B[i] = 1.0, 0.0
+                elif Q[i] >= 0.8:
+                    aa, bb = np.interp(rows, np.arange(nb), A[i]), np.interp(rows, np.arange(nb), B[i])
+                    G[i] = _flick_rows(r3 * aa[:, None] + bb[:, None], c3[i])
+                else:
+                    G[i] = 1.0
         if rnd + 1 < rounds:
             cc = corrected()
     refw = np.zeros(n)
     for s0, s1 in zip(edges[:-1], edges[1:]):
         for i in range(s0, s1):
             refw[i] = np.median(pw[max(s0, i - FLICK_P_WIN):min(s1, i + FLICK_P_WIN + 1)])
-    return A, B, refw, Q, edges
+    return A, B, refw, Q, edges, G, Wt
 
 
-def _flick_lut(a, b, cw, rw):
+def flick_near(A, B, Q, edges):
+    """揺れたフィールドの近く（同じ場面の中）で、小さなずれも戻す強さ（0〜1）と、行ごとの違いも戻すかを、フィールドごとに出す（v1.56.1）。
+    3% を境に「直す・直さない」が入れかわって段差が残るのを防ぐ。揺れから離れた所は 0（今までどおり触らない）"""
+    n = len(A)
+    seed = (np.abs(A - 1.0).max(1) > FLICK_P_MIN_A) | (np.abs(B).max(1) > FLICK_P_MIN_B)
+    w = np.zeros(n)
+    for s0, s1 in zip(edges[:-1], edges[1:]):
+        idx = np.where(seed[s0:s1])[0] + s0
+        if len(idx):
+            i = np.arange(s0, s1)
+            k = np.searchsorted(idx, i)
+            d = np.minimum(np.abs(i - idx[np.minimum(k, len(idx) - 1)]), np.abs(i - idx[np.maximum(k - 1, 0)]))
+            w[s0:s1] = np.clip((FLICK_P_NEAR - d) / FLICK_P_FADE, 0.0, 1.0)
+    hit = np.convolve(seed, np.ones(5), "same") > 0          # 揺れたフィールドと、その前後 2 フィールド
+    w[Q < 0.8] = 0.0                     # 合い方のよくない所（動きの大きい所 など）へは広げない
+    w[seed] = 1.0
+    return w, hit & (w > 0.0) & (Q >= 0.8)
+
+
+def _flick_lut(a, b, cw, rw, near=0.0, white=None):
     """1フィールドぶんの、行ごとの読みかえ表[行 × 256]（変えなくてよいフィールドは None）。
-    a・b ＝ 行ごとの倍率とずれ、cw ＝ このフィールドの白い所の明るさ、rw ＝ ふだんの白の明るさ"""
-    if np.abs(a - 1.0).max() <= FLICK_P_MIN_A and np.abs(b).max() <= FLICK_P_MIN_B:      # 小さなずれは触らない
+    a・b ＝ 行ごとの倍率とずれ、cw ＝ このフィールドの白い所の明るさ、rw ＝ ふだんの白の明るさ、near ＝ flick_near の強さ、
+    white ＝ 明るい所の（ふだん, このフィールド）の明るさ[2 × 行]（あれば、白の戻し方も行ごとにする）"""
+    if near > 0.0:                       # 揺れの近く：小さなずれも戻す（端では弱めて、つなぎ目を作らない）
+        a, b, rw = 1.0 + (a - 1.0) * near, b * near, cw + (rw - cw) * near
+    elif np.abs(a - 1.0).max() <= FLICK_P_MIN_A and np.abs(b).max() <= FLICK_P_MIN_B:      # 小さなずれは触らない
         return None
     lv = np.arange(256, dtype=np.float32)[None, :]
     a, b = a[:, None].astype(np.float32), b[:, None].astype(np.float32)
     t = (lv - b) / a
     cm = a * FLICK_P_KNEE + b
     if cw >= 250 and rw < 240:           # 白で頭打ちになったフィールド：頭打ちの所を、ふだんの白に
-        cm, cw = np.minimum(cm, 225.0), 245.0
+        cm, cw, white = np.minimum(cm, 225.0), 245.0, None
     if rw > FLICK_P_KNEE + 30 and float(np.min(cw - cm)) >= 20:
         hi = FLICK_P_KNEE + (lv - cm) * (rw - FLICK_P_KNEE) / (cw - cm)
+        if white is not None:
+            xb, yb = white[0][:, None], white[1][:, None]
+            ok = np.isfinite(xb) & (yb - cm >= 15.0)
+            hi = np.where(ok, FLICK_P_KNEE + (lv - cm) * (np.nan_to_num(xb) - FLICK_P_KNEE) / np.where(ok, yb - cm, 1.0), hi)
         t = np.where(lv > cm, np.minimum(hi, rw + 3.0), t)
     return np.clip(t + 0.5, 0, 255).astype(np.uint8)
 
@@ -1688,12 +1745,14 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
         if len(yg) < 2 * total:
             raise RuntimeError("動画を最後まで読めませんでした")
         pw = np.array(pw, np.float32)
-        A, B, refw, Q, edges = flick_curves(
+        A, B, refw, Q, edges, G, Wt = flick_curves(
             np.array(yg), np.array(ug), np.array(vg), pw,
             progress=(lambda f: progress(0.25 + 0.3 * f, "揺れを調べています…")) if progress else None, stop=stop)
+        near, hit = flick_near(A, B, Q, edges)
         del yg, ug, vg
         nb = A.shape[1]
         rr = (np.arange(fh) - by0 + 0.5) / (4.0 * FLICK_P_BANDS) - 0.5       # フィールドの行 → 帯の位置
+        rg = (np.arange(fh) - by0 + 0.5) / 4.0 - 0.5                           # フィールドの行 → 区画の行
         ri = np.arange(fh)[:, None]
         base = 0.55
     else:
@@ -1732,7 +1791,12 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
                     j = 2 * i + k
                     before.append(float(y[k::2, x0:x1].mean()))
                     aa, bb = np.interp(rr, np.arange(nb), A[j]), np.interp(rr, np.arange(nb), B[j])
-                    lut = _flick_lut(aa, bb, float(pw[j]), float(refw[j]))
+                    ww = None
+                    if hit[j]:           # (Y − 16) が g 倍になっている行：その分も一緒に戻す
+                        gg = np.interp(rg, np.arange(nr), G[j])
+                        aa, bb = aa * gg, 16.0 + (bb - 16.0) * gg
+                        ww = Wt[j][:, np.clip(np.round(rg).astype(int), 0, nr - 1)]
+                    lut = _flick_lut(aa, bb, float(pw[j]), float(refw[j]), float(near[j]), ww)
                     if lut is not None:
                         y[k::2] = lut[ri, y[k::2]]
                         touched += 1
