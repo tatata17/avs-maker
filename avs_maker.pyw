@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.55.2"
+APP_VERSION = "1.55.3"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2628,10 +2628,34 @@ def _load_font(size):
         return ImageFont.load_default(), False
 
 
-def settings_summary(o):
-    """比較画像の下に書く、今の設定の要約（Claudeなどに見せるとき用）"""
+def cut_kind(cuts, n=None):
+    """残す区間の 24p化の印から、インターレース解除の種類を返す（v1.55.3。比較画像の表示用。avs の作り方と同じ見方）。
+    "" = 24p化の区間なし（設定のとおり）／"24" = 24p化／"mixed" = 24p化とふつうの区間が混ざる（n が無いとき）／
+    "plain" = 混ざった動画の、ふつうの区間（エンコードでは QTGMC で処理される）"""
+    segs = normalize_cuts(cuts or [])
+    flags = {bool(f) for _, _, f in segs}
+    if True not in flags:
+        return ""
+    if flags == {True}:
+        return "24"
+    if n is None:
+        return "mixed"
+    return "24" if real_cut_flag(segs, n, False) else "plain"
+
+
+def settings_summary(o, cuts=None, n=None):
+    """比較画像の下に書く、今の設定の要約（Claudeなどに見せるとき用）。
+    cuts（残す区間）に 24p化の区間があるときは、その分を書く（v1.55.2 までは、設定の欄のまま「KFMDeint」と出ていた）。
+    n はその場面のコマ（1場面の画像のとき）。24p化の区間が無いときの文は、今までと同じ"""
     items = []
-    if o.get("anime24"):
+    kind = cut_kind(cuts, n)
+    if kind == "24":
+        items.append("24p化(QTGMC+SRestore)")
+    elif kind == "mixed":
+        items.append(f"24p化の区間: QTGMC+SRestore ／ ほかの区間: QTGMC({o['field']})")
+    elif kind == "plain":
+        items.append(f"QTGMC({o['field']}) ※24p化の区間が混ざる動画の、ふつうの区間")
+    elif o.get("anime24"):
         items.append("24p化(QTGMC+SRestore)")
     elif o.get("deint"):
         items.append(f"QTGMC({o['field']})" if cpu_deint(o) else f"KFMDeint({o['field']})")
@@ -2650,7 +2674,7 @@ def settings_summary(o):
     return " / ".join(items) if items else "補正なし"
 
 
-def make_compare_image(raw, o, title="", show_settings=True, real=None):
+def make_compare_image(raw, o, title="", show_settings=True, real=None, cuts=None, n=None):
     """補正前を左、補正後を右に並べ、見出しと設定の要約を付けた画像を作る。
     real を渡すと、3列目に「実際の AviSynth の結果」を並べる（画像。取れなかったときは、理由の文字列）"""
     from PIL import ImageDraw
@@ -2663,7 +2687,7 @@ def make_compare_image(raw, o, title="", show_settings=True, real=None):
     gap, head = 8, 34
     font, jp = _load_font(18)
     small, _ = _load_font(15)
-    lines = [l for l in (title, settings_summary(o) if (jp and show_settings) else "") if l]
+    lines = [l for l in (title, settings_summary(o, cuts, n) if (jp and show_settings) else "") if l]
     foot = 10 + 22 * len(lines)
     W, H = w * (3 if real is not None else 2) + gap * (2 if real is not None else 1), head + h + foot
     img = Image.new("RGB", (W, H), (32, 32, 32))
@@ -2694,7 +2718,7 @@ COMPARE_MAX_SIDE = 7000    # まとめた比較画像の、縦・横の上限の
                            # （8000 画素を超えた画像が、8000 に縮められて JPEG になったのを確認）
 
 
-def stack_compare_images(imgs, o):
+def stack_compare_images(imgs, o, cuts=None):
     """複数の比較画像を縦に並べ、いちばん下に設定の要約を1回だけ書く。
     場面が多くて縦に長くなりすぎるときは、何列かに折り返す（上から下、左の列から右の列の順）"""
     from PIL import ImageDraw
@@ -2718,7 +2742,7 @@ def stack_compare_images(imgs, o):
             out.paste(i, (c * (W + colgap), y))
             y += i.height + gap
     if jp:
-        ImageDraw.Draw(out).text((8, H - foot + 6), settings_summary(o), fill=(200, 200, 200), font=font)
+        ImageDraw.Draw(out).text((8, H - foot + 6), settings_summary(o, cuts), fill=(200, 200, 200), font=font)
     return out
 
 
@@ -13229,6 +13253,12 @@ class App:
                         t = max(0.0, (n - 0.3) / info["fps"]) if info else 0.0
                         raw = grab_frame(ffmpeg, path, t, o["deint"], o["field"])
                     title = f"{name}   フレーム {n}" + (f"（{fmt_tc(n, info['fps'])}）" if info else "")
+                    kind = cut_kind(cuts, n)             # 24p化の区間が混ざる動画では、場面ごとに、どちらの区間かを書く
+                    if kind == "24" and cut_kind(cuts) == "mixed":
+                        title += "［24p化の区間］"
+                    elif kind == "plain":
+                        title += ("［ふつうの区間：「実際」は KFMDeint、エンコードは QTGMC］"
+                                  if (with_real and o.get("deint") and not cpu_deint(o)) else "［ふつうの区間］")
                     real = None
                     if with_real:
                         plan = plan_real(path, dict(o, _flick=self.flick_fixes(path)), cuts, info["nframes"], n)
@@ -13246,7 +13276,7 @@ class App:
                             prog["fail"] = prog.get("fail", 0) + 1
                             prog.setdefault("why", real)
                     imgs.append(make_compare_image(raw, o, title, show_settings=False, real=real))
-                prog["result"] = ("ok", stack_compare_images(imgs, o))
+                prog["result"] = ("ok", stack_compare_images(imgs, o, cuts))
             except Exception as e:
                 prog["result"] = ("err", e)
 
@@ -13308,7 +13338,7 @@ class App:
         if info:
             title += f"（{fmt_tc(n, info['fps'])}）"
         try:
-            return make_compare_image(self.raw, self.options(), title)
+            return make_compare_image(self.raw, self.options(), title, cuts=self.cuts.get(self.cur_path), n=n)
         except ValueError as e:
             messagebox.showwarning(APP_TITLE, str(e))
         except Exception as e:
