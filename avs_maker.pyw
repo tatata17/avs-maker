@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.61.1"
+APP_VERSION = "1.62.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1432,6 +1432,34 @@ FLICK_M_EDGE = 0.025             # 動く絵：1フィールドの中で、区�
 FLICK_P_BANDS = 8                # 1フィールドの途中で明るさが変わっているとき、上下に分ける帯の高さ（区画の行数）
 
 
+# 直し方の計算の版。ならした動画の中のコメントに書いておき、「まとめてやり直す」で、作り直しが要るかを見分ける（v1.62.0）。
+# 計算を変えて仕上がりが変わったら、その直し方のほうだけ、アプリの版に上げる（上げ忘れると、やり直しの対象にならない）
+FLICK_ALGO = {"flat": "1.52.0", "picture": "1.61.1"}
+FLICK_TAG = "flickfix"
+
+
+def flick_tag(mode):
+    return f"{FLICK_TAG} {mode} {FLICK_ALGO[mode]}"
+
+
+def flick_made(path):
+    """ならした動画に書いてある (直し方, 計算の版)。書いていない（v1.61.1 までに作った）ものは None"""
+    t = avi_comment(path).split()
+    return (t[1], t[2]) if len(t) == 3 and t[0] == FLICK_TAG and t[1] in FLICK_ALGO else None
+
+
+def flick_old(path, s, e):
+    """「まとめてやり直す」で入れかえる前の、ならした動画の置き場所（戻せるように、窓を閉じるまで残す）"""
+    return flick_path(path, s, e) + ".前"
+
+
+def flick_wob(x):
+    """明るさの細かい動き（最大）：前後 4 フィールドのまん中の値から、どれだけ離れるか"""
+    x, k = np.asarray(x, np.float64), 9
+    p = np.pad(x, k // 2, mode="edge")
+    return float(np.abs(x - np.median(np.stack([p[i:i + len(x)] for i in range(k)]), axis=0)).max())
+
+
 def flick_path(path, s, e):
     """直した範囲を入れておく動画の名前（元の動画の横）"""
     return os.path.splitext(path)[0] + f".明るさ直し_{int(s)}-{int(e)}.avi"
@@ -1947,7 +1975,7 @@ def _head_small(buf, w, h, side):
     return _flick_small(np.concatenate([np.roll(y, -side, 0).ravel(), np.roll(uv, -side, 1).ravel()]).tobytes(), w, h)
 
 
-def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=None, mode="flat"):
+def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=None, mode="flat", want_shots=True):
     """区間 s〜e の明るさの揺れをならした動画を out に書く（Ut Video・音声なし。元の動画は変えない）。
     mode ＝ "flat"（地が 1色の場面。今までの直し方）か "picture"（絵のある場面。v1.55.0）。
     戻り値：dict（前と後のフィールドごとの明るさ・倍率の幅・確かめる用の絵[JPEG。左が前・右が後]）"""
@@ -2019,7 +2047,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
     touched, gmin, gmax = 0, 1.0, 1.0
     enc = subprocess.Popen([ffmpeg, "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "yuv422p",
                             "-video_size", f"{w}x{h}", "-framerate", fps, "-i", "pipe:0",
-                            "-c:v", "utvideo", "-pix_fmt", "yuv422p", "-an", "-f", "avi", out],
+                            "-c:v", "utvideo", "-pix_fmt", "yuv422p", "-an", "-metadata", "comment=" + flick_tag(mode), "-f", "avi", out],
                            stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NOCONSOLE)
     before, after, shots = [], [], []
     try:
@@ -2061,7 +2089,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
             after.extend(float(y[k::2, x0:x1].mean()) for k in (0, 1))
             new = arr.tobytes()
             enc.stdin.write(new)
-            if HAS_PREVIEW:
+            if HAS_PREVIEW and want_shots:
                 both = np.concatenate([_flick_small(buf, w, h), _flick_small(new, w, h)], axis=1)
                 bio = io.BytesIO()
                 Image.fromarray(both).save(bio, "JPEG", quality=88)
@@ -2093,6 +2121,42 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
     gi = g[2 * (s - a0):2 * (e - a0) + 2]
     return {"mode": "flat", "before": before, "after": after, "gain_min": float(gi.min()), "gain_max": float(gi.max()),
             "edge": float(max(np.abs(gi[:2] - 1.0).max(), np.abs(gi[-2:] - 1.0).max())), "calm": calm, "shots": shots, "frames": e - s + 1}
+
+
+def flick_which(ffmpeg, path, s, e, nframes, w, h, fps, made, stop=None):
+    """直し方が書いていない ならした動画 made が、どちらの直し方で作ったものかを調べる（v1.62.0）。
+    「地が 1色」の計算は、はじめ（v1.52.0）から変わっていないので、いくつかのコマを計算し直して、中身が同じなら "flat"。違えば "picture" """
+    a0, a1 = max(0, s - FLICK_MARGIN), min(nframes - 1, e + FLICK_MARGIN)
+    x0, x1 = int(w * 0.08), int(w * 0.92)
+    rm = []
+    for buf in _flick_frames(ffmpeg, path, a0, a1 - a0 + 1, w, h, fps):
+        if stop and stop():
+            raise InterruptedError
+        y = np.frombuffer(buf, np.uint8, w * h).reshape(h, w)
+        rm += [np.median(y[0::2, x0:x1], axis=1), np.median(y[1::2, x0:x1], axis=1)]
+    if len(rm) < 2 * (a1 - a0 + 1):
+        raise RuntimeError("動画を最後まで読めませんでした")
+    try:
+        g, _calm = flick_gains(np.array(rm, np.float32))
+    except ValueError:                       # 手がかりが足りない ＝ 「地が 1色」では作れない
+        return "picture"
+    n = e - s + 1
+    how = np.abs(g[2 * (s - a0):2 * (s - a0) + 2 * n] - 1.0).mean(1).reshape(n, 2).max(1)
+    for i in sorted({0, n // 2, n - 1, *(int(k) for k in np.argsort(how)[-3:])}):         # よく変えたコマほど、見分けやすい
+        a = b = None
+        for a in _flick_frames(ffmpeg, path, s + i, 1, w, h, fps):
+            pass
+        for b in _flick_frames(ffmpeg, made, i, 1, w, h, fps):
+            pass
+        if a is None or b is None:
+            raise RuntimeError("コマを取り出せませんでした")
+        f = np.frombuffer(a, np.uint8, w * h).reshape(h, w).astype(np.float32)
+        for k in (0, 1):
+            f[k::2] = 16.0 + (f[k::2] - 16.0) * g[2 * (s - a0 + i) + k][:, None]
+        d = np.abs(np.clip(f + 0.5, 0, 255).astype(np.uint8).astype(np.int16) - np.frombuffer(b, np.uint8, w * h).reshape(h, w))
+        if float((d > 1).mean()) > 0.001:
+            return "picture"
+    return "flat"
 
 
 def flick_lines(fixes):
@@ -12329,12 +12393,7 @@ class FlickWindow:
         self.done = True
         self.bar.config(value=1.0)
         b, a = np.array(res["before"]), np.array(res["after"])
-        def wob(x):          # 細かい動き：前後 4 フィールドのまん中の値から、どれだけ離れるか
-            k = 9
-            p = np.pad(x, k // 2, mode="edge")
-            med = np.median(np.stack([p[i:i + len(x)] for i in range(k)]), axis=0)
-            return float(np.abs(x - med).max())
-        text = (f"できました。明るさの細かい動き（最大）：今のまま {wob(b):.1f} → ならしたあと {wob(a):.1f}"
+        text = (f"できました。明るさの細かい動き（最大）：今のまま {flick_wob(b):.1f} → ならしたあと {flick_wob(a):.1f}"
                 f"　／　掛けた倍率 {res['gain_min']:.2f}〜{res['gain_max']:.2f} 倍\n")
         if res.get("mode") == "picture":
             text += (f"直したフィールド {res['touched']:,} ／ {2 * res['frames']:,}（場面 {res['scenes']} つ）。"
@@ -12437,6 +12496,434 @@ class FlickWindow:
             pass
 
 
+class FlickRedoWindow:
+    """「ならした所を、まとめてやり直す」の窓（v1.62.0）。一覧の動画の、ならした範囲を、同じ範囲・同じ直し方のまま、今の版の計算で作り直す。
+    入れかえる前のものは、窓を閉じるまで横に残しておき、見比べて、前のものに戻せる。元の動画は変えない"""
+
+    def __init__(self, app):
+        self.app = app
+        self.ff, self.probe = app.tool("ffmpeg"), app.tool("ffprobe")
+        self.q = queue.Queue()
+        self.stop, self.job, self.th = False, False, None
+        self.rows, self.shots, self.pos, self.playing, self.view = {}, [], 0, False, 0
+        w = self.win = tk.Toplevel(app.root)
+        w.title("ならした所を、まとめてやり直す")
+        w.transient(app.root)
+        w.resizable(False, False)
+        w.protocol("WM_DELETE_WINDOW", self.close)
+        self.pw, self.ph = 280, 210
+        W = 3 * self.pw
+        pad = dict(padx=10, pady=4)
+        foot = ttk.Frame(w); foot.pack(side="bottom", fill="x", padx=10, pady=(4, 10))
+        self.b_run = ttk.Button(foot, text="☑ の所をやり直す", command=self.start)
+        self.b_run.pack(side="right")
+        ttk.Button(foot, text="閉じる", command=self.close).pack(side="right", padx=6)
+        self.b_back = ttk.Button(foot, text="選んだ所を、前の直しに戻す", command=self.back, state="disabled")
+        self.b_back.pack(side="left")
+        ttk.Button(foot, text="その場所へ移動", command=self.goto).pack(side="left", padx=6)
+        ttk.Label(w, text="一覧の動画の、ならした所を、範囲と直し方はそのままで、今の版の計算で作り直します。元の動画は変えません。\n"
+                          "出来た所から入れかわります。前のものは、この窓を閉じるまで残してあるので、見比べて、前のほうがよければ戻せます。",
+                  foreground=ui_color("muted"), justify="left", wraplength=W).pack(anchor="w", **pad)
+        self.bar = ttk.Progressbar(w, maximum=1.0, length=W)
+        self.bar.pack(**pad)
+        self.note = ttk.Label(w, text="", justify="left", wraplength=W)
+        self.note.pack(anchor="w", **pad)
+        srow = ttk.Frame(w); srow.pack(fill="x", padx=10)
+        ttk.Button(srow, text="全部 ☑", command=lambda: self.mark_all(True)).pack(side="left")
+        ttk.Button(srow, text="全部 ☐", command=lambda: self.mark_all(False)).pack(side="left", padx=6)
+        lrow = ttk.Frame(w); lrow.pack(fill="x", **pad)
+        self.tree = ttk.Treeview(lrow, columns=("on", "name", "at", "mode", "how"), show="headings", height=8, selectmode="browse")
+        for c, t, wd in (("on", "やり直す", 70), ("name", "動画", 170), ("at", "範囲", 180), ("mode", "直し方", 100), ("how", "様子", W - 540)):
+            self.tree.heading(c, text=t, anchor="w")
+            self.tree.column(c, width=wd, anchor="w", stretch=False)
+        sb = ttk.Scrollbar(lrow, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="x", expand=True)
+        sb.pack(side="left", fill="y")
+        self.tree.bind("<Button-1>", self.on_click)
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.pick())
+        self.tree.bind("<Double-Button-1>", lambda e: self.goto())
+        cap = ttk.Frame(w); cap.pack()
+        self.caps = []
+        for i in range(3):
+            f = ttk.Frame(cap, width=self.pw, height=22); f.pack(side="left"); f.pack_propagate(False)
+            lb = ttk.Label(f, text="", font=app.font_bold); lb.pack()
+            self.caps.append(lb)
+        self.canvas = tk.Canvas(w, width=W, height=self.ph, bg="black", highlightthickness=0)
+        self.canvas.pack(padx=10)
+        vrow = ttk.Frame(w); vrow.pack(fill="x", padx=10, pady=(4, 0))
+        self.b_play = ttk.Button(vrow, text="▶ 見比べる", command=self.toggle_play, state="disabled")
+        self.b_play.pack(side="left")
+        self.pos_label = ttk.Label(vrow, wraplength=W - 130, justify="left", text="一覧から選んで「見比べる」を押すと、くり返し再生します。", foreground=ui_color("muted"))
+        self.pos_label.pack(side="left", padx=10)
+        self.fill()
+        self.tick()
+
+    MODE = {"flat": "地が 1色", "picture": "絵のある場面"}
+
+    # ---- 一覧
+    def fill(self):
+        """一覧を作り直す。やり直しが要るもの（前の版の計算で作ったもの）に ☑ を付けておく"""
+        self.tree.delete(*self.tree.get_children())
+        self.rows = {}
+        for path in self.app.files:
+            for s, e in sorted(tuple(x) for x in self.app.flicks.get(path, [])):
+                f, ready = flick_path(path, s, e), flick_ready(path, s, e)
+                made = flick_made(f) if ready else None
+                now = bool(made and FLICK_ALGO[made[0]] == made[1])
+                r = {"path": path, "s": s, "e": e, "ready": ready, "mode": made[0] if made else None, "on": ready and not now,
+                     "fps": (self.app.finfo.get(path) or {}).get("fps") or 29.97,
+                     "how": "まだ作っていません（対象外）" if not ready else
+                            "もう今の版の計算です" if now else "前の版で作ったもの"}
+                i = str(len(self.rows))
+                self.rows[i] = r
+                self.tree.insert("", "end", iid=i)
+                self.show_row(i)
+        n, m = len(self.rows), sum(r["on"] for r in self.rows.values())
+        self.note.config(text="ならした所が、まだありません。" if not n else
+                         f"ならした範囲は {n} か所。やり直しが要るのは {m} か所です。" if m else
+                         f"ならした範囲は {n} か所。やり直しが要る所は、ありません。", foreground="")
+
+    def show_row(self, i):
+        r = self.rows[i]
+        self.tree.item(i, values=("" if not r["ready"] else "☑" if r["on"] else "☐", os.path.basename(r["path"]),
+                                  f"{fmt_tc(r['s'], r['fps'])} 〜 {fmt_tc(r['e'], r['fps'])}",
+                                  self.MODE.get(r["mode"], "調べて決めます") if r["ready"] else "", r["how"]))
+
+    def on_click(self, ev):
+        i = self.tree.identify_row(ev.y)
+        if i and not self.job and self.tree.identify_column(ev.x) == "#1" and self.rows[i]["ready"]:
+            self.rows[i]["on"] = not self.rows[i]["on"]
+            self.show_row(i)
+
+    def mark_all(self, on):
+        if self.job:
+            return
+        for i, r in self.rows.items():
+            r["on"] = on and r["ready"]
+            self.show_row(i)
+
+    # ---- やり直す
+    def start(self):
+        if self.job:
+            self.stop = True
+            self.note.config(text="中止しています…")
+            return
+        todo = [i for i in self.rows if self.rows[i]["on"]]
+        if not todo:
+            self.note.config(text="やり直す所に ☑ を付けてください。", foreground="")
+            return
+        if not self.ff:
+            self.note.config(text="「通常用ffmpeg」が見つかりません。「④ エンコード」で選んでください。", foreground=ui_color("bad"))
+            return
+        if self.app.running:
+            messagebox.showinfo(APP_TITLE, "エンコード中です。ならした動画を使っているので、終わってから押してください。", parent=self.win)
+            return
+        if self.app.flick_win:
+            messagebox.showinfo(APP_TITLE, "「明るさの揺れをならす」の窓を閉じてから押してください。", parent=self.win)
+            return
+        self.unview()
+        for i in todo:                            # 長さと速さは、画面のスレッドで調べておく（まだ開いていない動画のため）
+            info = self.app.info_for(self.rows[i]["path"]) or {}
+            self.rows[i]["n"] = info.get("nframes") or 0
+            self.rows[i]["fps"] = info.get("fps") or self.rows[i]["fps"]
+        self.job, self.stop, self.t0 = True, False, time.time()
+        self.b_run.config(text="中止")
+        self.b_back.config(state="disabled")
+        self.th = threading.Thread(target=self.work, args=([(i, dict(self.rows[i])) for i in todo],), daemon=True)
+        self.th.start()
+
+    def work(self, todo):
+        total = sum(r["e"] - r["s"] + 1 + 2 * FLICK_MARGIN for _i, r in todo)
+        past, bad, good = 0, 0, 0
+        try:
+            for k, (i, r) in enumerate(todo):
+                size = r["e"] - r["s"] + 1 + 2 * FLICK_MARGIN
+                name = f"{k + 1} / {len(todo)} か所目（{os.path.basename(r['path'])}  {fmt_tc(r['s'], r['fps'])} 〜）"
+                try:
+                    out = self.one(i, r, lambda f, t: self.q.put(("prog", (past + size * f) / total, name, t)))
+                    good += 1
+                    self.q.put(("row", i, out))
+                except InterruptedError:
+                    raise
+                except Exception as ex:      # 1か所の失敗で、残りを止めない（失敗した所は、前のものがそのまま残る）
+                    bad += 1
+                    self.q.put(("row", i, {"how": "できませんでした（前のまま）：" + " ".join(str(ex).split())[:120], "bad": True}))
+                past += size
+            self.q.put(("end", good, bad, False))
+        except InterruptedError:
+            self.q.put(("end", good, bad, True))
+
+    def one(self, i, r, prog):
+        """1か所を作り直して、入れかえる"""
+        path, s, e = r["path"], r["s"], r["e"]
+        final, old = flick_path(path, s, e), flick_old(path, s, e)
+        halt = lambda: self.stop
+        self.q.put(("row", i, {"how": "作り直しています…"}))
+        prog(0.0, "動画の形式を調べています…")
+        st = flick_stream(self.probe or "ffprobe", path)
+        if isinstance(st, str):
+            raise RuntimeError(st)
+        w, h, fps = st
+        n = r["n"]
+        if not n:
+            raise RuntimeError("動画の長さを調べられませんでした")
+        mode = r["mode"]
+        if not mode:
+            prog(0.0, "前にどちらの直し方で作ったかを調べています…")
+            mode = flick_which(self.ff, path, s, e, n, w, h, fps, final, halt)
+            self.q.put(("row", i, {"mode": mode}))
+        tmp = f"{final}.{os.getpid()}-redo.part"
+        try:
+            res = flick_make(self.ff, path, s, e, n, w, h, fps, tmp, progress=prog, stop=halt, mode=mode, want_shots=False)
+            if avi_total_frames(tmp) != e - s + 1:
+                raise RuntimeError("出来た動画のコマ数が合いません")
+            x0, x1, was = int(w * 0.08), int(w * 0.92), []
+            for buf in _flick_frames(self.ff, final, 0, e - s + 1, w, h, fps):       # 前のものの、明るさの動き（比べるため）
+                y = np.frombuffer(buf, np.uint8, w * h).reshape(h, w)
+                was += [float(y[k::2, x0:x1].mean()) for k in (0, 1)]
+            if halt():
+                raise InterruptedError
+            if (s, e) not in [tuple(x) for x in self.app.flicks.get(path, [])]:
+                raise RuntimeError("途中で、この範囲の印が外されました")
+            for t in range(6):                                                # ほかで読んでいる最中のことがあるので、少し待つ
+                try:
+                    os.replace(final, old)
+                    break
+                except OSError:
+                    if t == 5:
+                        raise
+                    time.sleep(1.0)
+            try:
+                os.replace(tmp, final)
+            except OSError:
+                os.replace(old, final)
+                raise
+        finally:
+            for t in range(6):
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                    break
+                except OSError:
+                    time.sleep(0.5)
+        b, c, a = flick_wob(res["before"]), flick_wob(was) if len(was) == len(res["after"]) else None, flick_wob(res["after"])
+        same = c is not None and np.abs(np.array(was) - np.array(res["after"])).max() < 0.02
+        worse = c is not None and a > c * 1.2 + 0.5
+        how = "済・前と同じ" if same else "※前より大きめ" if worse else "済"
+        how += f"　揺れ {b:.1f} → {a:.1f}" + ("" if c is None or same else f"（前 {c:.1f}）")
+        return {"how": how, "on": False, "mode": mode,
+                "done": True, "worse": worse, "bad": False}
+
+    def tick(self):
+        try:
+            while True:
+                m = self.q.get_nowait()
+                if m[0] == "prog":
+                    self.bar.config(value=m[1])
+                    left = ""
+                    if m[1] > 0.03 and time.time() - self.t0 > 5:
+                        left = f"　残り およそ {fmt_dur((time.time() - self.t0) * (1 - m[1]) / m[1])}"
+                    if not self.stop:
+                        self.note.config(text=f"{m[2]}　{m[3]}{left}", foreground="")
+                elif m[0] == "row":
+                    r = self.rows[m[1]]
+                    r.update(m[2])
+                    self.show_row(m[1])
+                    self.tree.see(m[1])
+                    if m[2].get("done"):
+                        self.changed(r["path"])
+                elif m[0] == "end":
+                    self.end(*m[1:])
+                elif m[0] == "shots" and m[1] == self.view:
+                    self.shots, self.pos = m[2], 0
+                    if self.shots:
+                        self.playing = True
+                        self.b_play.config(text="■ 止める", state="normal")
+                    else:
+                        self.b_play.config(state="normal", text="▶ 見比べる")
+                        self.pos_label.config(text="絵を取り出せませんでした。")
+        except queue.Empty:
+            pass
+        if self.playing and self.shots:
+            self.show()
+            self.pos = (self.pos + 1) % len(self.shots)
+        try:
+            self.win.after(33 if self.playing else 100, self.tick)
+        except tk.TclError:
+            pass
+
+    def changed(self, path):
+        self.app.scan_marks()
+        if path == self.app.cur_path:
+            self.app.flick_changed()
+
+    def end(self, good, bad, stopped):
+        self.job = False
+        self.b_run.config(text="☑ の所をやり直す")
+        self.bar.config(value=0 if stopped else 1.0)
+        for i, r in self.rows.items():
+            if r["how"] == "作り直しています…":
+                r["how"] = "中止しました（前のまま）"
+                self.show_row(i)
+        w = sum(bool(r.get("worse")) for r in self.rows.values())
+        t = ("中止しました。" if stopped else "終わりました。") + f"やり直した所：{good} か所"
+        t += f"・できなかった所：{bad} か所（前のまま使います）" if bad else ""
+        t += f"\n揺れの残りが前より大きめの所が {w} か所あります（目安）。選んで「見比べる」で確かめてください。" if w else ""
+        self.note.config(text=t, foreground=ui_color("note") if bad or w else "")
+        self.app.status.config(text=f"ならした所をやり直しました（{good} か所）。エンコードには、新しいものを使います。" if good else "やり直しを中止しました。" if stopped else "")
+        self.pick()
+
+    # ---- 見比べる・戻す
+    def picked(self):
+        sel = self.tree.selection()
+        return self.rows.get(sel[0]) if sel else None
+
+    def unview(self):
+        self.view += 1
+        self.playing, self.shots, self.pos = False, [], 0
+        self.canvas.delete("all")
+        self.b_play.config(text="▶ 見比べる", state="disabled")
+        self.pos_label.config(text="")
+
+    def pick(self):
+        if self.job:
+            return
+        self.unview()
+        r = self.picked()
+        old = bool(r and os.path.exists(flick_old(r["path"], r["s"], r["e"])))
+        self.b_back.config(state="normal" if old else "disabled")
+        self.b_play.config(state="normal" if r and r["ready"] and self.ff else "disabled")
+        if r and r.get("bad"):                    # 長い理由は、一覧では切れるので下に出す
+            self.pos_label.config(text=r["how"])
+        for lb, t in zip(self.caps, ("元のまま", "前の直し", "今の直し") if old else ("元のまま", "今の直し", "")):
+            lb.config(text=t)
+
+    def toggle_play(self):
+        if self.shots:
+            self.playing = not self.playing
+            self.b_play.config(text="■ 止める" if self.playing else "▶ 見比べる")
+            return
+        r = self.picked()
+        if not r or self.job:
+            return
+        self.b_play.config(state="disabled")
+        self.pos_label.config(text="絵を取り出しています…")
+        threading.Thread(target=self.load, args=(self.view, dict(r)), daemon=True).start()
+
+    def load(self, view, r):
+        """元・前・今の絵を並べた、小さな絵の列を作る"""
+        out = []
+        try:
+            st = flick_stream(self.probe or "ffprobe", r["path"])
+            if not isinstance(st, str):
+                w, h, fps = st
+                n, old = r["e"] - r["s"] + 1, flick_old(r["path"], r["s"], r["e"])
+                src = [(r["path"], r["s"])] + ([(old, 0)] if os.path.exists(old) else []) + [(flick_path(r["path"], r["s"], r["e"]), 0)]
+                for bufs in zip(*(_flick_frames(self.ff, f, a, n, w, h, fps) for f, a in src)):
+                    if view != self.view:
+                        return
+                    im = Image.fromarray(np.concatenate([_flick_small(b, w, h) for b in bufs], axis=1))
+                    bio = io.BytesIO()
+                    im.resize((self.pw * len(bufs), self.ph)).save(bio, "JPEG", quality=88)
+                    out.append(bio.getvalue())
+        except Exception:
+            pass
+        self.q.put(("shots", view, out))
+
+    def show(self):
+        r = self.picked()
+        if not r:
+            return
+        self.photo = ImageTk.PhotoImage(Image.open(io.BytesIO(self.shots[self.pos])))
+        self.canvas.delete("all")
+        self.canvas.create_image(0, 0, image=self.photo, anchor="nw")
+        for k in (1, 2):
+            self.canvas.create_line(k * self.pw, 0, k * self.pw, self.ph, fill="#ffffff")
+        n = r["s"] + self.pos
+        self.pos_label.config(text=f"{fmt_tc(n, r['fps'])}（#{n}）")
+
+    def back(self):
+        r = self.picked()
+        if not r or self.job:
+            return
+        if self.app.running:
+            messagebox.showinfo(APP_TITLE, "エンコード中です。終わってから押してください。", parent=self.win)
+            return
+        self.unview()
+        self.win.update_idletasks()
+        final, old = flick_path(r["path"], r["s"], r["e"]), flick_old(r["path"], r["s"], r["e"])
+        for t in range(10):                       # 見比べるために読んでいた ffmpeg が終わるのを、少し待つ
+            try:
+                os.replace(old, final)
+                break
+            except OSError as ex:
+                if t == 9:
+                    messagebox.showerror(APP_TITLE, f"前の直しに戻せませんでした：\n{ex}", parent=self.win)
+                    self.pick()
+                    return
+                time.sleep(0.2)
+        r.update(how="前の直しに戻しました", worse=False)
+        self.show_row(self.tree.selection()[0])
+        self.changed(r["path"])
+        self.pick()
+
+    def goto(self):
+        r = self.picked()
+        if not r or r["path"] not in self.app.files:
+            return
+        if self.app.cur_path != r["path"]:
+            self.app.listbox.selection_set(())
+            self.app.select_index(self.app.files.index(r["path"]))
+        def go(k=0):
+            if self.app.cur_path == r["path"] and self.app.cur_info():
+                self.app.goto_frame(r["s"])
+            elif k < 50:
+                self.app.root.after(100, lambda: go(k + 1))
+        go()
+
+    # ---- 閉じる
+    def halt(self):
+        """やり直しを止めて、作りかけが片づくのを待つ（アプリを終わらせるとき）"""
+        self.stop = True
+        if self.th is not None:
+            self.th.join(timeout=8)
+
+    def close(self):
+        if self.job:
+            if messagebox.askyesno(APP_TITLE, "やり直しの途中です。中止しますか？\n\n（もう入れかわった所は、そのままです）", parent=self.win):
+                self.stop = True
+            return
+        olds = [f for f in (flick_old(r["path"], r["s"], r["e"]) for r in self.rows.values()) if os.path.exists(f)]
+        if olds:
+            mb = sum(os.path.getsize(f) for f in olds) / 1e6
+            a = messagebox.askyesnocancel(
+                APP_TITLE, f"入れかえる前の直しが {len(olds)} 本（約 {mb:,.0f}MB）残っています。消して閉じますか？\n\n"
+                           "はい ＝ 消して閉じる（もう前の直しには戻せません）\n"
+                           "いいえ ＝ 残して閉じる（この窓をもう一度開けば、見比べたり、戻したりできます）", parent=self.win)
+            if a is None:
+                return
+            self.unview()
+            if a:
+                self.remove(olds)
+        self.view += 1
+        self.playing = False
+        self.app.flick_redo_win = None
+        self.win.destroy()
+
+    def remove(self, names, k=0):
+        left = []
+        for f in names:
+            try:
+                os.remove(f)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                left.append(f)
+        if left and k < 10:                       # 見比べるために読んでいた ffmpeg が終わってから、もう一度
+            self.app.root.after(500, lambda: self.remove(left, k + 1))
+
+
 class App:
     def __init__(self, root):
         apply_ui_theme(root, read_ui_theme())      # 部品を作る前に、見た目（色）を決める
@@ -12456,6 +12943,7 @@ class App:
         self.flicks = {}           # 動画のパス → 明るさの揺れをならす区間 [(開始, 終了)]（v1.52.0）
         self.flick_win = None
         self.flick_mode = "flat"   # 「明るさの揺れをならす」の直し方（起動している間だけ覚える。v1.55.0）
+        self.flick_redo_win = None # 「ならした所を、まとめてやり直す」の窓（v1.62.0）
         self.flick_scans = {}      # 動画のパス → 「動画全体から、明るさの揺れを探す」の結果（起動している間だけ覚える。v1.53.0）
         self.flick_scan_win = None
         self.flick_scan_job = False
@@ -13365,6 +13853,9 @@ class App:
         self.b_flick_scan.pack(side="left", padx=6)
         self.b_head = ttk.Button(frow, text="場面の頭の明るさを直す…", command=self.open_head)
         self.b_head.pack(side="left")
+        frow2 = ttk.Frame(f); frow2.pack(fill="x", padx=8, pady=(0, 2))
+        self.b_flick_redo = ttk.Button(frow2, text="ならした所を、今の版でまとめてやり直す…", command=self.open_flick_redo)
+        self.b_flick_redo.pack(side="left")
 
         # 削除ボタンは、画面が低くても隠れないよう、リストの上に置く
         row2 = ttk.Frame(f); row2.pack(fill="x", padx=8, pady=(2, 0))
@@ -13405,7 +13896,7 @@ class App:
                   foreground=ui_color("muted"), justify="left").pack(anchor="w", padx=8, pady=(2, 8))
 
         if not HAS_PREVIEW:
-            for b in (self.b_s, self.b_e, self.b_add, self.b_flick_pend, self.b_flick_scan, self.b_head):
+            for b in (self.b_s, self.b_e, self.b_add, self.b_flick_pend, self.b_flick_scan, self.b_head, self.b_flick_redo):
                 b.config(state="disabled")
         self.update_pos_labels()
 
@@ -13950,6 +14441,9 @@ class App:
         if self.flick_win:
             self.flick_win.win.lift()
             return False
+        if self.flick_redoing():
+            messagebox.showinfo(APP_TITLE, "「ならした所を、まとめてやり直す」の途中です。終わってから押してください。")
+            return False
         info = self.cur_info()
         if (e - s + 1) / info["fps"] > FLICK_MAX_SEC:
             messagebox.showinfo(
@@ -13964,6 +14458,21 @@ class App:
             return False
         self.flick_win = FlickWindow(self, self.cur_path, s, e, drop_on_cancel=drop_on_cancel, replaces=replaces)
         return True
+
+    def open_flick_redo(self):
+        """一覧の動画の、ならした所を、今の版の計算でまとめて作り直す窓（v1.62.0）"""
+        if not HAS_PREVIEW:
+            messagebox.showinfo(APP_TITLE, "この機能には、Pillow と numpy が要ります。")
+        elif self.flick_redo_win:
+            self.flick_redo_win.win.lift()
+        elif not any(self.flicks.get(p) for p in self.files):
+            messagebox.showinfo(APP_TITLE, "一覧の動画に、「揺れをならす」の範囲がありません。\n\n"
+                                           "やり直したい動画を、先に「①」の一覧に追加してください。")
+        else:
+            self.flick_redo_win = FlickRedoWindow(self)
+
+    def flick_redoing(self):
+        return bool(self.flick_redo_win and self.flick_redo_win.job)
 
     def open_flick_scan(self):
         """動画全体を読んで、明るさの揺れの候補を探す窓（見るだけ。v1.53.0）"""
@@ -15320,7 +15829,7 @@ class App:
         rec, asst = self.recorder, self.assistant
         want = bool(self.running or self._covering
                     or (rec is not None and (rec.job or getattr(rec, "importing", False) or getattr(rec, "streak_job", None)))
-                    or (asst is not None and asst.scan_job) or self.flick_scan_job or self.head_job)
+                    or (asst is not None and asst.scan_job) or self.flick_scan_job or self.head_job or self.flick_redoing())
         if want != self._awake:
             self._awake = want
             keep_awake(want)
@@ -15340,6 +15849,10 @@ class App:
             return
         if rec is not None and rec.job and not messagebox.askyesno(APP_TITLE, "録画中です。録画を止めて終了しますか？"):
             return
+        if self.flick_redoing():
+            if not messagebox.askyesno(APP_TITLE, "「ならした所を、まとめてやり直す」の途中です。中止して終了しますか？"):
+                return
+            self.flick_redo_win.halt()
         if self.running:
             self.cancel_encode()
             p, tmp = self.proc, getattr(self, "cur_tmp", None)
@@ -15552,6 +16065,9 @@ class App:
         if self.recorder is not None and self.recorder.job:      # 更新するとアプリを開き直すので、録画中はしない
             messagebox.showinfo(APP_TITLE, "録画中は更新できません。録画を止めてから押してください。")
             return
+        if self.flick_redoing():
+            messagebox.showinfo(APP_TITLE, "「ならした所を、まとめてやり直す」の途中は更新できません。終わってから押してください。")
+            return
         self.b_update.config(state="disabled")
         self.upd_note.config(text="更新を確認しています…")
         self.status.config(text="更新を確認しています…")
@@ -15675,6 +16191,9 @@ class App:
             return
         if not self.files:
             messagebox.showinfo(APP_TITLE, "先に動画ファイルを追加してください。")
+            return
+        if encode and self.flick_redoing():      # ならした動画が、途中で入れかわるので
+            messagebox.showinfo(APP_TITLE, "「ならした所を、まとめてやり直す」の途中です。終わってから、エンコードを始めてください。")
             return
         if encode and self.recorder is not None and self.recorder.job and not messagebox.askyesno(
                 APP_TITLE, "録画中です。\n\nエンコードを同時に動かすと、録画の書き込みが遅れるおそれがあります。\n"
