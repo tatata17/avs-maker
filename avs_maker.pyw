@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.56.3"
+APP_VERSION = "1.57.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -10865,6 +10865,7 @@ class FlickWindow:
     def __init__(self, app, path, s, e, drop_on_cancel=False, replaces=()):
         self.replaces = [tuple(x) for x in replaces]   # 「この直しを使う」で入れかわる、前の範囲（重なる範囲を 1つにまとめたとき。v1.56.3）
         self.app, self.path, self.s, self.e = app, path, int(s), int(e)
+        self.orig = (int(s), int(e))              # 窓を開いたときの範囲（窓の中で範囲を変えても、「この直しを使う」までは、印はこのまま。v1.57.0）
         self.drop_on_cancel = drop_on_cancel      # 「やめる」で、この範囲の印も消すか（開始点〜終了点から、新しく決めた範囲のとき）
         self.final = flick_path(path, s, e)
         # 作りかけの名前は、窓ごとに別にする（v1.54.2）。同じ範囲を「やめる」→ すぐ作り直したとき、
@@ -10889,8 +10890,33 @@ class FlickWindow:
         w.resizable(False, False)
         w.protocol("WM_DELETE_WINDOW", self.cancel)
         pad = dict(padx=10, pady=4)
-        ttk.Label(w, text=f"{os.path.basename(path)}\n区間：{fmt_tc(self.s, self.fps)} 〜 {fmt_tc(self.e, self.fps)}"
-                          f"（#{self.s} 〜 #{self.e}・{self.e - self.s + 1} コマ）", justify="left").pack(anchor="w", **pad)
+        self.headf = ttk.Frame(w); self.headf.pack(fill="x", **pad)
+        self.head = ttk.Label(self.headf, text="", justify="left")
+        self.head.pack(side="left")
+        self.b_more = ttk.Button(self.headf, text="範囲を変える ▼", command=self.toggle_range)
+        self.b_more.pack(side="right", anchor="n")
+        self.set_head()
+        # 範囲を変える（v1.57.0）。この窓の中で、開始・終了を動かして作り直せる。残す区間は変えない
+        rf = self.rangef = ttk.LabelFrame(w, text="範囲を変える（揺れていない所から始めて、揺れていない所で終えます。残す区間は変わりません）")
+        self.v_s, self.v_e = tk.StringVar(value=str(self.s)), tk.StringVar(value=str(self.e))
+        step = max(1, int(round(self.fps)))
+        r1 = ttk.Frame(rf); r1.pack(fill="x", padx=8, pady=(2, 0))
+        for name, var, key in (("開始", self.v_s, "s"), ("終了", self.v_e, "e")):
+            ttk.Label(r1, text=name).pack(side="left", padx=(0 if key == "s" else 10, 2))
+            ttk.Button(r1, text="◀1秒", width=5, command=lambda v=var: self.nudge(v, -step)).pack(side="left")
+            sp = ttk.Spinbox(r1, textvariable=var, from_=0, to=max(self.nframes - 1, 1), increment=1, width=7)
+            sp.pack(side="left", padx=1)
+            sp.bind("<Return>", lambda ev: self.apply_range())
+            ttk.Button(r1, text="1秒▶", width=5, command=lambda v=var: self.nudge(v, step)).pack(side="left")
+            ttk.Button(r1, text="今の位置", width=7, command=lambda v=var: self.range_here(v)).pack(side="left", padx=(2, 0))
+        r2 = ttk.Frame(rf); r2.pack(fill="x", padx=8, pady=(2, 4))
+        self.b_range = ttk.Button(r2, text="この範囲で作り直す", command=self.apply_range, state="disabled")
+        self.b_range.pack(side="right")
+        self.range_note = ttk.Label(r2, text="", foreground=ui_color("muted"), justify="left")
+        self.range_note.pack(side="left")
+        self.v_s.trace_add("write", lambda *a: self.range_changed())
+        self.v_e.trace_add("write", lambda *a: self.range_changed())
+        self.range_changed()
         # 直し方（v1.55.0）。選び直すと、その直し方で作り直す。起動している間は、前に選んだものを覚えておく
         self.mode = tk.StringVar(value=getattr(app, "flick_mode", "flat"))
         mf = ttk.LabelFrame(w, text="直し方（揺れの形に合うほうを選びます。選び直すと、作り直します）")
@@ -10927,6 +10953,87 @@ class FlickWindow:
         ttk.Button(row2, text="やめる（何も変えない）", command=self.cancel).pack(side="right", padx=6)
         threading.Thread(target=self.work, args=(0, self.tmp, self.mode.get()), daemon=True).start()
         self.tick()
+
+    def set_head(self):
+        self.head.config(text=f"{os.path.basename(self.path)}\n区間：{fmt_tc(self.s, self.fps)} 〜 {fmt_tc(self.e, self.fps)}"
+                              f"（#{self.s} 〜 #{self.e}・{self.e - self.s + 1} コマ）")
+
+    def toggle_range(self):
+        """「範囲を変える」の欄を出す／しまう。出すと窓が画面からはみ出すときは、上の説明の文をしまう"""
+        if self.rangef.winfo_manager():
+            self.rangef.pack_forget()
+            self.b_more.config(text="範囲を変える ▼")
+            if not self.about.winfo_manager():
+                self.about.pack(anchor="w", padx=10, pady=4, before=self.bar)
+            return
+        self.rangef.pack(fill="x", padx=10, pady=4, after=self.headf)
+        self.b_more.config(text="範囲を変える ▲")
+        self.win.update_idletasks()
+        if self.win.winfo_reqheight() > self.win.winfo_screenheight() - 90:
+            self.about.pack_forget()
+
+    def range_typed(self):
+        """欄に入っている開始・終了（コマ番号か時間）。読めなければ None"""
+        out = []
+        for v in (self.v_s, self.v_e):
+            try:
+                out.append(parse_position(v.get().strip().lstrip("#"), self.fps, self.nframes))
+            except ValueError:
+                return None
+        return tuple(out)
+
+    def range_changed(self):
+        t = self.range_typed()
+        if t is None:
+            self.range_note.config(text="コマ番号か、時間（例 0:25:57.5）で入れてください。")
+            self.b_range.config(state="disabled")
+            return
+        s, e = t
+        same = (s, e) == (self.s, self.e)
+        if e <= s:
+            self.range_note.config(text="終了が、開始より前になっています。")
+        else:
+            d = f"{s - self.s:+d}" if s != self.s else "そのまま"
+            d2 = f"{e - self.e:+d}" if e != self.e else "そのまま"
+            self.range_note.config(text=f"{fmt_tc(s, self.fps)} 〜 {fmt_tc(e, self.fps)}・{e - s + 1} コマ（{fmt_dur((e - s + 1) / self.fps)}）"
+                                        + ("" if same else f"　開始 {d}・終了 {d2} コマ"))
+        self.b_range.config(state="disabled" if same or e <= s else "normal")
+
+    def nudge(self, var, d):
+        try:
+            n = parse_position(var.get().strip().lstrip("#"), self.fps, self.nframes)
+        except ValueError:
+            n = self.s if var is self.v_s else self.e
+        var.set(str(max(0, min(self.nframes - 1, int(n) + d))))
+
+    def range_here(self, var):
+        """下の絵で今見ている位置を、開始（か終了）にする"""
+        if self.res and self.res["shots"]:
+            var.set(str(self.s + self.pos))
+
+    def apply_range(self):
+        """欄の範囲で作り直す。印（app.flicks）は、「この直しを使う」を押すまで変えない"""
+        t = self.range_typed()
+        if t is None or t[1] <= t[0] or t == (self.s, self.e):
+            return
+        s, e = t
+        sec = (e - s + 1) / self.fps
+        if sec > FLICK_MAX_SEC:
+            messagebox.showinfo(APP_TITLE, f"この範囲は {fmt_dur(sec)} あります。1回にならせるのは {FLICK_MAX_SEC:.0f} 秒までです。", parent=self.win)
+            return
+        mine = [self.orig] + list(self.replaces)
+        hit = [(a, b) for a, b in (tuple(x) for x in self.app.flicks.get(self.path, []))
+               if (a, b) not in mine and a <= e and s <= b]
+        if hit:
+            names = "、".join(f"#{a} 〜 #{b}" for a, b in sorted(hit))
+            messagebox.showinfo(APP_TITLE, f"ほかの「揺れをならす範囲」（{names}）と重なります。\n重ならない所までにしてください。", parent=self.win)
+            return
+        self.s, self.e = s, e
+        self.final = flick_path(self.path, s, e)
+        self.v_s.set(str(s)); self.v_e.set(str(e))
+        self.set_head()
+        self.restart()
+        self.range_changed()
 
     def set_about(self):
         self.about.config(text=(
@@ -11096,15 +11203,22 @@ class FlickWindow:
         except OSError as ex:
             messagebox.showerror(APP_TITLE, f"ならした動画を置けませんでした：\n{ex}", parent=self.win)
             return
-        self.app.flick_replaced(self.path, self.replaces)
+        olds = list(self.replaces)
+        now = (self.s, self.e)
+        if now != self.orig:               # 窓の中で範囲を変えた：前の範囲の印（と、ならした動画）を、新しい範囲に入れかえる
+            olds.append(self.orig)
+            fl = [tuple(x) for x in self.app.flicks.get(self.path, [])]
+            if now not in fl:
+                self.app.flicks[self.path] = fl + [now]
+        self.app.flick_replaced(self.path, [x for x in olds if x != now])
         self.close()
         self.app.flick_changed(f"明るさの揺れをならした動画を作りました（{os.path.basename(self.final)}）。エンコードのとき、この区間に使います。")
 
     def cancel(self):
         self.stop = True
         self.close()
-        if self.drop_on_cancel and self.app.cur_path == self.path and not flick_ready(self.path, self.s, self.e):
-            self.app.flick_drop(self.s, self.e, ask=False)
+        if self.drop_on_cancel and self.app.cur_path == self.path and not flick_ready(self.path, *self.orig):
+            self.app.flick_drop(*self.orig, ask=False)
         self.remove_later(self.tmp)
 
     def close(self):
