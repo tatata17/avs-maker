@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.62.0"
+APP_VERSION = "1.62.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1424,7 +1424,9 @@ FLICK_P_KNEE = 110.0             # これより明るい所は、白い字の明
 FLICK_P_MIN_A, FLICK_P_MIN_B = 0.03, 2.0   # 倍率が 3%・ずれが 2 より小さいフィールドは、そのままにする（動く絵での誤りを減らす）
 FLICK_P_NEAR = 45                 # 揺れたフィールドの前後このフィールド数（約 0.75 秒）は、小さなずれも続けて戻す（v1.56.1）
 FLICK_P_FADE = 15                 # そのうち、端のこのフィールド数で、だんだん弱める
-FLICK_P_TRUST = 4                # 直しの強さを決めるときに見る、前後のフィールド数（v1.60.0）
+FLICK_P_TRUST = 8                # 直しの強さを決めるときに見る、前後のフィールド数（v1.60.0。v1.62.1 で 4 → 8）
+FLICK_P_LOW, FLICK_P_FULL = 0.55, 0.65   # 合った割合がこれより低ければ直さない・これ以上なら全部戻す（v1.62.1。前は 0.6・0.8 で、戻し方が半分になる所があった）
+FLICK_P_LEVEL = 0.10             # 明るさがこの割合より大きく変わったまま戻らない所だけを「段」と見る（v1.62.1。前は 0.05 で、ゆっくり動く揺れまで段と見ていた）
 FLICK_M_PIVOT = 28.0             # 動く絵：明るさの落ちこみの軸（実物では、これより暗い所はほとんど変わらない。v1.61.0）
 FLICK_M_JUMP = 0.05              # 動く絵：止まっている所が 2 フィールドの間にこの割合より大きく変わったら、揺れと見る
 FLICK_M_LAGS = (1, 2, 3, 4, 6, 8)    # 動く絵：何フィールド前と比べるか
@@ -1434,7 +1436,7 @@ FLICK_P_BANDS = 8                # 1フィールドの途中で明るさが変�
 
 # 直し方の計算の版。ならした動画の中のコメントに書いておき、「まとめてやり直す」で、作り直しが要るかを見分ける（v1.62.0）。
 # 計算を変えて仕上がりが変わったら、その直し方のほうだけ、アプリの版に上げる（上げ忘れると、やり直しの対象にならない）
-FLICK_ALGO = {"flat": "1.52.0", "picture": "1.61.1"}
+FLICK_ALGO = {"flat": "1.52.0", "picture": "1.62.1"}
 FLICK_TAG = "flickfix"
 
 
@@ -1451,6 +1453,14 @@ def flick_made(path):
 def flick_old(path, s, e):
     """「まとめてやり直す」で入れかえる前の、ならした動画の置き場所（戻せるように、窓を閉じるまで残す）"""
     return flick_path(path, s, e) + ".前"
+
+
+def file_mtime(path):
+    """ファイルの更新日時（秒。読めなければ None）"""
+    try:
+        return int(os.path.getmtime(path))
+    except OSError:
+        return None
 
 
 def flick_wob(x):
@@ -1616,7 +1626,7 @@ def flick_steps(c, edges):
             settle = np.median(lv[i + 18:i + 30])                               # 0.5 秒以内に、新しい明るさに落ちつくか
             slope = abs(np.median(lv[i - 10:i]) - np.median(lv[max(0, i - 40):i - 30])) if i >= 34 else 0.0
             d = np.array([a - b for a in after for b in before]) * np.sign(jump[np.abs(jump).argmax()])
-            if d.min() >= max(0.05, 1.5 * slope) and abs(after[0] - after[1]) < 0.03 and abs(settle - after[0]) < 0.03:
+            if d.min() >= max(FLICK_P_LEVEL, 1.5 * slope) and abs(after[0] - after[1]) < 0.03 and abs(settle - after[0]) < 0.03:
                 out.append(s0 + i)
                 last = i
     return out
@@ -1690,7 +1700,7 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
                     A[i, k], B[i, k] = ak, bk
                     qs.append(qk)
                 Q[i] = float(np.mean(qs))
-                if Q[i] < 0.6:                # 合わない（字が消えている間・動きの大きい所 など）：そのままにする
+                if Q[i] < FLICK_P_LOW:                # 合わない（字が消えている間・動きの大きい所 など）：そのままにする
                     A[i], B[i] = 1.0, 0.0
                 elif Q[i] >= 0.8:
                     aa, bb = np.interp(rows, np.arange(nb), A[i]), np.interp(rows, np.arange(nb), B[i])
@@ -1735,7 +1745,7 @@ def flick_trust(Q, edges):
         if s1 <= s0:
             continue
         m = np.array([np.median(Q[max(s0, i - k):min(s1, i + k + 1)]) for i in range(s0, s1)])
-        m = np.clip((m - 0.6) / 0.2, 0.0, 1.0)
+        m = np.clip((m - FLICK_P_LOW) / (FLICK_P_FULL - FLICK_P_LOW), 0.0, 1.0)
         m = np.convolve(np.pad(m, k, mode="edge"), np.ones(2 * k + 1) / (2 * k + 1), mode="valid")      # 入り・切れをなだらかに
         s[s0:s1] = m
     s[Q >= 0.8] = 1.0                    # よく合っているフィールドは、まわりによらず全部戻す（場面の頭や、字が出た直後に始まる揺れを弱めない）
@@ -12563,7 +12573,7 @@ class FlickRedoWindow:
 
     # ---- 一覧
     def fill(self):
-        """一覧を作り直す。やり直しが要るもの（前の版の計算で作ったもの）に ☑ を付けておく"""
+        """一覧を作り直す。☑ は、最初は 1つも付けない（v1.62.1。今の仕上がりで良い所を、うっかり作り直さないように）"""
         self.tree.delete(*self.tree.get_children())
         self.rows = {}
         for path in self.app.files:
@@ -12571,18 +12581,20 @@ class FlickRedoWindow:
                 f, ready = flick_path(path, s, e), flick_ready(path, s, e)
                 made = flick_made(f) if ready else None
                 now = bool(made and FLICK_ALGO[made[0]] == made[1])
-                r = {"path": path, "s": s, "e": e, "ready": ready, "mode": made[0] if made else None, "on": ready and not now,
+                kept = ready and self.app.flick_keep.get(f) == file_mtime(f)          # 見比べて、前の直しに戻した所
+                r = {"path": path, "s": s, "e": e, "ready": ready, "mode": made[0] if made else None, "on": False, "old": ready and not now and not kept,
                      "fps": (self.app.finfo.get(path) or {}).get("fps") or 29.97,
                      "how": "まだ作っていません（対象外）" if not ready else
-                            "もう今の版の計算です" if now else "前の版で作ったもの"}
+                            "もう今の版の計算です" if now else "前の直しに戻した所" if kept else "前の版で作ったもの"}
                 i = str(len(self.rows))
                 self.rows[i] = r
                 self.tree.insert("", "end", iid=i)
                 self.show_row(i)
-        n, m = len(self.rows), sum(r["on"] for r in self.rows.values())
+        n, m = len(self.rows), sum(r["old"] for r in self.rows.values())
         self.note.config(text="ならした所が、まだありません。" if not n else
-                         f"ならした範囲は {n} か所。やり直しが要るのは {m} か所です。" if m else
-                         f"ならした範囲は {n} か所。やり直しが要る所は、ありません。", foreground="")
+                         f"ならした範囲は {n} か所。前の版の計算で作ったものは {m} か所です。今の仕上がりで良い所は、やり直さなくて大丈夫です。\n"
+                         "やり直したい所にだけ ☑ を付けてください（新しい計算のほうが必ず良くなるとは限りません）。" if m else
+                         f"ならした範囲は {n} か所。前の版の計算で作ったものは、ありません。", foreground="")
 
     def show_row(self, i):
         r = self.rows[i]
@@ -12864,6 +12876,8 @@ class FlickRedoWindow:
                     return
                 time.sleep(0.2)
         r.update(how="前の直しに戻しました", worse=False)
+        self.app.flick_keep[final] = file_mtime(final)        # 次に開いたとき、勝手に ☑ を付けない（作り直すと日時が変わるので、自然に消える）
+        self.app.save_settings()
         self.show_row(self.tree.selection()[0])
         self.changed(r["path"])
         self.pick()
@@ -12961,6 +12975,7 @@ class App:
         self.clip = None           # 「設定をコピー」で覚えた設定
         self._loading = False      # 動画を選び替えて設定欄を書き換えている最中か
         self._save_job = None
+        self.flick_keep = {}          # 「まとめてやり直す」で前の直しに戻した、ならした動画 {場所: 更新日時}（v1.62.1）
         self.prev_list, self.prev_auto = [], False     # 前の一覧（load_settings が入れる）／次の起動で自動で戻すか
         self.vars = {}
         for key, val in DEFAULTS.items():
@@ -15798,6 +15813,8 @@ class App:
         try:
             self.prev_list = [str(p) for p in (data.get("last_list") or []) if isinstance(p, str)]
             self.prev_auto = bool(data.get("last_list_restore"))
+            keep = data.get("flick_keep")
+            self.flick_keep = {str(k): v for k, v in keep.items()} if isinstance(keep, dict) else {}
         except (TypeError, AttributeError):
             self.prev_list, self.prev_auto = [], False
         try:   # 古い版で保存したカット区間（パスごと）も読み込んでおく
@@ -15814,6 +15831,8 @@ class App:
         # 動画の一覧（v1.56.0）。一覧が空の間は、まだ戻していない「前の一覧」をそのまま残す
         data["last_list"] = list(self.files) or list(self.prev_list)
         data["last_list_restore"] = bool(self.prev_auto)
+        if self.flick_keep:                   # 「まとめてやり直す」で、前の直しに戻した所（v1.62.1）
+            data["flick_keep"] = self.flick_keep
         try:      # 書いている途中で止まっても壊れないよう、別名で書いてから入れ替える
             tmp = SETTINGS_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
