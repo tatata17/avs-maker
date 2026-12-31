@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.60.0"
+APP_VERSION = "1.60.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1563,6 +1563,33 @@ def _flick_white(ref, y):
     return _flick_blur(_flick_median(g, 9, 1), 2.0, 1)[0]
 
 
+def flick_steps(c, edges):
+    """同じ場面の途中で、明るさが一段変わったまま戻らない所（フィールドの番号）を探す（v1.60.1）。
+    揺れ（しばらくすると元に戻る）とは分ける。一段変わった所をまたいで「ふだんの絵」を作ると、段の前の明るさに合わせてしまうため"""
+    out = []
+    for s0, s1 in zip(edges[:-1], edges[1:]):
+        if s1 - s0 < 90:
+            continue
+        ref = np.maximum(np.median(c[s0:s1:3], axis=0) - 16.0, 8.0)
+        lv = np.log(np.maximum(np.median((c[s0:s1] - 16.0) / ref, axis=1), 0.02))
+        n, last = s1 - s0, -99
+        for i in range(30, n - 45):
+            jump = lv[i:i + 3] - lv[i - 1]
+            if i - last < 45 or abs(lv[i] - lv[i - 1]) < 0.03 or np.abs(jump).max() < 0.05:
+                continue
+            if abs(lv[i - 1] - np.median(lv[i - 10:i])) > 0.04:                   # 一瞬の光・落ちこみの戻りは、段ではない
+                continue
+            before = [np.median(lv[max(0, i - k):i]) for k in (10, 45, 90)]
+            after = [np.median(lv[i + 30:i + 60]), np.median(lv[i + 45:i + 90])]
+            settle = np.median(lv[i + 18:i + 30])                               # 0.5 秒以内に、新しい明るさに落ちつくか
+            slope = abs(np.median(lv[i - 10:i]) - np.median(lv[max(0, i - 40):i - 30])) if i >= 34 else 0.0
+            d = np.array([a - b for a in after for b in before]) * np.sign(jump[np.abs(jump).argmax()])
+            if d.min() >= max(0.05, 1.5 * slope) and abs(after[0] - after[1]) < 0.03 and abs(settle - after[0]) < 0.03:
+                out.append(s0 + i)
+                last = i
+    return out
+
+
 def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
     """絵のある場面の、明るさの揺れの戻し方を出す（v1.55.0）。
     yg ＝ 区画ごとの明るさ[フィールド × 行 × 列]、ug・vg ＝ 区画ごとの色、pw ＝ フィールドごとの白い所の明るさ。
@@ -1579,6 +1606,13 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
     cut = np.zeros(n, bool)
     cut[1:] = (fr[1:] > FLICK_P_CUT) & (fr[:-1] <= FLICK_P_CUT)
     edges = [0] + [int(i) for i in np.where(cut)[0]] + [n]
+    steps = set(flick_steps(c, edges))
+    edges = sorted(set(edges) | steps)
+
+    def window(i, s0, s1):
+        """「ふだんの絵」を作る範囲。一段変わる手前では、前後を同じ長さにする（じわじわ変わっている途中の明るさを、前へ引きもどさない）"""
+        k = min(FLICK_P_WIN, max(s1 - 1 - i, 0)) if s1 in steps else FLICK_P_WIN
+        return max(s0, i - k), min(s1, i + k + 1)
     hb = FLICK_P_BANDS
     nb = max(1, nr // hb)
     A, B, Q = np.ones((n, nb)), np.zeros((n, nb)), np.zeros(n)
@@ -1606,8 +1640,9 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
                     raise InterruptedError
                 if progress and i % 50 == 0:
                     progress((rnd + i / n) / rounds)
-                if ref is None or (i - s0) % FLICK_P_STEP == 0:
-                    ref = np.median(cc[max(s0, i - FLICK_P_WIN):min(s1, i + FLICK_P_WIN + 1)], axis=0)
+                if ref is None or (i - s0) % FLICK_P_STEP == 0 or s1 in steps and s1 - i <= FLICK_P_WIN:
+                    w0, w1 = window(i, s0, s1)
+                    ref = np.median(cc[w0:w1], axis=0)
                 a, b, q = _flick_fit(ref, c[i])
                 Wt[i] = _flick_white(ref.reshape(nr, nc), c3[i])
                 if q >= 0.8 and 0.4 < a < 2.5:
@@ -1635,7 +1670,8 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
     refw = np.zeros(n)
     for s0, s1 in zip(edges[:-1], edges[1:]):
         for i in range(s0, s1):
-            refw[i] = np.median(pw[max(s0, i - FLICK_P_WIN):min(s1, i + FLICK_P_WIN + 1)])
+            w0, w1 = window(i, s0, s1)
+            refw[i] = np.median(pw[w0:w1])
     return A, B, refw, Q, edges, G, Wt
 
 
