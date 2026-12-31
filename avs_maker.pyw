@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.56.2"
+APP_VERSION = "1.56.3"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -10862,7 +10862,8 @@ class FlickWindow:
     """「この範囲の明るさの揺れをならす」の窓（v1.52.0）。ならした動画を作って、前と後を見比べてから、使うかを決める。
     元の動画は変えない。使うと決めるまで、エンコードには何も影響しない"""
 
-    def __init__(self, app, path, s, e, drop_on_cancel=False):
+    def __init__(self, app, path, s, e, drop_on_cancel=False, replaces=()):
+        self.replaces = [tuple(x) for x in replaces]   # 「この直しを使う」で入れかわる、前の範囲（重なる範囲を 1つにまとめたとき。v1.56.3）
         self.app, self.path, self.s, self.e = app, path, int(s), int(e)
         self.drop_on_cancel = drop_on_cancel      # 「やめる」で、この範囲の印も消すか（開始点〜終了点から、新しく決めた範囲のとき）
         self.final = flick_path(path, s, e)
@@ -11095,6 +11096,7 @@ class FlickWindow:
         except OSError as ex:
             messagebox.showerror(APP_TITLE, f"ならした動画を置けませんでした：\n{ex}", parent=self.win)
             return
+        self.app.flick_replaced(self.path, self.replaces)
         self.close()
         self.app.flick_changed(f"明るさの揺れをならした動画を作りました（{os.path.basename(self.final)}）。エンコードのとき、この区間に使います。")
 
@@ -12479,6 +12481,29 @@ class App:
                 return a, b
         return None
 
+    def flick_union(self, s, e):
+        """(s, e) と、それに重なる「揺れをならす範囲」を全部合わせた範囲と、合わせた相手の一覧"""
+        fl = [tuple(x) for x in self.flicks.get(self.cur_path, [])]
+        hit = []
+        while True:
+            more = [(a, b) for a, b in fl if (a, b) not in hit and a <= e and s <= b]
+            if not more:
+                return s, e, hit
+            hit += more
+            s, e = min([s] + [a for a, _ in more]), max([e] + [b for _, b in more])
+
+    def flick_replaced(self, path, olds):
+        """まとめた範囲の ならした動画が出来たので、前の範囲（印と、ならした動画）を片づける"""
+        olds = [tuple(x) for x in olds]
+        if not olds:
+            return
+        self.flicks[path] = [tuple(x) for x in self.flicks.get(path, []) if tuple(x) not in olds]
+        for a, b in olds:
+            try:
+                os.remove(flick_path(path, a, b))
+            except OSError:
+                pass
+
     def flick_drop(self, s, e, ask=True):
         """範囲 (s, e) の揺れをならすのをやめる（ならした動画が残っていれば、消すかを聞く）"""
         path = self.cur_path
@@ -12508,13 +12533,31 @@ class App:
                                            "「この区間を残す ＋」は押さなくてかまいません。残す区間は変わりません）")
             return
         s, e = int(s), int(e)
-        new = (s, e) not in [tuple(x) for x in self.flicks.get(self.cur_path, [])]
+        olds = []
         clash = self.flick_clash(s, e)
-        if clash:
-            messagebox.showinfo(APP_TITLE, f"もうある「揺れをならす範囲」（#{clash[0]} 〜 #{clash[1]}）と重なっています。\n"
-                                           "重ならない範囲にするか、先に、そちらをやめてください。")
-            return
-        if not self.flick_open(s, e, drop_on_cancel=new):
+        if clash:                       # 重なるときは、1つの範囲にまとめて作り直せる（v1.56.3。前は断るだけだった）
+            u0, u1, hit = self.flick_union(s, e)
+            sec = (u1 - u0 + 1) / info["fps"]
+            names = "、".join(f"#{a} 〜 #{b}" for a, b in sorted(hit))
+            if sec > FLICK_MAX_SEC:
+                messagebox.showinfo(APP_TITLE, f"もうある「揺れをならす範囲」（{names}）と重なっています。\n"
+                                               f"まとめると {fmt_dur(sec)} になり、1回にならせる {FLICK_MAX_SEC:.0f} 秒を超えます。\n"
+                                               "重ならない範囲にするか、先に、そちらをやめてください。")
+                return
+            if not messagebox.askyesno(
+                    APP_TITLE, f"もうある「揺れをならす範囲」（{names}）と重なっています。\n\n"
+                               f"1つの範囲（#{u0} 〜 #{u1}・{u1 - u0 + 1} コマ・{fmt_dur(sec)}）にまとめて、作り直しますか？\n\n"
+                               "「はい」＝ まとめた範囲で作り直します。出来たものを見て「この直しを使う」を押したときに、"
+                               "前の範囲の ならした動画は、新しいものに入れかわります（前のものは消します）。"
+                               "「やめる」を押せば、今のまま残ります。\n"
+                               "「いいえ」＝ 何も変えません。"):
+                return
+            olds = [x for x in hit if x != (u0, u1)]
+            s, e = u0, u1
+            self.pend = {"s": s, "e": e}
+            self.update_pos_labels()
+        new = (s, e) not in [tuple(x) for x in self.flicks.get(self.cur_path, [])]
+        if not self.flick_open(s, e, drop_on_cancel=new, replaces=olds):
             return
         if new:
             self.flicks[self.cur_path] = [tuple(x) for x in self.flicks.get(self.cur_path, [])] + [(s, e)]
@@ -12545,7 +12588,7 @@ class App:
             return
         self.flick_open(*t)
 
-    def flick_open(self, s, e, drop_on_cancel=False):
+    def flick_open(self, s, e, drop_on_cancel=False, replaces=()):
         """範囲 (s, e) の、確かめる窓を開く。開けたら True"""
         if not HAS_PREVIEW:
             messagebox.showinfo(APP_TITLE, "この機能には、Pillow と numpy が要ります。")
@@ -12565,7 +12608,7 @@ class App:
                 APP_TITLE, "この範囲は、もう ならした動画が出来ています。作り直しますか？\n\n"
                            "（作り直しても、「この直しを使う」を押すまでは、今のものが残ります）"):
             return False
-        self.flick_win = FlickWindow(self, self.cur_path, s, e, drop_on_cancel=drop_on_cancel)
+        self.flick_win = FlickWindow(self, self.cur_path, s, e, drop_on_cancel=drop_on_cancel, replaces=replaces)
         return True
 
     def open_flick_scan(self):
