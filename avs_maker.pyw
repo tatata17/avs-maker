@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.57.0"
+APP_VERSION = "1.57.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -10877,6 +10877,7 @@ class FlickWindow:
         self.q = queue.Queue()
         self.stop = False
         self.res = None
+        self.note_full = ""                       # 出来たときの文の全文（fit が、画面に収めるために短くすることがある）
         self.pos = 0
         self.playing = False
         self.done = False
@@ -10890,6 +10891,9 @@ class FlickWindow:
         w.resizable(False, False)
         w.protocol("WM_DELETE_WINDOW", self.cancel)
         pad = dict(padx=10, pady=4)
+        # 下のボタンは、いちばん先に下へ置く（窓が画面の高さに収まらないときも、ここは必ず見えるように。v1.57.1）
+        row2 = ttk.Frame(w); row2.pack(side="bottom", fill="x", padx=10, pady=(4, 10))
+        row = ttk.Frame(w); row.pack(side="bottom", fill="x", **pad)
         self.headf = ttk.Frame(w); self.headf.pack(fill="x", **pad)
         self.head = ttk.Label(self.headf, text="", justify="left")
         self.head.pack(side="left")
@@ -10933,44 +10937,93 @@ class FlickWindow:
         cap = ttk.Frame(w); cap.pack(fill="x", padx=10)
         ttk.Label(cap, text="今のまま", font=app.font_bold).pack(side="left")
         ttk.Label(cap, text="ならしたあと", font=app.font_bold).pack(side="right")
-        self.pv_h = int(FLICK_PV_W * 3 / 4)
+        self.pv_w, self.pv_h = FLICK_PV_W, int(FLICK_PV_W * 3 / 4)
         self.canvas = tk.Canvas(w, width=2 * FLICK_PV_W, height=self.pv_h, bg="black", highlightthickness=0)
         self.canvas.pack(padx=10)
         self.graph = tk.Canvas(w, width=2 * FLICK_PV_W, height=90, bg="#101418", highlightthickness=0)
         self.graph.pack(padx=10, pady=(4, 0))
         self.graph.bind("<Button-1>", self.on_graph)
         self.graph.bind("<B1-Motion>", self.on_graph)
-        ttk.Label(w, text="グラフ：画面の明るさ（赤＝今のまま・水色＝ならしたあと）。押すと、その位置へ移ります。",
-                  foreground=ui_color("muted")).pack(anchor="w", padx=10)
-        row = ttk.Frame(w); row.pack(fill="x", **pad)
+        self.graph_cap = ttk.Label(w, text="グラフ：画面の明るさ（赤＝今のまま・水色＝ならしたあと）。押すと、その位置へ移ります。",
+                                   foreground=ui_color("muted"))
+        self.graph_cap.pack(anchor="w", padx=10)
         self.b_play = ttk.Button(row, text="▶ 再生（くり返し）", command=self.toggle_play, state="disabled")
         self.b_play.pack(side="left")
         self.pos_label = ttk.Label(row, text="")
         self.pos_label.pack(side="left", padx=10)
-        row2 = ttk.Frame(w); row2.pack(fill="x", padx=10, pady=(4, 10))
         self.b_use = ttk.Button(row2, text="この直しを使う", command=self.use, state="disabled")
         self.b_use.pack(side="right")
         ttk.Button(row2, text="やめる（何も変えない）", command=self.cancel).pack(side="right", padx=6)
         threading.Thread(target=self.work, args=(0, self.tmp, self.mode.get()), daemon=True).start()
+        self.fit()
         self.tick()
+
+    GUIDE = ("再生して、点滅が残っていないか・字や絵がおかしくなっていないかを見てください。"
+             "よければ「この直しを使う」を押します（エンコードのとき、この区間だけ、ならした動画に差しかわります）。\n")
+
+    def work_area(self):
+        """画面の、タスクバーを除いた上と下（取れなければ目安）"""
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                r = wintypes.RECT()
+                if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0) and r.bottom - r.top > 200:
+                    return r.top, r.bottom
+            except Exception:
+                pass
+        return 0, self.win.winfo_screenheight() - 50
+
+    def fit(self):
+        """窓を画面の高さに収める（v1.57.1）。足りない分だけ絵を小さくし、それでも足りなければ、直し方の説明文をしまう"""
+        w = self.win
+        top, bottom = self.work_area()
+        room = bottom - top - 40                 # 40 = 窓の題の帯と、少しのゆとり
+        full, low = int(FLICK_PV_W * 3 / 4), 200
+        if not self.about.winfo_manager():
+            self.about.pack(anchor="w", padx=10, pady=4, before=self.bar)
+        if not self.graph_cap.winfo_manager():
+            self.graph_cap.pack(anchor="w", padx=10, after=self.graph)
+        if self.note_full:
+            self.note.config(text=self.note_full)
+        def others():                            # 絵のほかに要る高さ
+            w.update_idletasks()
+            return w.winfo_reqheight() - int(self.canvas.cget("height"))
+        rest = others()
+        if room - rest < low:
+            self.about.pack_forget()
+            rest = others()
+        if room - rest < low:                    # まだ足りなければ、いつも同じ説明の文だけを省く（数字と、気をつける点は残す）
+            self.graph_cap.pack_forget()
+            if self.note_full:
+                self.note.config(text=(self.note_full + "\n").replace(self.GUIDE, "").rstrip("\n"))
+            rest = others()
+        h = max(90, min(full, room - rest))
+        if h != self.pv_h:
+            self.pv_h, self.pv_w = h, int(round(h * 4 / 3))
+            self.canvas.config(width=2 * self.pv_w, height=h)
+            if self.res and self.res["shots"]:
+                self.show()
+        w.maxsize(w.winfo_screenwidth(), max(300, room))
+        w.update_idletasks()
+        need = min(w.winfo_reqheight(), room) + 40
+        if w.winfo_ismapped() and w.winfo_y() + need > bottom:            # 下にはみ出す位置なら、上へずらす
+            w.geometry(f"+{max(0, w.winfo_x())}+{max(top, bottom - need)}")
 
     def set_head(self):
         self.head.config(text=f"{os.path.basename(self.path)}\n区間：{fmt_tc(self.s, self.fps)} 〜 {fmt_tc(self.e, self.fps)}"
                               f"（#{self.s} 〜 #{self.e}・{self.e - self.s + 1} コマ）")
 
     def toggle_range(self):
-        """「範囲を変える」の欄を出す／しまう。出すと窓が画面からはみ出すときは、上の説明の文をしまう"""
+        """「範囲を変える」の欄を出す／しまう。窓の高さは fit() が画面に収める"""
         if self.rangef.winfo_manager():
             self.rangef.pack_forget()
             self.b_more.config(text="範囲を変える ▼")
-            if not self.about.winfo_manager():
-                self.about.pack(anchor="w", padx=10, pady=4, before=self.bar)
+            self.fit()
             return
         self.rangef.pack(fill="x", padx=10, pady=4, after=self.headf)
         self.b_more.config(text="範囲を変える ▲")
-        self.win.update_idletasks()
-        if self.win.winfo_reqheight() > self.win.winfo_screenheight() - 90:
-            self.about.pack_forget()
+        self.fit()
 
     def range_typed(self):
         """欄に入っている開始・終了（コマ番号か時間）。読めなければ None"""
@@ -11053,6 +11106,7 @@ class FlickWindow:
         self.run += 1
         self.tmp = f"{self.final}.{os.getpid()}-{self.sn}-{self.run}.part"
         self.res, self.done, self.playing, self.pos = None, False, False, 0
+        self.note_full = ""
         self.b_play.config(state="disabled", text="▶ 再生（くり返し）")
         self.b_use.config(state="disabled")
         self.bar.config(value=0)
@@ -11107,6 +11161,7 @@ class FlickWindow:
                 elif m[0] == "error":
                     self.bar.config(value=0)
                     self.note.config(text="できませんでした：\n" + m[1], foreground=ui_color("bad"))
+                    self.fit()
                 elif m[0] == "stopped":
                     return
         except queue.Empty:
@@ -11135,8 +11190,7 @@ class FlickWindow:
             text += (f"直したフィールド {res['touched']:,} ／ {2 * res['frames']:,}（場面 {res['scenes']} つ）。"
                      + (f"合わせられずに、そのままにしたフィールド {res['unfit']:,}（字が消えている間・動きの大きい所 など）。" if res["unfit"] else "")
                      + "\n")
-        text += ("再生して、点滅が残っていないか・字や絵がおかしくなっていないかを見てください。"
-                 "よければ「この直しを使う」を押します（エンコードのとき、この区間だけ、ならした動画に差しかわります）。")
+        text += self.GUIDE
         warn = []
         if res.get("mode") == "picture" and res["touched"] == 0:
             warn.append("直す所が見つかりませんでした。もう片方の直し方を試してください。")
@@ -11148,13 +11202,15 @@ class FlickWindow:
         if res.get("mode") != "picture" and (res["gain_min"] <= FLICK_GAIN_MIN + 1e-3 or res["gain_max"] >= FLICK_GAIN_MAX - 1e-3):
             warn.append("倍率が上限・下限に届いています。この場面には合っていない可能性があります。")
         if warn:
-            text += "\n気をつける点（目安）：" + " ".join(warn)
+            text += "気をつける点（目安）：" + " ".join(warn)
+        text = self.note_full = text.rstrip("\n")
         self.note.config(text=text, foreground=ui_color("note") if warn else "")
         if res["shots"]:
             self.b_play.config(state="normal")
             self.draw_graph()
             self.show()
         self.b_use.config(state="normal")
+        self.fit()
 
     def draw_graph(self):
         g, r = self.graph, self.res
@@ -11183,11 +11239,11 @@ class FlickWindow:
         shots = self.res["shots"]
         if not shots:
             return
-        img = Image.open(io.BytesIO(shots[self.pos])).resize((2 * FLICK_PV_W, self.pv_h))
+        img = Image.open(io.BytesIO(shots[self.pos])).resize((2 * self.pv_w, self.pv_h))
         self.photo = ImageTk.PhotoImage(img)
         self.canvas.delete("all")
         self.canvas.create_image(0, 0, image=self.photo, anchor="nw")
-        self.canvas.create_line(FLICK_PV_W, 0, FLICK_PV_W, self.pv_h, fill="#ffffff")
+        self.canvas.create_line(self.pv_w, 0, self.pv_w, self.pv_h, fill="#ffffff")
         x = self.pos * (2 * FLICK_PV_W - 1) / max(len(shots) - 1, 1)
         self.graph.coords("cur", x, 0, x, 90)
         n = self.s + self.pos
