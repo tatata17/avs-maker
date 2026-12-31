@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.60.1"
+APP_VERSION = "1.61.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1425,6 +1425,9 @@ FLICK_P_MIN_A, FLICK_P_MIN_B = 0.03, 2.0   # 倍率が 3%・ずれが 2 より�
 FLICK_P_NEAR = 45                 # 揺れたフィールドの前後このフィールド数（約 0.75 秒）は、小さなずれも続けて戻す（v1.56.1）
 FLICK_P_FADE = 15                 # そのうち、端のこのフィールド数で、だんだん弱める
 FLICK_P_TRUST = 4                # 直しの強さを決めるときに見る、前後のフィールド数（v1.60.0）
+FLICK_M_PIVOT = 28.0             # 動く絵：明るさの落ちこみの軸（実物では、これより暗い所はほとんど変わらない。v1.61.0）
+FLICK_M_JUMP = 0.05              # 動く絵：止まっている所が 2 フィールドの間にこの割合より大きく変わったら、揺れと見る
+FLICK_M_LAGS = (1, 2, 3, 4, 6, 8)    # 動く絵：何フィールド前と比べるか
 FLICK_P_BANDS = 8                # 1フィールドの途中で明るさが変わっているとき、上下に分ける帯の高さ（区画の行数）
 
 
@@ -1723,6 +1726,115 @@ def flick_soften(A, B, refw, pw, Wt, near, hit, trust):
             A[j], B[j], refw[j] = 1.0 + (A[j] - 1.0) * t, B[j] * t, pw[j] + (refw[j] - pw[j]) * t
 
 
+def _flick_mode(r, part=0.35):
+    """いちばん集まっている値と、その近く（±0.02）にある割合。動いた所は値がばらばらになるので、止まっている所の値が出る"""
+    k = int(len(r) * part)
+    if k < 12:
+        return 0.0, 0.0
+    r = np.sort(r)
+    j = int((r[k:] - r[:-k]).argmin())
+    m = float(np.median(r[j:j + k]))
+    return m, float((np.abs(r - m) < 0.02).mean())
+
+
+def flick_motion(yg, Q, edges, progress=None, stop=None):
+    """絵が動く場面の、明るさの揺れの戻し方（v1.61.0）。
+    「ふだんの絵」（前後 1.5 秒）には合わない所でも、すぐ隣のフィールドとなら、空や壁のような動かない所を比べられる。
+    その比をつないで、場面の中の明るさの動きを出し、急に変わった所の前後だけを、ふだんの明るさに戻す。
+    戻り値：(行ごとの明るさの比[フィールド × 行], この直し方を混ぜる割合[フィールド]。0 ＝ 今までの直し方のまま)"""
+    n, nr, nc = yg.shape
+    ly = np.log(np.maximum(yg.astype(np.float32) - FLICK_M_PIVOT, 1.0))
+    ok = (yg > 50.0) & (yg < 240.0)
+    M, use = np.zeros((n, nr)), np.zeros(n)
+    for s0, s1 in zip(edges[:-1], edges[1:]):
+        m = s1 - s0
+        if m < 30:
+            continue
+        # まわりの半分より多くが「ふだんの絵」に合わない所だけで使う（たまに合わないだけの所は、今までの直し方のほうがよい）。
+        # 1フィールドずつではなく、かたまりで決める（入れかわると、直しそのものがちらつきになる）
+        bad = Q[s0:s1] < 0.8
+        many = np.array([bad[max(0, i - 12):i + 13].mean() > 0.5 for i in range(m)])
+        if not many.any() or float(ok[s0:s1].mean()) < 0.4:          # 暗くて手がかりの少ない場面も、今までどおり
+            continue
+        H, g = np.eye(m) * 1e-6, np.zeros(m)
+        d2, q2 = np.zeros(m), np.zeros(m)
+        for i in range(m):
+            if stop and stop():
+                raise InterruptedError
+            if progress and i % 50 == 0:
+                progress((s0 + i) / n)
+            for k in FLICK_M_LAGS:
+                if i < k:
+                    break
+                c = ok[s0 + i] & ok[s0 + i - k]
+                d, q = _flick_mode((ly[s0 + i] - ly[s0 + i - k])[c])
+                if k <= 2 and abs(d) > abs(d2[i]) and q >= 0.3:
+                    d2[i], q2[i] = d, q
+                w = max(q - 0.2, 0.01) ** 2
+                j = i - k
+                H[i, i] += w; H[j, j] += w; H[i, j] -= w; H[j, i] -= w
+                g[i] += w * d; g[j] -= w * d
+        L = np.linalg.solve(H, g)
+        seed = np.nonzero(np.abs(d2) > FLICK_M_JUMP)[0]
+        if not len(seed):
+            continue
+        T = np.array([np.median(L[max(0, i - FLICK_P_WIN):i + FLICK_P_WIN + 1]) for i in range(m)])
+        T = np.convolve(np.pad(T, 10, mode="edge"), np.ones(21) / 21.0, mode="valid")
+        D = L - T
+        off = np.abs(D) >= 0.03              # 変わったまま戻らない間は、続けて戻す（途中でやめると、そこが新しい段になる）
+        reach = np.zeros(m, bool)
+        reach[seed] = True
+        for order in (range(1, m), range(m - 2, -1, -1)):
+            step = order.step
+            for i in order:
+                if off[i] and reach[i - step]:
+                    reach[i] = True
+        seed = np.nonzero(reach)[0]
+        dist = np.abs(np.arange(m)[:, None] - seed[None]).min(1)
+        near = np.clip((FLICK_P_NEAR - dist) / FLICK_P_FADE, 0.0, 1.0)
+        calm = np.nonzero(np.abs(D) < 0.03)[0]
+        R = np.zeros((m, nr))
+        conf = np.ones(m)
+        for i in np.nonzero(near > 0.0)[0].tolist():
+            if stop and stop():
+                raise InterruptedError
+            a, b = calm[calm < i][-3:], calm[calm > i][:3]          # 手本：すぐ前と後ろの、明るさが落ちついているフィールド
+            js = [int(j) for j in (*a, *b)]
+            js = [j for j in js if abs(j - i) <= 24] or js
+            if not js:
+                conf[i] = 0.0
+                continue
+            r = np.stack([ly[s0 + i] - D[i] - ly[s0 + j] + D[j] for j in js], 1)          # [行 × 手本 × 列]
+            c = np.stack([ok[s0 + i] & ok[s0 + j] for j in js], 1)
+            m0, conf[i] = _flick_mode(r[c])
+            c &= np.abs(r - m0) < 0.35
+            v = np.full(nr, np.nan)
+            for y in range(nr):                                     # 1フィールドの途中で変わった分（上下で違う分）
+                rr = r[max(0, y - 1):y + 2][c[max(0, y - 1):y + 2]]
+                if len(rr) >= 60:
+                    x, qx = _flick_mode(rr)
+                    if qx >= 0.3:
+                        v[y] = x
+            k = np.isfinite(v)
+            if int(k.sum()) >= nr // 3:
+                v = np.interp(np.arange(nr), np.nonzero(k)[0], v[k])
+                R[i] = _flick_median(v[None].astype(np.float32), 5, 1)[0]
+            else:
+                R[i] = m0
+        t = np.array([np.median(conf[max(0, i - 2):i + 3]) for i in range(m)])
+        t = near * np.clip((t - 0.2) / 0.15, 0.0, 1.0)
+        M[s0:s1] = D[:, None] + R
+        use[s0:s1] = t * np.convolve(np.pad(many.astype(float), 4, mode="edge"), np.ones(9) / 9.0, mode="valid")
+    return np.clip(M, -0.7, 0.7), use
+
+
+def _flick_mlut(v):
+    """flick_motion の比（1フィールドぶん・行ごと）から、行ごとの読みかえ表[行 × 256]。軸より暗い所は変えない"""
+    lv = np.arange(256, dtype=np.float32)[None, :]
+    t = np.where(lv > FLICK_M_PIVOT, FLICK_M_PIVOT + (lv - FLICK_M_PIVOT) * np.exp(-v)[:, None], lv)
+    return np.clip(t + 0.5, 0, 255).astype(np.uint8)
+
+
 def _flick_lut(a, b, cw, rw, near=0.0, white=None):
     """1フィールドぶんの、行ごとの読みかえ表[行 × 256]（変えなくてよいフィールドは None）。
     a・b ＝ 行ごとの倍率とずれ、cw ＝ このフィールドの白い所の明るさ、rw ＝ ふだんの白の明るさ、near ＝ flick_near の強さ、
@@ -1837,12 +1949,14 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
             progress=(lambda f: progress(0.25 + 0.3 * f, "揺れを調べています…")) if progress else None, stop=stop)
         near, hit = flick_near(A, B, Q, edges)
         flick_soften(A, B, refw, pw, Wt, near, hit, flick_trust(Q, edges))
+        mov, use = flick_motion(np.array(yg), Q, edges, stop=stop,
+                                progress=(lambda f: progress(0.55 + 0.1 * f, "動いている所を調べています…")) if progress else None)
         del yg, ug, vg
         nb = A.shape[1]
         rr = (np.arange(fh) - by0 + 0.5) / (4.0 * FLICK_P_BANDS) - 0.5       # フィールドの行 → 帯の位置
         rg = (np.arange(fh) - by0 + 0.5) / 4.0 - 0.5                           # フィールドの行 → 区画の行
         ri = np.arange(fh)[:, None]
-        base = 0.55
+        base = 0.65
     else:
         base = 0.4
     rm = []
@@ -1885,6 +1999,11 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
                         aa, bb = aa * gg, 16.0 + (bb - 16.0) * gg
                         ww = None if Wt[j] is None else np.interp(rg, np.arange(nr), Wt[j])
                     lut = _flick_lut(aa, bb, float(pw[j]), float(refw[j]), float(near[j]), ww)
+                    if use[j] > 0.01:    # 絵が動いている所：隣とつないで出した比で戻す（つなぎ目では、今までの直し方と混ぜる）
+                        v, t = np.interp(rg, np.arange(nr), mov[j]), float(use[j])
+                        old = np.arange(256, dtype=np.float32)[None, :] if lut is None else lut.astype(np.float32)
+                        lut = (_flick_mlut(v) * t + old * (1.0 - t) + 0.5).astype(np.uint8)
+                        aa = np.exp(v) * t + aa * (1.0 - t)
                     if lut is not None:
                         y[k::2] = lut[ri, y[k::2]]
                         touched += 1
@@ -1926,7 +2045,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
         ends = [abs(after[j] - before[j]) / max(before[j] - 16.0, 8.0) for j in (0, 1, len(before) - 2, len(before) - 1)]
         return {"mode": "picture", "before": before, "after": after, "gain_min": gmin, "gain_max": gmax,
                 "edge": float(max(ends)), "calm": int(f1 - f0 - touched), "touched": touched,
-                "unfit": int((Q[f0:f1] < 0.6).sum()), "scenes": int(sum(1 for x in edges[1:-1] if f0 < x < f1)) + 1,
+                "unfit": int(((Q[f0:f1] < 0.6) & (use[f0:f1] < 0.5)).sum()), "scenes": int(sum(1 for x in edges[1:-1] if f0 < x < f1)) + 1,
                 "shots": shots, "frames": e - s + 1}
     gi = g[2 * (s - a0):2 * (e - a0) + 2]
     return {"mode": "flat", "before": before, "after": after, "gain_min": float(gi.min()), "gain_max": float(gi.max()),
