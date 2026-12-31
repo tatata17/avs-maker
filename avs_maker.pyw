@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.58.3"
+APP_VERSION = "1.59.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -2258,6 +2258,88 @@ def flick_candidates(scan):
         f = float(flat[grp[0]:grp[-1] + 1].mean())
         out.append((grp[0] // 2, grp[-1] // 2, len(grp), size, f >= FSCAN_FLAT))
     return out
+
+
+# ---------- ならした所の見本を書き出す（v1.59.0。見つけ方・直し方を良くするための材料。動画・設定・avs は変えない）
+SAMPLE_BH, SAMPLE_BW = 8, 16     # 1区画の大きさ（フィールドの行 × 横の画素）。絵は粗い区画の明るさと色だけを入れる
+
+
+def sample_path(path):
+    return os.path.splitext(path)[0] + ".揺れの見本.zip"
+
+
+def sample_found(ranges, cands):
+    """ならした範囲ごとに、「動画全体から探す」の候補に入っていたか"""
+    return [any(c[0] <= e and s <= c[1] for c in cands) for s, e in ranges]
+
+
+def _sample_cells(buf, w, h, color=True):
+    """1コマ（yuv422p）→ 上・下のフィールドの、区画ごとの明るさ（と色）。値は 0〜255 のまま"""
+    a = np.frombuffer(buf, np.uint8)
+    y, uv = a[:w * h].reshape(h, w), a[w * h:].reshape(2, h, w // 2)
+    nr, nc = h // 2 // SAMPLE_BH, w // SAMPLE_BW
+    ys, cs = [], []
+    for k in (0, 1):
+        f = y[k::2][:nr * SAMPLE_BH, :nc * SAMPLE_BW].reshape(nr, SAMPLE_BH, nc, SAMPLE_BW).mean((1, 3), dtype=np.float32)
+        ys.append((f + 0.5).astype(np.uint8))
+        if color:
+            c = uv[:, k::2][:, :nr * SAMPLE_BH, :nc * SAMPLE_BW // 2]
+            c = c.reshape(2, nr, SAMPLE_BH, nc, SAMPLE_BW // 2).mean((2, 4), dtype=np.float32)
+            cs.append((c + 0.5).astype(np.uint8))
+    return ys, cs
+
+
+def flick_sample(ffmpeg, path, ranges, nframes, w, h, fps, scan, cands, progress=None, stop=None):
+    """ならした範囲（前後 FLICK_MARGIN コマも）の区画ごとの明るさ・色と、直したあとの明るさ、動画全体の調べた結果を
+    1つのファイル（numpy の .npz と同じ形の zip）に書く。動画の名前と、細かい絵は入れない。戻り値：(ファイル, 大きさ)"""
+    out = sample_path(path)
+    tmp = f"{out}.{os.getpid()}.part"
+    found = sample_found(ranges, cands)
+    head = head_load(path)
+    meta = {"format": 1, "app": APP_VERSION, "frames": int(nframes), "size": [w, h], "fps": fps,
+            "block": [SAMPLE_BH, SAMPLE_BW], "ranges": [],
+            "candidates": [[int(a), int(b), int(n), round(float(z), 4), bool(f)] for a, b, n, z, f in cands],
+            "heads": [[r["frame"], r["count"], r["amount"], bool(r.get("on", True))] for r in head["runs"]] if head else None,
+            "heads_used": bool(head and head.get("use"))}
+    data = {"mean": np.round(scan["mean"] * 16).astype(np.uint16), "g": scan["g"].astype(np.float16),
+            "jump": scan["jump"], "flat": np.round(scan["flat"] * 255).astype(np.uint8)}
+    try:
+        for i, (s, e) in enumerate(ranges):
+            if progress:
+                progress(i / len(ranges))
+            a0, a1 = max(0, s - FLICK_MARGIN), min(nframes - 1, e + FLICK_MARGIN)
+            Y, C, Z = [], [], []
+            for lst, col, f, first, count in ((Y, C, path, a0, a1 - a0 + 1), (Z, None, flick_path(path, s, e), 0, e - s + 1)):
+                n = 0
+                for buf in _flick_frames(ffmpeg, f, first, count, w, h, fps):
+                    if stop and stop():
+                        raise InterruptedError
+                    ys, cs = _sample_cells(buf, w, h, col is not None)
+                    lst.extend(ys)
+                    if col is not None:
+                        col.extend(cs)
+                    n += 1
+                if n != count:
+                    raise RuntimeError(f"{fmt_tc(s, nframes_fps(fps))} の範囲を、最後まで読めませんでした")
+            data[f"y{i}"], data[f"c{i}"], data[f"z{i}"] = np.array(Y), np.array(C), np.array(Z)
+            meta["ranges"].append({"start": int(s), "end": int(e), "first": int(a0), "found": bool(found[i])})
+        data["meta"] = np.frombuffer(json.dumps(meta).encode("utf-8"), np.uint8)
+        with open(tmp, "wb") as f:
+            np.savez_compressed(f, **data)
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return out, os.path.getsize(out)
+
+
+def nframes_fps(fps):
+    """"30000/1001" → 29.97…"""
+    a, b = (str(fps).split("/") + ["1"])[:2]
+    return float(a) / float(b)
 
 
 def load_sync_curve(path, nframes=0):
@@ -10977,7 +11059,7 @@ class FlickScanWindow:
         info = app.finfo.get(path) or {}
         self.fps = info.get("fps") or 29.97
         self.nframes = info.get("nframes") or 0
-        self.ff = app.tool("ffmpeg")
+        self.ff, self.probe = app.tool("ffmpeg"), app.tool("ffprobe")
         self.q = queue.Queue()
         self.stop = False
         self.job = False
@@ -11022,8 +11104,11 @@ class FlickScanWindow:
         ttk.Button(row, text="閉じる", command=self.close).pack(side="right")
         self.b_again = ttk.Button(row, text="調べ直す", command=self.start)
         self.b_again.pack(side="right", padx=6)
+        self.b_out = ttk.Button(row, text="見本を書き出す…", command=self.export, state="disabled")     # v1.59.0
+        self.b_out.pack(side="right")
         if path in app.flick_scans:
             self.show_result()
+            self.b_out.config(state="normal")
         else:
             self.start()
         self.tick()
@@ -11037,6 +11122,7 @@ class FlickScanWindow:
         self.job, self.stop = True, False
         self.app.flick_scan_job = True
         self.b_again.config(state="disabled")
+        self.b_out.config(state="disabled")
         self.note.config(text="調べています…（ほかの操作をしていてかまいません。閉じると中止します）", foreground="")
         self.t0 = time.time()
         threading.Thread(target=self.work, daemon=True).start()
@@ -11060,13 +11146,19 @@ class FlickScanWindow:
                     el = time.time() - self.t0
                     if m[1] > 0.02:
                         self.note.config(text=f"調べています… {m[1] * 100:.0f}%（あと 約{fmt_dur(el / m[1] * (1 - m[1]))}。閉じると中止します）")
+                elif m[0] == "xprog":
+                    self.bar.config(value=m[1])
+                    self.note.config(text=f"見本を書き出しています… {m[1] * 100:.0f}%（閉じると中止します）")
                 else:
                     self.job = False
                     self.app.flick_scan_job = False
                     self.b_again.config(state="normal")
+                    self.b_out.config(state="normal" if m[0] == "done" or self.path in self.app.flick_scans else "disabled")
                     if m[0] == "done":
                         self.app.flick_scans[self.path] = m[1]
                         self.show_result()
+                    elif m[0] == "exported":
+                        self.exported(*m[1:])
                     elif m[0] == "error":
                         self.note.config(text="できませんでした：" + m[1], foreground=ui_color("bad"))
         except queue.Empty:
@@ -11089,6 +11181,54 @@ class FlickScanWindow:
         self.found = text + "。"
         self.draw_graph(scan)
         self.fill()
+
+    # ---- ならした所の見本を書き出す（v1.59.0）
+    def export(self):
+        if self.job or self.path not in self.app.flick_scans:
+            return
+        ranges = [(a, b) for a, b, _f in self.app.flick_fixes(self.path)]
+        if not ranges:
+            messagebox.showinfo(APP_TITLE, "この動画には、ならした所がまだありません。\n\n"
+                                           "「この候補をならす…」で直して「この直しを使う」を押した所が、見本になります。", parent=self.win)
+            return
+        if not messagebox.askokcancel(
+                APP_TITLE, f"ならした {len(ranges)} か所を、見本として 1つのファイルに書き出します。\n\n"
+                           f"{os.path.basename(sample_path(self.path))}（動画と同じフォルダ）\n\n"
+                           "入るもの：明るさと色を粗い区画にした数字・直したあとの明るさ・動画全体を調べた結果\n"
+                           "入らないもの：動画の名前・細かい絵・音声\n\n"
+                           "動画や設定は変わりません。同じ名前の見本があれば、新しいものに入れかわります。", parent=self.win):
+            return
+        self.job, self.stop = True, False
+        self.app.flick_scan_job = True
+        self.b_again.config(state="disabled")
+        self.b_out.config(state="disabled")
+        self.note.config(text="見本を書き出しています…（閉じると中止します）", foreground="")
+        self.bar.config(value=0)
+        threading.Thread(target=self.export_work, args=(ranges, self.app.flick_scans[self.path], list(self.cands)), daemon=True).start()
+
+    def export_work(self, ranges, scan, cands):
+        try:
+            st = flick_stream(self.probe or "ffprobe", self.path)
+            if isinstance(st, str):
+                raise RuntimeError(st)
+            out, size = flick_sample(self.ff, self.path, ranges, self.nframes, *st, scan, cands,
+                                     progress=lambda f: self.q.put(("xprog", f)), stop=lambda: self.stop)
+            self.q.put(("exported", out, size, ranges))
+        except InterruptedError:
+            self.q.put(("stopped",))
+        except Exception as ex:
+            self.q.put(("error", str(ex)))
+
+    def exported(self, out, size, ranges):
+        self.bar.config(value=1.0)
+        self.refresh_fixes()
+        f = sample_found(ranges, self.cands)
+        miss = [fmt_tc(r[0], self.fps) for r, ok in zip(ranges, f) if not ok]
+        text = (f"見本を書き出しました：{os.path.basename(out)}（{size / 1e6:.1f}MB・動画と同じフォルダ）\n"
+                f"ならした {len(ranges)} か所のうち、この窓の候補に出ていた所：{sum(f)} か所・出ていなかった所：{len(miss)} か所")
+        if miss:
+            text += "（" + "、".join(miss[:4]) + (" ほか" if len(miss) > 4 else "") + "）"
+        self.note.config(text=text, foreground=ui_color("good"))
 
     def shown(self):
         return [c for c in self.cands if c[4] or self.v_all.get()]
