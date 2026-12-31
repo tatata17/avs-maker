@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.58.1"
+APP_VERSION = "1.58.3"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1661,6 +1661,11 @@ def _flick_lut(a, b, cw, rw, near=0.0, white=None):
     """1フィールドぶんの、行ごとの読みかえ表[行 × 256]（変えなくてよいフィールドは None）。
     a・b ＝ 行ごとの倍率とずれ、cw ＝ このフィールドの白い所の明るさ、rw ＝ ふだんの白の明るさ、near ＝ flick_near の強さ、
     white ＝ 明るい所の明るさの比[行]（あれば、白の戻し方も行ごとにする）"""
+    if white is None and not (cw >= 250 and rw < 240):
+        # ふだんの白（rw）は、白い物が画面に出入りするだけでも変わる。揺れで動いた分だけを戻すように、
+        # 「白は落ちなかった（cw）」と「ほかの所と同じだけ落ちた（lin）」の間に収める（v1.58.3。前は、白い物が出てくる手前で明るくなった）
+        lin = (cw - float(np.mean(b))) / float(np.mean(a))
+        rw = min(max(rw, min(cw, lin) - 1.0), max(cw, lin) + 1.0)
     if near > 0.0:                       # 揺れの近く：小さなずれも戻す（端では弱めて、つなぎ目を作らない）
         a, b, rw = 1.0 + (a - 1.0) * near, b * near, cw + (rw - cw) * near
     elif np.abs(a - 1.0).max() <= FLICK_P_MIN_A and np.abs(b).max() <= FLICK_P_MIN_B:      # 小さなずれは触らない
@@ -10976,7 +10981,7 @@ class FlickScanWindow:
         self.q = queue.Queue()
         self.stop = False
         self.job = False
-        self.cands = []
+        self.cands, self.states, self.found = [], {}, ""
         w = self.win = tk.Toplevel(app.root)
         w.title("動画全体から、明るさの揺れを探す")
         w.transient(app.root)
@@ -10995,11 +11000,11 @@ class FlickScanWindow:
         self.graph = tk.Canvas(w, width=self.GW, height=self.GH, bg="#101418", highlightthickness=0)
         self.graph.pack(padx=10)
         self.graph.bind("<Button-1>", self.on_graph)
-        ttk.Label(w, text="グラフ：動画全体の明るさ（左が頭・右が終わり）。黄色の印が、候補の場所です。押すと、その位置へ移ります。",
+        ttk.Label(w, text="グラフ：動画全体の明るさ。下の印は候補の場所（黄色 ＝ まだ・緑 ＝ 直しを使う）。押すと移動します。",
                   foreground=ui_color("muted")).pack(anchor="w", padx=10)
         lrow = ttk.Frame(w); lrow.pack(fill="x", **pad)
-        self.tree = ttk.Treeview(lrow, columns=("at", "len", "size", "kind"), show="headings", height=8, selectmode="browse")
-        for c, t, wd in (("at", "場所", 250), ("len", "長さ", 80), ("size", "揺れの大きさ", 150), ("kind", "見立て", 260)):
+        self.tree = ttk.Treeview(lrow, columns=("fix", "at", "len", "size", "kind"), show="headings", height=8, selectmode="browse")
+        for c, t, wd in (("fix", "直し", 120), ("at", "場所", 200), ("len", "長さ", 70), ("size", "揺れの大きさ", 130), ("kind", "見立て", 230)):
             self.tree.heading(c, text=t, anchor="w")
             self.tree.column(c, width=wd, anchor="w")
         sb = ttk.Scrollbar(lrow, orient="vertical", command=self.tree.yview)
@@ -11008,7 +11013,7 @@ class FlickScanWindow:
         sb.pack(side="left", fill="y")
         self.tree.bind("<Double-Button-1>", lambda e: self.goto())
         self.v_all = tk.BooleanVar(value=False)
-        ttk.Checkbutton(w, text="地が 1色でない場面の候補も出す（絵の側の演出のことが多く、ならす機能は使えません）",
+        ttk.Checkbutton(w, text="地が 1色でない場面の候補も出す（絵の側の演出のことも多いので、見て決めてください）",
                         variable=self.v_all, command=self.fill).pack(anchor="w", padx=10)
         row = ttk.Frame(w); row.pack(fill="x", padx=10, pady=(6, 10))
         ttk.Button(row, text="その場所へ移動", command=self.goto).pack(side="left")
@@ -11076,27 +11081,74 @@ class FlickScanWindow:
         scan = self.app.flick_scans[self.path]
         self.cands = flick_candidates(scan)
         good = sum(1 for c in self.cands if c[4])
+        self.states = self.fix_states()
         text = (f"調べ終わりました。地が 1色の場面の揺れの候補：{good} か所" if good
                 else "調べ終わりました。地が 1色の場面の揺れは、見つかりませんでした")
         if len(self.cands) > good:
             text += f"（ほかの場面の候補：{len(self.cands) - good} か所。下のチェックで出せます）"
-        self.note.config(text=text + "。", foreground="")
+        self.found = text + "。"
         self.draw_graph(scan)
         self.fill()
 
     def shown(self):
         return [c for c in self.cands if c[4] or self.v_all.get()]
 
+    # 候補ごとの、直しの様子（v1.58.2）。一覧の「直し」の列と、グラフの印の色に使う
+    FIX_TEXT = {"use": "☑ 使う", "part": "☑ 一部だけ", "todo": "☑ まだ作成前", "head": "場面の頭だけ", "": "―"}
+
+    def fix_states(self):
+        """候補 → 直しの様子。use ＝ ならした動画があって、エンコードで使う・part ＝ 候補の一部だけ・
+        todo ＝ 印だけで、ならした動画がまだ無い・head ＝ 「場面の頭」の直しだけが入る・空 ＝ 何も使わない"""
+        ready = [(a, b) for a, b, _f in self.app.flick_fixes(self.path)]
+        todo = self.app.flick_missing(self.path)
+        h = head_fix(self.path)
+        heads = [(f, f + n - 1) for f, n, _at in h[1]] if h else []
+        out = {}
+        for c in self.cands:
+            s, e = c[0], c[1]
+            hit = lambda lst: any(a <= e and s <= b for a, b in lst)
+            out[c[:2]] = ("use" if any(a <= s and e <= b for a, b in ready) else "part" if hit(ready)
+                          else "todo" if hit(todo) else "head" if hit(heads) else "")
+        return out
+
+    def refresh_fixes(self):
+        """直しを使う・やめるが変わったとき、一覧とグラフの印だけを直す（選んでいる行・スクロールは変えない）"""
+        if self.job or self.path not in self.app.flick_scans:
+            return
+        old, self.states = self.states, self.fix_states()
+        for k, c in enumerate(self.shown()):
+            if self.tree.exists(str(k)):
+                self.tree.set(str(k), "fix", self.FIX_TEXT[self.states[c[:2]]])
+        if old != self.states:
+            self.draw_graph(self.app.flick_scans[self.path])
+        self.count_fixes()
+
+    def count_fixes(self):
+        lst = self.shown()
+        st = [self.states[c[:2]] for c in lst]
+        text = self.found
+        if lst:
+            text += f"\n下の一覧の {len(lst)} か所のうち、直しを使う所：{sum(x in ('use', 'part') for x in st)} か所・何もしていない所：{st.count('')} か所"
+            if st.count("head"):
+                text += f"・場面の頭の直しだけ入る所：{st.count('head')} か所"
+            if st.count("todo"):
+                text += f"・ならした動画がまだ無い所：{st.count('todo')} か所"
+        self.note.config(text=text, foreground="")
+
     def fill(self):
         self.tree.delete(*self.tree.get_children())
+        if self.job or not self.cands and self.path not in self.app.flick_scans:
+            return
         for k, (s, e, n, size, flat) in enumerate(self.shown()):
             self.tree.insert("", "end", iid=str(k), values=(
+                self.FIX_TEXT[self.states[(s, e)]],
                 f"{fmt_tc(s, self.fps)} 〜 {fmt_tc(e, self.fps)}", f"{(e - s + 1) / self.fps:.1f} 秒",
                 f"最大 {size * 100:.0f}%・{n} 回",
                 "地が 1色の場面（ならせる見込み）" if flat else "絵のある場面（演出かもしれません）"))
         kids = self.tree.get_children()
         if kids:
             self.tree.selection_set(kids[0])
+        self.count_fixes()
 
     def draw_graph(self, scan):
         g, W, H = self.graph, self.GW, self.GH
@@ -11112,7 +11164,9 @@ class FlickScanWindow:
                 g.create_line(x, y(lo[x]), x, y(hi[x]) - 1, fill="#7fb4d8")
         for s, e, _n, _size, flat in self.cands:
             a, b = s * 2 * W / max(n, 1), e * 2 * W / max(n, 1)
-            g.create_rectangle(a - 1, H - 10, max(b, a + 2) + 1, H - 2, fill="#ffd54a" if flat else "#8a7a3a", width=0)
+            done = self.states[(s, e)] in ("use", "part")
+            g.create_rectangle(a - 1, H - 10, max(b, a + 2) + 1, H - 2, width=0,
+                               fill="#4fd08a" if done else "#ffd54a" if flat else "#8a7a3a")
 
     def on_graph(self, event):
         if self.nframes:
@@ -11218,6 +11272,8 @@ class HeadWindow:
         self.b_auto.pack(side="left")
         self.c_all = ttk.Checkbutton(srow, text="全部の所を一覧に出す", variable=self.v_all, command=self.fill)
         self.c_all.pack(side="left", padx=10)
+        self.state = ttk.Label(srow, text="", font=app.font_bold)       # 今、使っているか（v1.58.2）
+        self.state.pack(side="right")
         lrow = ttk.Frame(w); lrow.pack(fill="x", **pad)
         self.tree = ttk.Treeview(lrow, columns=("on", "at", "how"), show="headings", height=6 if low else 9, selectmode="browse")
         for c, t, wd in (("on", "直す", 60), ("at", "場所", 280), ("how", "切りかわった瞬間の明るさ", 320)):
@@ -11364,6 +11420,7 @@ class HeadWindow:
         if not d:
             self.auto_off()
             self.b_auto.config(state="disabled")
+            self.show_state()
             self.tree.delete(*self.tree.get_children())
             self.bar.config(value=0)
             self.note.config(text="まだ調べていません。「調べて直す」を押すと、動画を最初から最後まで読みます（45 分の動画で数分。ディスクの速さによります）。", foreground="")
@@ -11373,8 +11430,15 @@ class HeadWindow:
         self.update_note()
         self.fill()
 
+    def show_state(self):
+        d = self.data
+        use = bool(d and d["runs"] and d.get("use") and any(r.get("on", True) for r in d["runs"]))
+        self.state.config(text="" if not (d and d["runs"]) else "☑ エンコードで使います" if use else "☐ まだ使っていません",
+                          foreground=ui_color("good") if use else ui_color("bad"))
+
     def update_note(self):
         d = self.data
+        self.show_state()
         n, on = len(d["runs"]), sum(1 for r in d["runs"] if r.get("on", True))
         if not n:
             self.note.config(text="直す所は、見つかりませんでした。", foreground="")
@@ -13402,7 +13466,13 @@ class App:
             return
         self.head_win = HeadWindow(self, self.cur_path)
 
+    def scan_marks(self):
+        """「動画全体から探す」の窓が開いていたら、「直し」の列を今の様子に直す（v1.58.2）"""
+        if self.flick_scan_win:
+            self.flick_scan_win.refresh_fixes()
+
     def head_changed(self, path):
+        self.scan_marks()
         if path == self.cur_path:
             self.update_flick_button()
             self.refresh_preview()
@@ -14751,6 +14821,7 @@ class App:
             text=f"残す合計 {fmt_dur(n / fps)} ／ 全体 {fmt_dur(info['nframes'] / fps)}" if lst
             else f"カットなし（全体 {fmt_dur(info['nframes'] / fps)}）")
         self.update_states()
+        self.scan_marks()
 
     # ---------- 設定の保存
     def load_settings(self):
