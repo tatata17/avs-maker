@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.61.0"
+APP_VERSION = "1.61.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1428,6 +1428,7 @@ FLICK_P_TRUST = 4                # 直しの強さを決めるときに見る、
 FLICK_M_PIVOT = 28.0             # 動く絵：明るさの落ちこみの軸（実物では、これより暗い所はほとんど変わらない。v1.61.0）
 FLICK_M_JUMP = 0.05              # 動く絵：止まっている所が 2 フィールドの間にこの割合より大きく変わったら、揺れと見る
 FLICK_M_LAGS = (1, 2, 3, 4, 6, 8)    # 動く絵：何フィールド前と比べるか
+FLICK_M_EDGE = 0.025             # 動く絵：1フィールドの中で、区画 3つ（12 行）の間にこれより大きく変わったら、そこは 1行ずつ測り直す
 FLICK_P_BANDS = 8                # 1フィールドの途中で明るさが変わっているとき、上下に分ける帯の高さ（区画の行数）
 
 
@@ -1828,6 +1829,46 @@ def flick_motion(yg, Q, edges, progress=None, stop=None):
     return np.clip(M, -0.7, 0.7), use
 
 
+def flick_edges(yr, M, use, edges, rg, stop=None):
+    """1フィールドの途中で明るさが急に変わった所の、横の線を消す（v1.61.1）。
+    flick_motion の比は、縦 4 行の区画から出してなめらかにしているので、急な変わり目では前後十数行がずれ、そこが横の線に見える。
+    変わり目の近くだけ、前後のフィールドの同じ行と 1行ずつ比べて、比を出し直す（ほかの行は、なめらかなまま）。
+    yr ＝ 1行ごとの明るさ[フィールド × 行 × 列]。戻り値：{フィールド: 1行ごとの比}"""
+    out, nr, fh = {}, M.shape[1], yr.shape[1]
+    level = np.abs(M.mean(1))
+    for s0, s1 in zip(edges[:-1], edges[1:]):
+        flat = np.abs(M[s0:s1, 3:] - M[s0:s1, :-3]).max(1) if s1 > s0 else np.zeros(0)
+        for i in (np.nonzero((use[s0:s1] > 0.01) & (flat > FLICK_M_EDGE))[0] + s0).tolist():
+            if stop and stop():
+                raise InterruptedError
+            k = np.nonzero(np.abs(M[i, 3:] - M[i, :-3]) > FLICK_M_EDGE)[0]
+            near = np.zeros(nr, bool)
+            for a in k.tolist():
+                near[max(0, a - 2):a + 6] = True
+            # 手本：近くの同じ側のフィールドのうち、上下でそろっていて、明るさの戻しが小さいもの
+            js = [j for j in range(max(s0, i - 24), min(s1, i + 25)) if (j - i) % 2 == 0 and flat[j - s0] < 0.02 and level[j] < 0.1]
+            js = sorted(js, key=lambda j: abs(j - i))[:6]
+            if len(js) < 2:
+                continue
+            base = np.interp(rg, np.arange(nr), M[i])
+            w = np.clip(np.interp(rg, np.arange(nr), np.convolve(near.astype(float), np.ones(3) / 3.0, mode="same")), 0.0, 1.0)
+            v = base.copy()
+            y = np.maximum(yr[i].astype(np.float32) - FLICK_M_PIVOT, 1.0)
+            for q in np.nonzero(w > 0.0)[0].tolist():
+                d = []
+                for j in js:
+                    c = (yr[i, q] > 50) & (yr[j, q] > 50) & (yr[i, q] < 240) & (yr[j, q] < 240)
+                    d.append((np.log(y[q] / np.maximum(yr[j, q].astype(np.float32) - FLICK_M_PIVOT, 1.0))
+                              + np.interp(rg[q], np.arange(nr), M[j]))[c])
+                d = np.concatenate(d)
+                d = d[np.abs(d - base[q]) < 0.15]                   # 絵が動いた所は手がかりにしない
+                if len(d) >= 80:
+                    v[q] = float(np.median(d))
+            v = np.median(np.stack([np.pad(v, 2, mode="edge")[a:a + fh] for a in range(5)]), axis=0)      # 段は残して、細かいばらつきだけならす
+            out[i] = base * (1.0 - w) + v * w
+    return out
+
+
 def _flick_mlut(v):
     """flick_motion の比（1フィールドぶん・行ごと）から、行ごとの読みかえ表[行 × 256]。軸より暗い所は変えない"""
     lv = np.arange(256, dtype=np.float32)[None, :]
@@ -1923,7 +1964,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
         cy0, cx0 = (fh - nrc * 7) // 2, (w // 2 - ncc * 8) // 2
         if min(nr, nc, nrc, ncc) < 8:
             raise RuntimeError("この大きさの動画には使えません")
-        yg, ug, vg, pw = [], [], [], []
+        yg, ug, vg, pw, yr = [], [], [], [], []
         for i, buf in enumerate(_flick_frames(ffmpeg, path, a0, total, w, h, fps)):
             if stop and stop():
                 raise InterruptedError
@@ -1934,6 +1975,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
             for k in (0, 1):
                 yc = y[k::2][by0:by0 + nr * 4, bx0:bx0 + nc * 8]
                 yg.append(yc.reshape(nr, 4, nc, 8).mean((1, 3), dtype=np.float32))
+                yr.append((y[k::2, bx0:bx0 + nc * 8].reshape(fh, nc, 8).mean(2, dtype=np.float32) + 0.5).astype(np.uint8))
                 ug.append(u[k::2][cy0:cy0 + nrc * 7, cx0:cx0 + ncc * 8].reshape(nrc, 7, ncc, 8).mean((1, 3), dtype=np.float32))
                 vg.append(v[k::2][cy0:cy0 + nrc * 7, cx0:cx0 + ncc * 8].reshape(nrc, 7, ncc, 8).mean((1, 3), dtype=np.float32))
                 flat = yc.ravel()
@@ -1951,11 +1993,12 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
         flick_soften(A, B, refw, pw, Wt, near, hit, flick_trust(Q, edges))
         mov, use = flick_motion(np.array(yg), Q, edges, stop=stop,
                                 progress=(lambda f: progress(0.55 + 0.1 * f, "動いている所を調べています…")) if progress else None)
-        del yg, ug, vg
         nb = A.shape[1]
         rr = (np.arange(fh) - by0 + 0.5) / (4.0 * FLICK_P_BANDS) - 0.5       # フィールドの行 → 帯の位置
         rg = (np.arange(fh) - by0 + 0.5) / 4.0 - 0.5                           # フィールドの行 → 区画の行
         ri = np.arange(fh)[:, None]
+        sharp = flick_edges(np.array(yr), mov, use, edges, rg, stop) if (use > 0.01).any() else {}
+        del yg, ug, vg, yr
         base = 0.65
     else:
         base = 0.4
@@ -2000,7 +2043,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
                         ww = None if Wt[j] is None else np.interp(rg, np.arange(nr), Wt[j])
                     lut = _flick_lut(aa, bb, float(pw[j]), float(refw[j]), float(near[j]), ww)
                     if use[j] > 0.01:    # 絵が動いている所：隣とつないで出した比で戻す（つなぎ目では、今までの直し方と混ぜる）
-                        v, t = np.interp(rg, np.arange(nr), mov[j]), float(use[j])
+                        v, t = sharp[j] if j in sharp else np.interp(rg, np.arange(nr), mov[j]), float(use[j])
                         old = np.arange(256, dtype=np.float32)[None, :] if lut is None else lut.astype(np.float32)
                         lut = (_flick_mlut(v) * t + old * (1.0 - t) + 0.5).astype(np.uint8)
                         aa = np.exp(v) * t + aa * (1.0 - t)
