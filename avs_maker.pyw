@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.62.1"
+APP_VERSION = "1.63.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1430,13 +1430,19 @@ FLICK_P_LEVEL = 0.10             # 明るさがこの割合より大きく変わ
 FLICK_M_PIVOT = 28.0             # 動く絵：明るさの落ちこみの軸（実物では、これより暗い所はほとんど変わらない。v1.61.0）
 FLICK_M_JUMP = 0.05              # 動く絵：止まっている所が 2 フィールドの間にこの割合より大きく変わったら、揺れと見る
 FLICK_M_LAGS = (1, 2, 3, 4, 6, 8)    # 動く絵：何フィールド前と比べるか
+# 横の線（1枚のフィールドの途中の行を境に、明るさがわずかに変わっている所）を消す（v1.63.0）。値を変えるときは、別のテープで確かめてから
+FLICK_L_ON = True                # False にすると、横の線を消す処理をまるごと使わない（v1.62.1 と同じ仕上がり）
+FLICK_L_GATE = 0.02              # 1枚の中の直し量の、上下の差がこれより小さい枚は調べない
+FLICK_L_MIN, FLICK_L_MAX = 0.012, 0.06      # 線と見る段の大きさ（明るさの比）
+FLICK_L_NEAR, FLICK_L_REFS, FLICK_L_NEED = 30, 12, 6      # 手本：同じ場面・同じ側の、前後 30 枚までの近い 12 枚（6 枚取れなければ触らない）
+FLICK_L_SIGMA, FLICK_L_ROWS = 14.0, 25      # 広い範囲の明るさは残して、段の前後 25 行の急な変わり目だけを戻す
 FLICK_M_EDGE = 0.025             # 動く絵：1フィールドの中で、区画 3つ（12 行）の間にこれより大きく変わったら、そこは 1行ずつ測り直す
 FLICK_P_BANDS = 8                # 1フィールドの途中で明るさが変わっているとき、上下に分ける帯の高さ（区画の行数）
 
 
 # 直し方の計算の版。ならした動画の中のコメントに書いておき、「まとめてやり直す」で、作り直しが要るかを見分ける（v1.62.0）。
 # 計算を変えて仕上がりが変わったら、その直し方のほうだけ、アプリの版に上げる（上げ忘れると、やり直しの対象にならない）
-FLICK_ALGO = {"flat": "1.52.0", "picture": "1.62.1"}
+FLICK_ALGO = {"flat": "1.52.0", "picture": "1.63.0"}
 FLICK_TAG = "flickfix"
 
 
@@ -1985,6 +1991,208 @@ def _head_small(buf, w, h, side):
     return _flick_small(np.concatenate([np.roll(y, -side, 0).ravel(), np.roll(uv, -side, 1).ravel()]).tobytes(), w, h)
 
 
+def _nanmed(a):
+    """np.nanmedian(a, axis=1) と同じ値（速い形）。戻り値：(まん中の値, 使えた数)"""
+    b = np.sort(a, axis=1)                                 # NaN は後ろに集まる
+    n = np.isfinite(a).sum(1)
+    i, k = np.arange(len(a)), np.maximum(n, 1)
+    m = (b[i, (k - 1) // 2] + b[i, k // 2]) / a.dtype.type(2)
+    return np.where(n > 0, m, np.nan), n
+
+
+def _line_steps(v, g=6):
+    """行ごとの明るさの比 v から、行と行の間の段（下 6 行のまん中の値 − 上 6 行のまん中の値）"""
+    h, out = len(v), np.full(len(v), np.nan)
+    m, n = _nanmed(np.lib.stride_tricks.sliding_window_view(v, g))
+    ok = n >= g - 1
+    k = np.arange(g, h - g)
+    good = ok[k - g] & ok[k]
+    out[k[good]] = m[k[good]] - m[k[good] - g]
+    return out
+
+
+class FlickLines:
+    """ならしたあとに残る横の線を消す（v1.63.0）。線は、1枚のフィールドの途中の行を境に、明るさが 1〜6% 変わっている所。
+    同じ場面・同じ側の近くのフィールドと行ごとに比べ、次の全部がそろう段だけを、その前後の行だけなだらかに戻す：
+    1枚の中で直し量が上下で違う・横の 5 区画のうち 4 つ以上で同じ行に出る・反対側のフィールドに出ない・次の同じ側にも出ない・色は変わらない。
+    控えめなので、残る線もある。場面の切りかわりの直後など、手本が 6 枚取れない所は触らない。明るさだけを変える。
+    push にコマを順に渡し、手がかりがそろったコマから順に返す（全部をためない）"""
+
+    HOLD = (FLICK_L_NEAR + 5) // 2                         # 何コマ先まで見てから決めるか
+
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        self.ok = FLICK_L_ON and w == 720 and h // 2 >= 240
+        self.fr, self.cuts, self.jump = {}, [], 0.0        # コマ番号 → 絵、場面の切れ目（フィールド番号）
+        self.got = self.sent = 0
+        self.lines = 0
+        self.prof = {}                                     # フィールド → 段（隣を何度も計算しない）
+
+    @staticmethod
+    def _cells(y):
+        return (y[:240].reshape(30, 8, 45, 16).mean((1, 3), dtype=np.float32) + 0.5).astype(np.uint8)
+
+    def _field(self, i):
+        return self.fr[i // 2]["y"][i % 2]
+
+    def push(self, before, arr, keep):
+        """before ＝ ならす前のコマ、arr ＝ ならしたあとのコマ（ここで書きかえる）、keep ＝ 一緒に返すもの"""
+        t, size, w, h = self.got, self.w * self.h, self.w, self.h
+        self.got += 1
+        f = {"arr": arr, "keep": keep}
+        self.fr[t] = f
+        if self.ok:
+            y = arr[:size].reshape(h, w)
+            o = np.frombuffer(before, np.uint8, size).reshape(h, w)
+            f["y"] = [y[k::2][:240].copy() for k in (0, 1)]          # 手本は、線を消す前の絵から取る
+            f["small"] = [a[:, 40:680].reshape(20, 12, 640)[:, ::3, ::8].astype(np.int16) for a in f["y"]]
+            f["gate"] = [self._gate(o[k::2], f["y"][k]) for k in (0, 1)]
+            for k in (0, 1):
+                i = 2 * t + k
+                d = float(np.mean(np.abs(f["small"][k] - self.fr[t - 1]["small"][k]) > 12)) if t else 0.0
+                if i >= 3 and d > 0.45 and self.jump <= 0.45:
+                    self.cuts.append(i)
+                self.jump = d
+        return self._out(False)
+
+    def flush(self):
+        return self._out(True)
+
+    def _out(self, end):
+        out = []
+        while self.sent < self.got and (end or self.got - self.sent > self.HOLD or not self.ok):
+            t = self.sent
+            f = self.fr[t]
+            if self.ok:
+                for k in (0, 1):
+                    if f["gate"][k]:
+                        self._fix(2 * t + k)
+            out.append((f["arr"], f["keep"]))
+            f["keep"] = None
+            self.sent += 1
+            old = self.sent - self.HOLD - 1
+            for j in [j for j in self.fr if j < old]:
+                del self.fr[j]
+            for j in [j for j in self.prof if j < 2 * old]:
+                del self.prof[j]
+        return out
+
+    def _gate(self, o, b):
+        """1枚の中の、直し量（ならしたあと ÷ ならす前）の上下の差が大きいか"""
+        o, b = (self._cells(a)[1:29, 3:42].astype(np.float32) for a in (o, b))
+        q = np.log(np.maximum(b - 28, 1) / np.maximum(o - 28, 1))
+        q[(o < 50) | (o > 240) | (b > 240)] = np.nan
+        m, n = _nanmed(q)
+        m = m[n >= 10]
+        return len(m) > 0 and float(m.max() - m.min()) >= FLICK_L_GATE
+
+    def _refs(self, i):
+        s0 = max([c for c in self.cuts if c <= i], default=0)
+        s1 = min([c for c in self.cuts if c > i], default=2 * self.got)
+        js = [j for d in range(2, FLICK_L_NEAR + 1, 2) for j in (i - d, i + d) if s0 <= j < s1][:FLICK_L_REFS]
+        return js if len(js) >= FLICK_L_NEED else None
+
+    @staticmethod
+    def _middle(x):
+        """手本のまん中の値の 2倍（整数のまま）"""
+        x = np.sort(x, axis=0)
+        n = len(x)
+        return x[(n - 1) // 2].astype(np.int16) + x[n // 2]
+
+    def _ratio(self, i, js):
+        """手本との明るさの比[行 × 列]。動いた所・暗い所・白い所は NaN"""
+        x = np.stack([self._field(j)[:, 40:680] for j in js])
+        r2 = self._middle(x)
+        dev = self._middle(np.abs(2 * x.astype(np.int16) - r2))                 # 手本どうしのばらつきの 4倍
+        ref, y = r2.astype(np.float32) / 2, self._field(i)[:, 40:680].astype(np.float32)
+        q = np.log(np.maximum(y - 28, 1) / np.maximum(ref - 28, 1))
+        q[~((ref > 50) & (ref < 240) & (dev < 20) & (y > 40)) | (np.abs(q) > 0.2)] = np.nan
+        return q
+
+    @staticmethod
+    def _rows(q, need):
+        m, n = _nanmed(q)
+        return np.where(n >= need, m, np.nan)
+
+    def _steps(self, i):
+        if i not in self.prof:
+            js = self._refs(i) if 0 <= i < 2 * self.got else None
+            self.prof[i] = None if js is None else _line_steps(self._rows(self._ratio(i, js), 120))
+        return self.prof[i]
+
+    def _also(self, i, k, z):
+        """フィールド i の同じ行（±2）にも、同じ向きの段があるか（z の何倍か）"""
+        s = self._steps(i)
+        if s is None or not np.isfinite(s[max(0, k - 2):k + 3]).any():
+            return 0.0
+        return float(np.nanmax(s[max(0, k - 2):k + 3] * np.sign(z)) / abs(z))
+
+    def _color(self, i, js, k):
+        """同じ行の、色の段の大きさ"""
+        w2, h, size = self.w // 2, self.h, self.w * self.h
+        m, top = self._field(i)[:, 40:680:2] > 50, 0.0
+        for p in (size, size + size // 2):
+            a = lambda j: self.fr[j // 2]["arr"][p:p + size // 2].reshape(h, w2)[j % 2::2][:240, 20:340]
+            d = a(i).astype(np.float32) - self._middle(np.stack([a(j) for j in js])).astype(np.float32) / 2
+            d[~m] = np.nan
+            c = np.abs(_line_steps(self._rows(d, 60))[max(0, k - 2):k + 3])
+            if np.isfinite(c).any():
+                top = max(top, float(np.nanmax(c)))
+        return top
+
+    def _find(self, i, js, q, v):
+        """線と見てよい段の行の一覧"""
+        a = np.nan_to_num(np.abs(_line_steps(v)))
+        s = _line_steps(v)
+        a[:10] = a[-10:] = 0.0
+        blocks, out = None, []
+        while True:
+            k = int(a.argmax())
+            if a[k] < FLICK_L_MIN:
+                return out
+            z = float(s[k])
+            a[max(0, k - 8):k + 9] = 0.0
+            if abs(z) > FLICK_L_MAX:
+                continue
+            if blocks is None:
+                blocks = [_line_steps(self._rows(q[:, x:x + 128], 30)) for x in range(0, 640, 128)]
+            same = 0
+            for b in blocks:
+                c = b[max(0, k - 8):k + 9]
+                if np.isfinite(c).sum() >= 12:
+                    c = c * np.sign(z)
+                    j = int(np.nanargmax(c))
+                    same += abs(j + max(0, k - 8) - k) <= 2 and 0.5 <= float(c[j] / abs(z)) <= 2
+            if (same >= 4 and max(self._also(i - 1, k, z), self._also(i + 1, k, z)) < 0.5
+                    and max(self._also(i - 2, k, z), self._also(i + 2, k, z)) < 0.5 and self._color(i, js, k) < 2):
+                out.append(k)
+
+    def _fix(self, i):
+        js = self._refs(i)
+        if js is None:
+            return
+        q = self._ratio(i, js)
+        v = self._rows(q, 120)
+        ks = self._find(i, js, q, v)
+        if not ks:
+            return
+        n, g = len(v), np.isfinite(v)
+        rows = np.arange(n)
+        p = np.interp(rows, np.nonzero(g)[0], v[g])
+        p = np.median(np.lib.stride_tricks.sliding_window_view(np.pad(p, 2, mode="edge"), 5), axis=1)
+        m = int(4 * FLICK_L_SIGMA + 0.5)
+        c = np.exp(-0.5 * (np.arange(-m, m + 1) / FLICK_L_SIGMA) ** 2)
+        c = p - np.convolve(np.pad(p, m, mode="edge"), c / c.sum(), mode="valid")          # 急な変わり目だけ
+        near = np.max([np.clip((FLICK_L_ROWS - np.abs(rows - k + 0.5)) / 10, 0.0, 1.0) for k in ks], axis=0)
+        c = (c * near * g).astype(np.float32)
+        lv = np.arange(256, dtype=np.float32)[None, :]
+        t = np.where(lv > 28, 28 + (lv - 28) * np.exp(-c)[:, None], lv)
+        t = np.clip(t + 0.5, 0, 255).astype(np.uint8)
+        y = self.fr[i // 2]["arr"][:self.w * self.h].reshape(self.h, self.w)[i % 2::2][:n]
+        y[:] = t[rows[:, None], y]
+        self.lines += 1
+
+
 def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=None, mode="flat", want_shots=True):
     """区間 s〜e の明るさの揺れをならした動画を out に書く（Ut Video・音声なし。元の動画は変えない）。
     mode ＝ "flat"（地が 1色の場面。今までの直し方）か "picture"（絵のある場面。v1.55.0）。
@@ -2060,6 +2268,19 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
                             "-c:v", "utvideo", "-pix_fmt", "yuv422p", "-an", "-metadata", "comment=" + flick_tag(mode), "-f", "avi", out],
                            stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NOCONSOLE)
     before, after, shots = [], [], []
+    lines = FlickLines(w, h) if picture else None
+
+    def put(arr, buf):
+        y = arr[:size_y].reshape(h, w)
+        after.extend(float(y[k::2, x0:x1].mean()) for k in (0, 1))
+        new = arr.tobytes()
+        enc.stdin.write(new)
+        if HAS_PREVIEW and want_shots:
+            both = np.concatenate([_flick_small(buf, w, h), _flick_small(new, w, h)], axis=1)
+            bio = io.BytesIO()
+            Image.fromarray(both).save(bio, "JPEG", quality=88)
+            shots.append(bio.getvalue())
+
     try:
         for i, buf in enumerate(_flick_frames(ffmpeg, path, a0, total, w, h, fps)):
             if stop and stop():
@@ -2096,16 +2317,14 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
                     before.append(float(y[k::2, x0:x1].mean()))
                     f[k::2] = 16.0 + (f[k::2] - 16.0) * gg[:, None]
                 y[:] = np.clip(f + 0.5, 0, 255).astype(np.uint8)
-            after.extend(float(y[k::2, x0:x1].mean()) for k in (0, 1))
-            new = arr.tobytes()
-            enc.stdin.write(new)
-            if HAS_PREVIEW and want_shots:
-                both = np.concatenate([_flick_small(buf, w, h), _flick_small(new, w, h)], axis=1)
-                bio = io.BytesIO()
-                Image.fromarray(both).save(bio, "JPEG", quality=88)
-                shots.append(bio.getvalue())
+            for a, b in (lines.push(buf, arr, buf) if picture else [(arr, buf)]):      # 横の線は、少し先のコマまで見てから消す
+                put(a, b)
             if progress and i % 10 == 0:
                 progress(base + (1.0 - base) * i / total, "ならした動画を書いています…")
+        for a, b in lines.flush() if picture else ():
+            if stop and stop():
+                raise InterruptedError
+            put(a, b)
         enc.stdin.close()
         err = enc.stderr.read().decode(errors="replace").strip()
         if enc.wait() != 0:
@@ -2125,7 +2344,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
         f0, f1 = 2 * (s - a0), 2 * (e - a0) + 2
         ends = [abs(after[j] - before[j]) / max(before[j] - 16.0, 8.0) for j in (0, 1, len(before) - 2, len(before) - 1)]
         return {"mode": "picture", "before": before, "after": after, "gain_min": gmin, "gain_max": gmax,
-                "edge": float(max(ends)), "calm": int(f1 - f0 - touched), "touched": touched,
+                "edge": float(max(ends)), "calm": int(f1 - f0 - touched), "touched": touched, "lines": lines.lines,
                 "unfit": int(((Q[f0:f1] < 0.6) & (use[f0:f1] < 0.5)).sum()), "scenes": int(sum(1 for x in edges[1:-1] if f0 < x < f1)) + 1,
                 "shots": shots, "frames": e - s + 1}
     gi = g[2 * (s - a0):2 * (e - a0) + 2]
@@ -12408,6 +12627,7 @@ class FlickWindow:
         if res.get("mode") == "picture":
             text += (f"直したフィールド {res['touched']:,} ／ {2 * res['frames']:,}（場面 {res['scenes']} つ）。"
                      + (f"合わせられずに、そのままにしたフィールド {res['unfit']:,}（字が消えている間・動きの大きい所 など）。" if res["unfit"] else "")
+                     + (f"薄い横の線を消したフィールド {res['lines']:,}。" if res.get("lines") else "")
                      + "\n")
         text += self.GUIDE
         warn = []
