@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.57.1"
+APP_VERSION = "1.58.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1716,6 +1716,13 @@ def _flick_small(buf, w, h):
     return np.clip(rgb + 0.5, 0, 255).astype(np.uint8)
 
 
+def _head_small(buf, w, h, side):
+    """確かめる窓に出す小さな絵（side 側のフィールドだけ）"""
+    a = np.frombuffer(buf, np.uint8)
+    y, uv = a[:w * h].reshape(h, w), a[w * h:].reshape(2, h, w // 2)
+    return _flick_small(np.concatenate([np.roll(y, -side, 0).ravel(), np.roll(uv, -side, 1).ravel()]).tobytes(), w, h)
+
+
 def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=None, mode="flat"):
     """区間 s〜e の明るさの揺れをならした動画を out に書く（Ut Video・音声なし。元の動画は変えない）。
     mode ＝ "flat"（地が 1色の場面。今までの直し方）か "picture"（絵のある場面。v1.55.0）。
@@ -1863,6 +1870,301 @@ def flick_lines(fixes):
             "    b = (e < c.FrameCount() - 1) ? a + c.KillAudio().Trim(e + 1, 0) : a",
             "    return c.HasAudio() ? AudioDub(b, c) : b",
             "}", ""]
+
+
+# ---------- 場面の頭の明るさを直す（v1.58.0）
+# 場面が切りかわった直後の数フィールドだけ、画面全体の明るさが行きすぎる（明るい場面へは明るすぎ・暗い場面へは暗すぎ）ことがある。
+# 行きすぎは「行ごとにほぼ同じ量の足し引き」で、縁の黒は動かない（実物で確かめた）。切りかわった直後は絵がほぼ同じなので、
+# 落ちついたフィールドと比べて量を測り、引く。元の動画は変えず、直したコマだけを別の動画に入れて、avs で差しかえる
+HEAD_CUT, HEAD_CUT_BIG = 0.4, 0.8    # となりの同じ側のフィールドから、絵が変わった区画の割合（これを超えたら切りかわり・はっきりした切りかわり）
+HEAD_FIT, HEAD_FIT_BIG = 0.75, 0.5   # 足し引きだけで説明できる区画の割合（はっきりした切りかわりでは、絵が少し動いていてもよい）
+HEAD_MIN = 4.0                       # 行きすぎがこれより小さい所は、直さない
+HEAD_BLOCK = 600                     # 1回に見るフィールド数
+
+
+def head_paths(path):
+    """直したコマを入れておく動画と、その一覧の名前（元の動画の横）"""
+    base = os.path.splitext(path)[0] + ".場面の頭"
+    return base + ".avi", base + ".json"
+
+
+def head_layout(w, h):
+    """明るさの区画の数と位置（縦 4 行 × 横 8 画素）"""
+    fh = h // 2
+    nr, nc = (fh - 16) // 4, (w - 80) // 8
+    return nr, nc, (fh - nr * 4) // 2, (w - nc * 8) // 2
+
+
+def head_change(yg, ug, vg):
+    """フィールドごとに、同じ側の前のフィールドから絵が変わった区画の割合（画面全体の明るさの上げ下げは数えない）"""
+    n = len(yg)
+    fr = np.zeros(n)
+    if n > 2:
+        d = (yg[2:] - yg[:-2]).reshape(n - 2, -1)
+        s = (np.abs(d - np.median(d, axis=1, keepdims=True)) > 6).mean(1)
+        c = ((np.abs(ug[2:] - ug[:-2]) + np.abs(vg[2:] - vg[:-2])).reshape(n - 2, -1) > 4).mean(1)
+        fr[2:] = np.maximum(s, c)
+    return fr
+
+
+def head_rows(d):
+    """行ごとの足し引きの量。行の向きになめらか（ゆるい曲がりまで）にして、横の線を作らない"""
+    r = np.median(d, axis=1).astype(np.float64)
+    x = np.linspace(-1.0, 1.0, len(r))
+    wt = np.ones(len(r))
+    p = np.zeros(3)
+    for _ in range(6):
+        p = np.polyfit(x, r, 2, w=wt)
+        wt = 1.0 / (1.0 + ((r - np.polyval(p, x)) / 2.0) ** 2)
+    return np.polyval(p, x)
+
+
+def head_find(yg, fr, lo=2, hi=None):
+    """場面の頭の、明るさの行きすぎを探す。戻り値：[(始まりのフィールド, [行ごとの量, …])]（重ならない）"""
+    n = len(yg)
+    out, used = [], -1
+    for c in range(max(2, lo), min(n - 6, n if hi is None else hi)):
+        if not (fr[c] > HEAD_CUT and fr[c - 1] <= HEAD_CUT):
+            continue
+        need = HEAD_FIT_BIG if fr[c] > HEAD_CUT_BIG else HEAD_FIT
+        best = None
+        for s in (c - 1, c):                    # 行きすぎが、見つけた所の 1つ手前から始まっていることがある
+            if s < 1 or s <= used:
+                continue
+            for j in range(s + 5, s + 2, -1):   # j ＝ 落ちついたフィールド（同じ絵で、もう明るさが動いていない）
+                if j >= n or abs(float(np.median(yg[j] - yg[j - 1]))) >= 2.5:
+                    continue
+                d = yg[s] - yg[j]
+                q = float((np.abs(d - head_rows(d)[:, None]) < 5).mean())
+                if q >= need:
+                    best = (s, j, q)
+                    break
+            if best:
+                break
+        if not best:
+            continue
+        s, j, q = best
+        offs = []
+        for i in range(s, j):
+            d = yg[i] - yg[j]
+            o = head_rows(d)
+            offs.append(o if float((np.abs(d - o[:, None]) < 5).mean()) >= min(0.7, q - 0.1) else None)
+        ms = [0.0 if o is None else abs(float(o.mean())) for o in offs]
+        # 行きすぎは、1フィールドごとに小さくなって消える。同じ量が続いて急に消えるもの（稲光などの演出）は直さない
+        if ms[0] < HEAD_MIN or ms[1] > 0.8 * ms[0] or ms[2] > 0.6 * ms[0] or ms[-1] > 0.3 * ms[0]:
+            continue
+        keep = []
+        for o in offs:
+            if o is None:
+                break
+            keep.append(o)
+        out.append((s, keep))
+        used = j
+    return out
+
+
+def head_scan(ffmpeg, path, nframes, w, h, progress=None, stop=None):
+    """動画全体を縮めて読み、直せそうな場面の頭（始まりのフィールド番号）を並べる"""
+    nr, nc, y0, x0 = head_layout(w, h)
+    cw, ch = nc // 2, nr // 2
+    nc2, nr2 = cw * 2, ch * 2
+    size = nr2 * nc2 + 2 * cw * ch
+    p = subprocess.Popen([ffmpeg, "-v", "error", "-i", path, "-an",
+                          "-vf", f"setfield=tff,separatefields,crop={nc2 * 8}:{nr2 * 4}:{x0 // 2 * 2}:{y0},"
+                                 f"scale={nc2}:{nr2}:flags=area,format=yuv420p",
+                          "-fps_mode", "passthrough", "-f", "rawvideo", "-"],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NOCONSOLE)
+    found, base, buf, end = [], 0, None, False
+    total = max(1, nframes * 2)
+    keep = 12
+    try:
+        while not end:
+            if stop and stop():
+                raise InterruptedError
+            raw = p.stdout.read(size * HEAD_BLOCK)
+            end = len(raw) < size * HEAD_BLOCK
+            new = np.frombuffer(raw[:len(raw) // size * size], np.uint8).reshape(-1, size)
+            buf = new if buf is None else np.concatenate([buf, new])
+            n = len(buf)
+            if n < 10:
+                break
+            yg = buf[:, :nr2 * nc2].reshape(n, nr2, nc2).astype(np.float32)
+            odd = (np.arange(n) + base) % 2 == 1
+            up = np.concatenate([yg[:, :1], yg[:, :-1]], axis=1)
+            yg[odd] = yg[odd] * 0.875 + up[odd] * 0.125           # 下の側のフィールドは半行（区画の 1/8）下にある
+            c = buf[:, nr2 * nc2:].reshape(n, 2, ch, cw).astype(np.float32)
+            last = n if end else n - keep // 2
+            for s, offs in head_find(yg, head_change(yg, c[:, 0], c[:, 1]), 2 if base == 0 else keep // 2, last):
+                if not found or base + s > found[-1] + 2:
+                    found.append(base + s)
+            if progress:
+                progress(min(1.0, (base + n) / total))
+            if not end:
+                base += n - keep
+                buf = buf[n - keep:].copy()
+    finally:
+        try:
+            p.stdout.close()
+            p.kill()
+        except OSError:
+            pass
+        p.wait()
+    if base + (0 if buf is None else len(buf)) < 2 * (nframes - 2):
+        raise RuntimeError("動画を最後まで読めませんでした")
+    return found
+
+
+def head_cells(buf, w, h):
+    """1コマ（yuv422p）→ 上・下のフィールドの、明るさの区画と色の区画"""
+    nr, nc, y0, x0 = head_layout(w, h)
+    a = np.frombuffer(buf, np.uint8)
+    y = a[:w * h].reshape(h, w)
+    uv = a[w * h:].reshape(2, h, w // 2)
+    out = []
+    cw, ch = nc // 2, nr // 2
+    for k in (0, 1):
+        f = y[k::2].astype(np.float32)
+        if k:                                    # 下の側のフィールドを、上の側の行の位置にそろえる
+            f = np.concatenate([f[:1], (f[1:] + f[:-1]) / 2])
+        c = uv[:, k::2][:, y0:y0 + ch * 8, x0 // 2:x0 // 2 + cw * 8].reshape(2, ch, 8, cw, 8).mean((2, 4), dtype=np.float32)
+        out.append((f[y0:y0 + nr * 4, x0:x0 + nc * 8].reshape(nr, 4, nc, 8).mean((1, 3)), c))
+    return out
+
+
+def head_apply(y, k, off, w, h):
+    """コマの明るさ y（書きかえる）の、k 側のフィールドから、行ごとの量 off を引く。縁の黒（17 前後）は動かさない"""
+    _nr, _nc, y0, _x0 = head_layout(w, h)
+    r = np.interp((np.arange(h // 2) - y0 + 0.5) / 4.0 - 0.5, np.arange(len(off)), off)[:, None].astype(np.float32)
+    f = y[k::2].astype(np.float32)
+    ramp = np.clip((f - 17.0) / np.maximum(20.0, 1.5 * np.abs(r)), 0.0, 1.0)
+    y[k::2] = np.clip(f - r * ramp + 0.5, 0, 255).astype(np.uint8)
+
+
+def head_make(ffmpeg, path, nframes, w, h, fps, progress=None, stop=None):
+    """動画全体の場面の頭を直して、直したコマだけの動画と一覧を書く（元の動画は変えない。使うかどうかは一覧の use）。戻り値：一覧"""
+    out, js = head_paths(path)
+    tmp = f"{out}.{os.getpid()}.part"
+    found = head_scan(ffmpeg, path, nframes, w, h, (lambda f: progress(0.75 * f, "動画全体を読んでいます…")) if progress else None, stop)
+    runs, total, enc = [], 0, None
+    size_y = w * h
+    try:
+        for k, s in enumerate(found):
+            if stop and stop():
+                raise InterruptedError
+            if progress and k % 5 == 0:
+                progress(0.75 + 0.25 * k / len(found), f"直したコマを書いています…（{k}／{len(found)} か所）")
+            a = max(0, s // 2 - 3)
+            frames = list(_flick_frames(ffmpeg, path, a, min(nframes - a, 9), w, h, fps))
+            cells = [c for b in frames for c in head_cells(b, w, h)]
+            if len(cells) < 14:
+                continue
+            yg = np.array([c[0] for c in cells])
+            col = np.array([c[1] for c in cells])
+            # 元の大きさのコマで、もう一度確かめて量を測る（場所がずれていれば、ここで外れる）
+            hits = [x for x in head_find(yg, head_change(yg, col[:, 0], col[:, 1])) if abs(2 * a + x[0] - s) <= 2]
+            if not hits:
+                continue
+            s1, offs = hits[0]
+            f0, f1 = (2 * a + s1) // 2, (2 * a + s1 + len(offs) - 1) // 2
+            if runs and f0 < runs[-1]["frame"] + runs[-1]["count"]:
+                continue
+            if enc is None:
+                enc = subprocess.Popen([ffmpeg, "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "yuv422p",
+                                        "-video_size", f"{w}x{h}", "-framerate", fps, "-i", "pipe:0",
+                                        "-c:v", "utvideo", "-pix_fmt", "yuv422p", "-an", "-f", "avi", tmp],
+                                       stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NOCONSOLE)
+            for fr in range(f0, f1 + 1):
+                arr = np.frombuffer(frames[fr - a], np.uint8).copy()
+                y = arr[:size_y].reshape(h, w)
+                for side in (0, 1):
+                    i = 2 * fr + side - (2 * a + s1)
+                    if 0 <= i < len(offs):
+                        head_apply(y, side, offs[i], w, h)
+                enc.stdin.write(arr.tobytes())
+            runs.append({"frame": f0, "count": f1 - f0 + 1, "at": total, "field": 2 * a + s1,
+                         "amount": round(float(offs[0].mean()), 1), "on": True})
+            total += f1 - f0 + 1
+        if enc is not None:
+            enc.stdin.close()
+            err = enc.stderr.read().decode(errors="replace").strip()
+            if enc.wait() != 0:
+                raise RuntimeError("直したコマの動画を書けませんでした：" + (err.splitlines()[-1] if err else "ffmpeg が失敗しました"))
+            if avi_total_frames(tmp) != total:
+                raise RuntimeError("直したコマの動画の、コマ数が合いませんでした")
+            os.replace(tmp, out)
+        data = {"format": 1, "source_size": os.path.getsize(path), "frames": int(nframes), "total": total, "use": False, "runs": runs}
+        head_save(path, data)
+        return data
+    except BaseException:
+        if enc is not None:
+            try:
+                enc.kill()
+            except OSError:
+                pass
+            enc.wait()
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def head_save(path, data):
+    js = head_paths(path)[1]
+    with open(js + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(js + ".tmp", js)
+
+
+def head_load(path):
+    """出来ている一覧（無い・動画が別の中身・直したコマの動画が合わないときは None）"""
+    out, js = head_paths(path)
+    try:
+        with open(js, encoding="utf-8") as f:
+            d = json.load(f)
+        if d.get("format") != 1 or d["source_size"] != os.path.getsize(path):
+            return None
+        if d["runs"] and avi_total_frames(out) != d["total"]:
+            return None
+        for r in d["runs"]:
+            r["frame"], r["count"], r["at"] = int(r["frame"]), int(r["count"]), int(r["at"])
+        return d
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def head_fix(path):
+    """avs で差しかえるコマ：(直したコマの動画, [(開始コマ, コマ数, その動画の中の開始)], 全体のコマ数)。使わないときは None"""
+    if not path or not os.path.exists(head_paths(path)[1]):
+        return None
+    d = head_load(path)
+    if not d or not d.get("use"):
+        return None
+    runs = [(r["frame"], r["count"], r["at"]) for r in d["runs"] if r.get("on", True)]
+    return (head_paths(path)[0], runs, int(d["frames"])) if runs else None
+
+
+def head_lines(fix):
+    """avs に入れる、差しかえの関数。1つずつ順につなぐと深くなるので、16 個ずつまとめる"""
+    f, runs, nframes = fix
+    parts, pos = [], 0
+    for s, n, at in runs:
+        if s > pos:
+            parts.append(f"k.Trim({pos}, -{s - pos})")
+        parts.append(f"v.Trim({at}, -{n})")
+        pos = s + n
+    if pos < nframes:
+        parts.append(f"k.Trim({pos}, 0)")
+    L = [f"# 場面の頭の明るさを直したコマに差しかえる（{len(runs)} か所。コマ数は同じ・音声は元のまま）",
+         "function HeadFix(clip c) {", f'    v = AviSource("{f}", audio=false)', "    k = c.KillAudio()"]
+    lv = 0
+    while len(parts) > 1:
+        names = []
+        for i in range(0, len(parts), 16):
+            names.append(f"p{lv}_{i // 16}")
+            L.append(f"    {names[-1]} = " + " + ".join(parts[i:i + 16]))
+        parts, lv = names, lv + 1
+    return L + [f"    return c.HasAudio() ? AudioDub({parts[0]}, c) : {parts[0]}", "}", ""]
 
 
 # ---------- 動画全体から、明るさの揺れを探す（v1.53.0。見るだけ・目安。設定・avs・動画には触らない）
@@ -2316,7 +2618,12 @@ def build_script(path, o, cuts=None, nframes=0):
     fixes = [(int(a_), int(b_), str(f_)) for a_, b_, f_ in (o.get("_flick") or [])] if src == "AviSource" else []
     if fixes:
         L += [""] + flick_lines(fixes)
-    fix_chain = "".join(f'.FlickFix("{f_}", {a_}, {b_})' for a_, b_, f_ in fixes)
+    # 場面の頭の明るさを直したコマ（v1.58.0。使うと決めた動画だけ。無ければ avs は今までと 1文字も変わらない）。
+    # ならした範囲と重なる所は、あとに書く FlickFix（ならした動画）が勝つ
+    head = o.get("_head") if src == "AviSource" else None
+    if head:
+        L += [""] + head_lines(head)
+    fix_chain = (".HeadFix()" if head else "") + "".join(f'.FlickFix("{f_}", {a_}, {b_})' for a_, b_, f_ in fixes)
 
     # フルで録った動画（720x484）だけ、リサイズの縦幅を、行が増えた分だけ大きくする。ほかの動画では rows は 0 で、avs は変わらない
     rows = load_full_rows(path)
@@ -2375,6 +2682,8 @@ def build_script(path, o, cuts=None, nframes=0):
         L += ["", " ++ ".join(names), ""]
     else:
         L.append(f"{src}(srcfile)")
+        if head:
+            L.append("HeadFix()")
         L += [f'FlickFix("{f_}", {a_}, {b_})' for a_, b_, f_ in fixes]
         if sync:
             L += sync_lines(sync, sync_fps)[:-1]
@@ -9473,7 +9782,7 @@ class AssistWindow:
         if not (path and info):
             return "動画の長さがまだ分かりません。"
         o = self.options()
-        plan = plan_real(path, dict(o, _flick=self.app.flick_fixes(path)), self.app.cuts.get(path), info["nframes"], n)
+        plan = plan_real(path, dict(o, _flick=self.app.flick_fixes(path), _head=head_fix(path)), self.app.cuts.get(path), info["nframes"], n)
         return plan if isinstance(plan, str) else plan + (o,)
 
     def update_real_ui(self):
@@ -10858,6 +11167,268 @@ class FlickScanWindow:
             pass
 
 
+class HeadWindow:
+    """「場面の頭の明るさを直す」の窓（v1.58.0）。動画全体から探して直し、前と後を見比べてから、使うかを決める。元の動画は変えない"""
+    SLOW = 70                                     # 再生の間隔（ミリ秒。1フィールドずつ。ふつうの約 4 分の 1 の速さ）
+
+    def __init__(self, app, path):
+        self.app, self.path = app, path
+        info = app.finfo.get(path) or {}
+        self.fps = info.get("fps") or 29.97
+        self.nframes = info.get("nframes") or 0
+        self.ff, self.probe = app.tool("ffmpeg"), app.tool("ffprobe")
+        self.q = queue.Queue()
+        self.stop, self.job = False, False
+        self.data, self.shots, self.pos, self.want = None, [], 0, None
+        w = self.win = tk.Toplevel(app.root)
+        w.title("場面の頭の明るさを直す")
+        w.transient(app.root)
+        w.resizable(False, False)
+        w.protocol("WM_DELETE_WINDOW", self.close)
+        low = w.winfo_screenheight() < 1000
+        self.pw = 280 if low else FLICK_PV_W
+        self.ph = int(self.pw * 3 / 4)
+        W = max(700, 2 * self.pw)
+        pad = dict(padx=10, pady=4)
+        foot = ttk.Frame(w); foot.pack(side="bottom", fill="x", padx=10, pady=(4, 10))
+        self.b_use = ttk.Button(foot, text="この直しを使う", command=self.use, state="disabled")
+        self.b_use.pack(side="right")
+        ttk.Button(foot, text="閉じる", command=self.close).pack(side="right", padx=6)
+        self.b_run = ttk.Button(foot, text="調べて直す", command=self.start)
+        self.b_run.pack(side="left")
+        ttk.Button(foot, text="その場所へ移動", command=self.goto).pack(side="left", padx=6)
+        ttk.Button(foot, text="全部 ☑", command=lambda: self.mark_all(True)).pack(side="left")
+        ttk.Button(foot, text="全部 ☐", command=lambda: self.mark_all(False)).pack(side="left", padx=6)
+        ttk.Label(w, text=os.path.basename(path), font=app.font_bold).pack(anchor="w", **pad)
+        ttk.Label(w, text="場面が切りかわった直後の一瞬だけ、画面が明るすぎる・暗すぎる所を、動画全体から探して、すぐあとの明るさにそろえます。\n"
+                          "変えるのは明るさだけで、元の動画は変えません（直したコマだけを、動画の横の別のファイルに入れます）。"
+                          "目安なので、演出の光を直してしまうことや、絵が大きく動く場面を見逃すことがあります。",
+                  foreground=ui_color("muted"), justify="left", wraplength=W).pack(anchor="w", **pad)
+        self.bar = ttk.Progressbar(w, maximum=1.0, length=W)
+        self.bar.pack(**pad)
+        self.note = ttk.Label(w, text="", justify="left", wraplength=W)
+        self.note.pack(anchor="w", **pad)
+        lrow = ttk.Frame(w); lrow.pack(fill="x", **pad)
+        self.tree = ttk.Treeview(lrow, columns=("on", "at", "how"), show="headings", height=6 if low else 9, selectmode="browse")
+        for c, t, wd in (("on", "直す", 60), ("at", "場所", 280), ("how", "切りかわった瞬間の明るさ", 320)):
+            self.tree.heading(c, text=t, anchor="w")
+            self.tree.column(c, width=wd, anchor="w")
+        sb = ttk.Scrollbar(lrow, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="x", expand=True)
+        sb.pack(side="left", fill="y")
+        self.tree.bind("<Button-1>", self.on_click)
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.pick())
+        self.tree.bind("<Double-Button-1>", lambda e: self.goto())
+        cap = ttk.Frame(w); cap.pack(fill="x", padx=10)
+        ttk.Label(cap, text="今のまま", font=app.font_bold).pack(side="left")
+        ttk.Label(cap, text="直したあと", font=app.font_bold).pack(side="right")
+        self.canvas = tk.Canvas(w, width=2 * self.pw, height=self.ph, bg="black", highlightthickness=0)
+        self.canvas.pack(padx=10)
+        self.pos_label = ttk.Label(w, text="一覧から選ぶと、切りかわりの前後を、4 分の 1 くらいの速さでくり返します。", foreground=ui_color("muted"))
+        self.pos_label.pack(anchor="w", padx=10)
+        self.data = head_load(path)
+        self.show_result()
+        self.tick()
+        self.play()
+
+    # ---- 調べて直す
+    def start(self):
+        if self.job:
+            self.stop = True
+            return
+        if not self.ff:
+            self.note.config(text="「通常用ffmpeg」が見つかりません。「④ エンコード」で選んでください。", foreground=ui_color("bad"))
+            return
+        if self.data and not messagebox.askyesno(
+                APP_TITLE, "もう調べてあります。調べ直して、作り直しますか？\n\n（一覧の ☑・☐ も、始めからになります）", parent=self.win):
+            return
+        self.job, self.stop, self.t0 = True, False, time.time()
+        self.app.head_job = True
+        self.b_run.config(text="中止")
+        self.b_use.config(state="disabled")
+        self.shots, self.want = [], None
+        self.canvas.delete("all")
+        self.note.config(text="調べています…", foreground="")
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def work(self):
+        try:
+            st = flick_stream(self.probe or "ffprobe", self.path)
+            if isinstance(st, str):
+                raise RuntimeError(st)
+            w, h, fps = st
+            res = head_make(self.ff, self.path, self.nframes, w, h, fps,
+                            progress=lambda f, t: self.q.put(("prog", f, t)), stop=lambda: self.stop)
+            self.q.put(("done", res))
+        except InterruptedError:
+            self.q.put(("stopped",))
+        except Exception as ex:
+            self.q.put(("error", str(ex)))
+
+    def tick(self):
+        try:
+            while True:
+                m = self.q.get_nowait()
+                if m[0] == "prog":
+                    self.bar.config(value=m[1])
+                    el = time.time() - self.t0
+                    left = f"（あと 約{fmt_dur(el / m[1] * (1 - m[1]))}）" if m[1] > 0.02 else ""
+                    self.note.config(text=f"{m[2]} {m[1] * 100:.0f}%{left}　ほかの操作をしていてかまいません。閉じると中止します。")
+                elif m[0] == "shots":
+                    if m[1] == self.want:
+                        self.shots, self.pos = m[2], 0
+                else:
+                    self.job = False
+                    self.app.head_job = False
+                    self.b_run.config(text="調べて直す")
+                    self.data = m[1] if m[0] == "done" else head_load(self.path)
+                    self.show_result()
+                    self.app.head_changed(self.path)
+                    if m[0] == "error":
+                        self.note.config(text="できませんでした：" + m[1], foreground=ui_color("bad"))
+                    elif m[0] == "stopped":
+                        self.note.config(text="中止しました。", foreground="")
+        except queue.Empty:
+            pass
+        try:
+            self.win.after(100, self.tick)
+        except tk.TclError:
+            pass
+
+    # ---- 結果
+    def in_flick(self, r):
+        return any(a < r["frame"] + r["count"] and r["frame"] <= b for a, b, _ in self.app.flick_fixes(self.path))
+
+    def row(self, r):
+        am = r["amount"]
+        return ("☑" if r.get("on", True) else "☐", f"{fmt_tc(r['frame'], self.fps)}（#{r['frame']}）",
+                f"{abs(am):.0f} {'明るすぎ' if am > 0 else '暗すぎ'}" + ("（ならした範囲の中：そちらを使います）" if self.in_flick(r) else ""))
+
+    def show_result(self):
+        self.tree.delete(*self.tree.get_children())
+        d = self.data
+        if not d:
+            self.bar.config(value=0)
+            self.note.config(text="まだ調べていません。「調べて直す」を押すと、動画を最初から最後まで読みます（45 分の動画で数分。ディスクの速さによります）。", foreground="")
+            self.b_use.config(state="disabled", text="この直しを使う")
+            return
+        self.bar.config(value=1.0)
+        for i, r in enumerate(d["runs"]):
+            self.tree.insert("", "end", iid=str(i), values=self.row(r))
+        self.update_note()
+        if d["runs"]:
+            self.tree.selection_set("0")
+
+    def update_note(self):
+        d = self.data
+        n, on = len(d["runs"]), sum(1 for r in d["runs"] if r.get("on", True))
+        if not n:
+            self.note.config(text="直す所は、見つかりませんでした。", foreground="")
+            self.b_use.config(state="disabled", text="この直しを使う")
+            return
+        self.note.config(text=f"{n} か所を直しました（そのうち ☑ は {on} か所）。"
+                              + ("今、使っています（エンコードのとき、☑ の所だけ差しかわります）。" if d.get("use") else
+                                 "いくつか選んで見比べて、おかしい所は ☑ を外してください。よければ「この直しを使う」を押します。"),
+                         foreground=ui_color("good") if d.get("use") else "")
+        self.b_use.config(state="normal", text="使うのをやめる" if d.get("use") else "この直しを使う")
+
+    def save(self):
+        try:
+            head_save(self.path, self.data)
+        except OSError as ex:
+            messagebox.showerror(APP_TITLE, f"記録できませんでした：\n{ex}", parent=self.win)
+        self.update_note()
+        self.app.head_changed(self.path)
+
+    def on_click(self, event):
+        iid = self.tree.identify_row(event.y)
+        if self.job or not iid or self.tree.identify_column(event.x) != "#1":
+            return None
+        r = self.data["runs"][int(iid)]
+        r["on"] = not r.get("on", True)
+        self.tree.item(iid, values=self.row(r))
+        self.tree.selection_set(iid)
+        self.save()
+        return "break"
+
+    def mark_all(self, on):
+        if self.job or not (self.data and self.data["runs"]):
+            return
+        for i, r in enumerate(self.data["runs"]):
+            r["on"] = on
+            self.tree.item(str(i), values=self.row(r))
+        self.save()
+
+    def use(self):
+        self.data["use"] = not self.data.get("use")
+        self.save()
+        self.app.status.config(text="場面の頭の明るさの直しを、エンコードのとき使います。" if self.data["use"]
+                               else "場面の頭の明るさの直しを、使わないようにしました（作ったファイルは残っています）。")
+
+    def goto(self):
+        sel = self.tree.selection()
+        if not sel or not self.data:
+            return
+        if self.app.cur_path != self.path:
+            messagebox.showinfo(APP_TITLE, "メインの画面で、この動画を選び直してから押してください。", parent=self.win)
+            return
+        self.app.goto_frame(self.data["runs"][int(sel[0])]["frame"])
+
+    # ---- 前と後の絵
+    def pick(self):
+        sel = self.tree.selection()
+        if self.job or not sel or not self.data:
+            return
+        r = dict(self.data["runs"][int(sel[0])])
+        self.want = r["frame"]
+        threading.Thread(target=self.load_shots, args=(r,), daemon=True).start()
+
+    def load_shots(self, r):
+        try:
+            st = flick_stream(self.probe or "ffprobe", self.path)
+            if isinstance(st, str) or not self.ff:
+                return
+            w, h, fps = st
+            a = max(0, r["frame"] - 4)
+            src = list(_flick_frames(self.ff, self.path, a, min(self.nframes - a, r["count"] + 10), w, h, fps))
+            new = list(_flick_frames(self.ff, head_paths(self.path)[0], r["at"], r["count"], w, h, fps))
+            if len(new) != r["count"]:
+                return
+            shots = []
+            for i, b in enumerate(src):
+                k = a + i - r["frame"]
+                c = new[k] if 0 <= k < len(new) else b
+                for side in (0, 1):
+                    im = np.concatenate([_head_small(b, w, h, side), _head_small(c, w, h, side)], axis=1)
+                    shots.append((2 * (a + i) + side, Image.fromarray(im).resize((2 * self.pw, self.ph))))
+            self.q.put(("shots", r["frame"], shots))
+        except Exception:
+            pass                                 # 絵が出ないだけ（直しの中身には関係しない）
+
+    def play(self):
+        if self.shots and not self.job:
+            f, im = self.shots[self.pos % len(self.shots)]
+            self.pos = (self.pos + 1) % len(self.shots)
+            self.photo = ImageTk.PhotoImage(im)
+            self.canvas.delete("all")
+            self.canvas.create_image(0, 0, image=self.photo, anchor="nw")
+            self.canvas.create_line(self.pw, 0, self.pw, self.ph, fill="#ffffff")
+        try:
+            self.win.after(self.SLOW, self.play)
+        except tk.TclError:
+            pass
+
+    def close(self):
+        self.stop = True
+        self.app.head_win = None
+        self.app.head_job = False
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+
 class FlickWindow:
     """「この範囲の明るさの揺れをならす」の窓（v1.52.0）。ならした動画を作って、前と後を見比べてから、使うかを決める。
     元の動画は変えない。使うと決めるまで、エンコードには何も影響しない"""
@@ -11193,7 +11764,8 @@ class FlickWindow:
         text += self.GUIDE
         warn = []
         if res.get("mode") == "picture" and res["touched"] == 0:
-            warn.append("直す所が見つかりませんでした。もう片方の直し方を試してください。")
+            warn.append("直す所が見つかりませんでした。場面が切りかわった瞬間だけ光る（暗くなる）所は、"
+                        "「カット編集」の「場面の頭の明るさを直す…」で直せます。")
         if res.get("mode") == "picture" and res["unfit"] > 0.3 * 2 * res["frames"]:
             warn.append("合わせられないフィールドが多い範囲です（動きの大きい場面のようです）。揺れている所の前後だけの、短い範囲にしてください。")
         if res["edge"] > 0.03:
@@ -11308,6 +11880,7 @@ class App:
         self.flick_scans = {}      # 動画のパス → 「動画全体から、明るさの揺れを探す」の結果（起動している間だけ覚える。v1.53.0）
         self.flick_scan_win = None
         self.flick_scan_job = False
+        self.head_win, self.head_job = None, False     # 「場面の頭の明るさを直す」の窓・調べている間（v1.58.0）
         self.covers = {}           # 動画のパス → mp4 に付けるサムネの画像（無ければ付けない）
         self.fsets = {}            # 動画のパス → その動画の設定（FILE_KEYS の分）
         self.marks = {}            # 動画のパス → チェックする場面（フレーム番号のリスト）
@@ -12211,6 +12784,8 @@ class App:
         self.b_flick_pend.pack(side="left")
         self.b_flick_scan = ttk.Button(frow, text="動画全体から探す…", command=self.open_flick_scan)
         self.b_flick_scan.pack(side="left", padx=6)
+        self.b_head = ttk.Button(frow, text="場面の頭の明るさを直す…", command=self.open_head)
+        self.b_head.pack(side="left")
 
         # 削除ボタンは、画面が低くても隠れないよう、リストの上に置く
         row2 = ttk.Frame(f); row2.pack(fill="x", padx=8, pady=(2, 0))
@@ -12251,7 +12826,7 @@ class App:
                   foreground=ui_color("muted"), justify="left").pack(anchor="w", padx=8, pady=(2, 8))
 
         if not HAS_PREVIEW:
-            for b in (self.b_s, self.b_e, self.b_add, self.b_flick_pend, self.b_flick_scan):
+            for b in (self.b_s, self.b_e, self.b_add, self.b_flick_pend, self.b_flick_scan, self.b_head):
                 b.config(state="disabled")
         self.update_pos_labels()
 
@@ -12746,7 +13321,31 @@ class App:
                 return self.flick_of_segment(int(iid))
         return fl[0] if len(fl) == 1 else None
 
+    def open_head(self):
+        """場面の頭の明るさを、動画全体から探して直す窓（v1.58.0）"""
+        if not HAS_PREVIEW:
+            messagebox.showinfo(APP_TITLE, "この機能には、Pillow と numpy が要ります。")
+            return
+        if self.head_win:
+            if self.head_win.path == self.cur_path:
+                self.head_win.win.lift()
+                return
+            if self.head_job and not messagebox.askyesno(
+                    APP_TITLE, "別の動画の「場面の頭の明るさを直す」が、まだ途中です。中止して、この動画で開きますか？"):
+                return
+            self.head_win.close()
+        if not (self.cur_path and self.cur_info()):
+            messagebox.showinfo(APP_TITLE, "先に、動画を選んでください。")
+            return
+        self.head_win = HeadWindow(self, self.cur_path)
+
+    def head_changed(self, path):
+        if path == self.cur_path:
+            self.update_flick_button()
+            self.refresh_preview()
+
     def update_flick_button(self):
+        self.b_head.config(text=("☑ " if head_fix(self.cur_path) else "") + "場面の頭の明るさを直す…")
         on = bool(self.cur_path and self.flicks.get(self.cur_path))
         self.b_flick.config(state="normal" if on else "disabled")
 
@@ -13145,7 +13744,7 @@ class App:
         path = self.selected_path() or r"C:\動画\sample.avi"
         info = self.finfo.get(path)
         try:
-            parts = build_part_scripts(path, dict(self.options(), _flick=self.flick_fixes(path)), self.cuts.get(path),
+            parts = build_part_scripts(path, dict(self.options(), _flick=self.flick_fixes(path), _head=head_fix(path)), self.cuts.get(path),
                                        info["nframes"] if info else 0)
             text = parts[0][2]
         except ValueError as e:
@@ -13595,7 +14194,7 @@ class App:
                                   if (with_real and o.get("deint") and not cpu_deint(o)) else "［ふつうの区間］")
                     real = None
                     if with_real:
-                        plan = plan_real(path, dict(o, _flick=self.flick_fixes(path)), cuts, info["nframes"], n)
+                        plan = plan_real(path, dict(o, _flick=self.flick_fixes(path), _head=head_fix(path)), cuts, info["nframes"], n)
                         if isinstance(plan, str):
                             real = plan
                         else:
@@ -14135,7 +14734,7 @@ class App:
         rec, asst = self.recorder, self.assistant
         want = bool(self.running or self._covering
                     or (rec is not None and (rec.job or getattr(rec, "importing", False) or getattr(rec, "streak_job", None)))
-                    or (asst is not None and asst.scan_job) or self.flick_scan_job)
+                    or (asst is not None and asst.scan_job) or self.flick_scan_job or self.head_job)
         if want != self._awake:
             self._awake = want
             keep_awake(want)
@@ -14512,6 +15111,14 @@ class App:
                   "（ならすには、「いいえ」で戻って、「この範囲の明るさの揺れをならす…」を押してください）"):
             return
 
+        # 「場面の頭の明るさを直す」の一覧はあるのに、使えない（動画が録り直された・直したコマの動画が無い など）
+        lost = [src for src in srcs if os.path.exists(head_paths(src)[1]) and head_load(src) is None]
+        if lost and not messagebox.askyesno(
+                APP_TITLE, "「場面の頭の明るさを直す」で作ったファイルが、今の動画と合いません（録り直した・ファイルを消した など）。\n\n"
+                + "\n".join(f"・{os.path.basename(src)}" for src in lost[:8])
+                + "\n\nこのまま進めると、場面の頭は直さずに（元のまま）作ります。進めますか？"):
+            return
+
         # 動画ごとに、24pと通常のパートに分ける
         splits = {src: split_parts(self.cuts.get(src), self.opts_for(src)["anime24"], cpu_deint(self.opts_for(src)))
                   for src in srcs}
@@ -14621,7 +15228,7 @@ class App:
                 info = self.info_for(src)
                 nframes = info["nframes"] if info else 0
                 o_src = self.opts_for(src)          # その動画の設定
-                scripts = build_part_scripts(src, dict(o_src, _flick=self.flick_fixes(src)), self.cuts.get(src), nframes)
+                scripts = build_part_scripts(src, dict(o_src, _flick=self.flick_fixes(src), _head=head_fix(src)), self.cuts.get(src), nframes)
                 parts = []
                 for (flag, cuts_, text), (avs, pmp4) in zip(scripts, files):
                     write_avs(avs, text)
