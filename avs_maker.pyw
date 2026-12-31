@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.59.0"
+APP_VERSION = "1.60.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1424,6 +1424,7 @@ FLICK_P_KNEE = 110.0             # これより明るい所は、白い字の明
 FLICK_P_MIN_A, FLICK_P_MIN_B = 0.03, 2.0   # 倍率が 3%・ずれが 2 より小さいフィールドは、そのままにする（動く絵での誤りを減らす）
 FLICK_P_NEAR = 45                 # 揺れたフィールドの前後このフィールド数（約 0.75 秒）は、小さなずれも続けて戻す（v1.56.1）
 FLICK_P_FADE = 15                 # そのうち、端のこのフィールド数で、だんだん弱める
+FLICK_P_TRUST = 4                # 直しの強さを決めるときに見る、前後のフィールド数（v1.60.0）
 FLICK_P_BANDS = 8                # 1フィールドの途中で明るさが変わっているとき、上下に分ける帯の高さ（区画の行数）
 
 
@@ -1657,6 +1658,35 @@ def flick_near(A, B, Q, edges):
     return w, hit & (w > 0.0) & (Q >= 0.8)
 
 
+def flick_trust(Q, edges):
+    """直しの強さ（0〜1）をフィールドごとに出す（v1.60.0）。まわり（前後 FLICK_P_TRUST フィールド）の「合った割合」のまん中の値で決める。
+    前は 0.6 を境に、入れる・入れないを 1フィールドごとに決めていて、境目の前後では、直しそのものがちらつきになっていた"""
+    s = np.ones(len(Q))
+    k = FLICK_P_TRUST
+    for s0, s1 in zip(edges[:-1], edges[1:]):
+        if s1 <= s0:
+            continue
+        m = np.array([np.median(Q[max(s0, i - k):min(s1, i + k + 1)]) for i in range(s0, s1)])
+        m = np.clip((m - 0.6) / 0.2, 0.0, 1.0)
+        m = np.convolve(np.pad(m, k, mode="edge"), np.ones(2 * k + 1) / (2 * k + 1), mode="valid")      # 入り・切れをなだらかに
+        s[s0:s1] = m
+    s[Q >= 0.8] = 1.0                    # よく合っているフィールドは、まわりによらず全部戻す（場面の頭や、字が出た直後に始まる揺れを弱めない）
+    return np.clip(s, 0.0, 1.0)
+
+
+def flick_soften(A, B, refw, pw, Wt, near, hit, trust):
+    """flick_trust の強さを、直しの値に掛ける。1.0 のフィールドは 1つも変えない"""
+    for j in np.nonzero(trust < 0.999)[0].tolist():
+        t = float(trust[j])
+        if t < 0.02:
+            A[j], B[j], refw[j], near[j], hit[j], Wt[j] = 1.0, 0.0, pw[j], 0.0, False, None
+        elif near[j] > 0.0:
+            near[j] *= t
+            Wt[j] = None if Wt[j] is None else 1.0 + (np.asarray(Wt[j]) - 1.0) * t
+        else:
+            A[j], B[j], refw[j] = 1.0 + (A[j] - 1.0) * t, B[j] * t, pw[j] + (refw[j] - pw[j]) * t
+
+
 def _flick_lut(a, b, cw, rw, near=0.0, white=None):
     """1フィールドぶんの、行ごとの読みかえ表[行 × 256]（変えなくてよいフィールドは None）。
     a・b ＝ 行ごとの倍率とずれ、cw ＝ このフィールドの白い所の明るさ、rw ＝ ふだんの白の明るさ、near ＝ flick_near の強さ、
@@ -1770,6 +1800,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
             np.array(yg), np.array(ug), np.array(vg), pw,
             progress=(lambda f: progress(0.25 + 0.3 * f, "揺れを調べています…")) if progress else None, stop=stop)
         near, hit = flick_near(A, B, Q, edges)
+        flick_soften(A, B, refw, pw, Wt, near, hit, flick_trust(Q, edges))
         del yg, ug, vg
         nb = A.shape[1]
         rr = (np.arange(fh) - by0 + 0.5) / (4.0 * FLICK_P_BANDS) - 0.5       # フィールドの行 → 帯の位置
@@ -2179,18 +2210,23 @@ FSCAN_JOIN = 120                 # これ以内（フィールド数。約 2 秒
 FSCAN_MIN_JUMPS = 4              # ひとまとめの中の飛びが、これ以上
 FSCAN_MIN_SIZE = 0.04            # いちばん大きい飛びが、これ以上（4%）
 FSCAN_FLAT = 0.8                 # 画面のこの割合以上が、地の明るさの近くなら「地が 1色の場面」（ならせる見込み）
+FSCAN_KW = 15                    # 見立て：前後このフィールド数の、まん中の絵と比べる（v1.60.0）
+FSCAN_KHEAD = 8                  # 見立て：場面が変わってからこのフィールド数までは「場面の頭」
 FSCAN_PAD = 45                   # 候補を「開始点〜終了点」に入れるとき、前後に足すコマ数（約 1.5 秒）
 
 
 def flick_scan(ffmpeg, path, nframes, progress=None, stop=None):
     """動画を最初から最後まで読み、フィールドごとの明るさと、画面全体の明るさが一様に飛んだ所を調べる。
-    戻り値：dict（mean = フィールドごとの明るさ・g = となりのフィールドとの明るさの比の対数・jump = 一様な飛びか・flat = 地が 1色の割合）"""
+    戻り値：dict（mean = フィールドごとの明るさ・g = となりのフィールドとの明るさの比の対数・jump = 一様な飛びか・flat = 地が 1色の割合・
+    cells = フィールドごとの粗い絵[12 × 16 区画]。見立て（flick_kinds）に使う）
+    フィールドは「下・上」の順で読んでいる（録画の AVI には順の印が無く、ffmpeg は前からこの順で出していた。飛びの見つけ方は
+    この順で実物に合っているので変えない。正しい順にすると、本物の揺れを見つけられなくなる）。cells だけは「上・下」の順に直してある"""
     n = FSCAN_W * FSCAN_H
     p = subprocess.Popen([ffmpeg, "-v", "error", "-i", path, "-an",
-                          "-vf", f"extractplanes=y,separatefields,scale={FSCAN_W}:{FSCAN_H}:flags=area",
+                          "-vf", f"setfield=bff,extractplanes=y,separatefields,scale={FSCAN_W}:{FSCAN_H}:flags=area",
                           "-pix_fmt", "gray", "-f", "rawvideo", "-"],
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NOCONSOLE)
-    means, gs, jumps, flats = [], [], [], []
+    means, gs, jumps, flats, cells = [], [], [], [], []
     prev, done, total = None, 0, max(1, nframes * 2)
     try:
         while True:
@@ -2206,6 +2242,7 @@ def flick_scan(ffmpeg, path, nframes, progress=None, stop=None):
             med = np.median(a, axis=1, keepdims=True)
             flats.extend(((np.abs(a - med) < 0.12 * np.maximum(med - 16.0, 0.0) + 3.0).mean(1)).tolist())
             means.extend(a.mean(1).tolist())
+            cells.append((a.reshape(-1, FSCAN_H // 2, 2, FSCAN_W // 2, 2).mean((2, 4)) + 0.5).astype(np.uint8))
             x, y = b[:-1], b[1:]
             ok = (x > 40) & (y > 28)
             lr = np.where(ok, np.log(np.maximum(y - 16.0, 1.0) / np.maximum(x - 16.0, 1.0)), np.nan)
@@ -2232,7 +2269,10 @@ def flick_scan(ffmpeg, path, nframes, progress=None, stop=None):
         p.wait()
     if not means:
         raise RuntimeError("動画を読めませんでした")
-    return {"mean": np.array(means, np.float32), "g": np.array(gs, np.float32),
+    cells = np.concatenate(cells)
+    m = len(cells) // 2 * 2
+    cells[:m] = cells[:m].reshape(-1, 2, *cells.shape[1:])[:, ::-1].reshape(cells[:m].shape)
+    return {"cells": cells, "mean": np.array(means, np.float32), "g": np.array(gs, np.float32),
             "jump": np.array(jumps, bool), "flat": np.array(flats, np.float32)}
 
 
@@ -2257,6 +2297,67 @@ def flick_candidates(scan):
             continue
         f = float(flat[grp[0]:grp[-1] + 1].mean())
         out.append((grp[0] // 2, grp[-1] // 2, len(grp), size, f >= FSCAN_FLAT))
+    return out
+
+
+def _fscan_fit(x, y):
+    """フィールドごとに y ≒ a·x + b（動いた区画に引っぱられない合わせ方）。戻り値：(a, b, 合った割合)"""
+    w = np.ones_like(x)
+    for _ in range(4):
+        t = w.sum(1, keepdims=True) + 1e-6
+        mx, my = (w * x).sum(1, keepdims=True) / t, (w * y).sum(1, keepdims=True) / t
+        vx, cv = (w * (x - mx) ** 2).sum(1, keepdims=True) / t, (w * (x - mx) * (y - my)).sum(1, keepdims=True) / t
+        a = np.where(vx > 25.0, cv / np.maximum(vx, 1e-6), 1.0)
+        b = my - a * mx
+        d = np.abs(y - a * x - b)
+        sc = np.minimum(1.4826 * np.median(d, axis=1, keepdims=True) + 0.5, 2.0)
+        w = 1.0 / (1.0 + (d / (2.5 * sc)) ** 2) ** 2
+    return a[:, 0], b[:, 0], (d < 4.0).mean(1)
+
+
+def _fscan_drift(y):
+    """粗い絵[フィールド × 区画] → (同じ場面の前後の絵より、全体が何 % 明るいか, 合った割合, 場面が変わってからのフィールド数)"""
+    n = len(y)
+    cut = np.zeros(n, bool)
+    if n > 2:                            # 同じ側のフィールドどうしで、全体の足し算でも掛け算でも説明できない変わり方 ＝ 絵が変わった
+        p, q = y[:-2], y[2:]
+        d = q - p
+        r1 = (np.abs(d - np.median(d, axis=1, keepdims=True)) > 6.0).mean(1)
+        k = np.median((q - 16.0) / np.maximum(p - 16.0, 4.0), axis=1, keepdims=True)
+        r2 = (np.abs(q - 16.0 - k * (p - 16.0)) > 6.0).mean(1)
+        cut[2:] = np.minimum(r1, r2) > 0.4
+    edges = [0] + [i for i in range(2, n) if cut[i] and not cut[i - 1]] + [n]
+    dv, fit, age = np.zeros(n), np.zeros(n), np.full(n, 9999)
+    for j, (s0, s1) in enumerate(zip(edges[:-1], edges[1:])):
+        if j:
+            age[s0:s1] = np.arange(s1 - s0)
+        if s1 - s0 < 8:
+            continue
+        ref = np.stack([np.median(y[max(s0, i - FSCAN_KW):min(s1, i + FSCAN_KW + 1)], axis=0) for i in range(s0, s1)])
+        a, b, fit[s0:s1] = _fscan_fit(ref, y[s0:s1])
+        mu = np.median(ref, axis=1)
+        dv[s0:s1] = (a * mu + b - mu) / np.maximum(mu - 16.0, 20.0) * 100.0
+    return dv, fit, age
+
+
+def flick_kinds(scan, cands):
+    """候補ごとの見立て（v1.60.0。目安）：[(種類, いちばん大きいずれ %, ずれたフィールドの数)]。
+    flick ＝ 同じ場面の中で、絵はそのまま明るさだけがずれた・head ＝ 場面が変わった直後だけ・
+    other ＝ どちらでもない（場面の切りかわり・動き・光の演出らしい）"""
+    cells, out = scan["cells"], []
+    y = cells.reshape(len(cells), -1)
+    for c in cands:
+        lo, hi = max(0, 2 * c[0] - 60), min(len(y), 2 * c[1] + 62)
+        dv, fit, age = _fscan_drift(y[lo:hi].astype(np.float32))
+        k = np.zeros(hi - lo, bool)
+        k[max(0, 2 * c[0] - 4 - lo):2 * c[1] + 8 - lo] = True
+        k &= (np.abs(dv) >= 3.0) & (fit >= 0.8)
+        kind, size, cnt = "other", 0.0, 0
+        for name, sel in (("flick", k & (age > FSCAN_KHEAD)), ("head", k)):
+            if sel.sum() >= 2 and np.abs(dv[sel]).max() >= 4.0:
+                kind, size, cnt = name, float(np.abs(dv[sel]).max()), int(sel.sum())
+                break
+        out.append((kind, size, cnt))
     return out
 
 
@@ -2299,10 +2400,13 @@ def flick_sample(ffmpeg, path, ranges, nframes, w, h, fps, scan, cands, progress
     meta = {"format": 1, "app": APP_VERSION, "frames": int(nframes), "size": [w, h], "fps": fps,
             "block": [SAMPLE_BH, SAMPLE_BW], "ranges": [],
             "candidates": [[int(a), int(b), int(n), round(float(z), 4), bool(f)] for a, b, n, z, f in cands],
+            "kinds": [[k, round(z, 1), n] for k, z, n in flick_kinds(scan, cands)],
             "heads": [[r["frame"], r["count"], r["amount"], bool(r.get("on", True))] for r in head["runs"]] if head else None,
             "heads_used": bool(head and head.get("use"))}
     data = {"mean": np.round(scan["mean"] * 16).astype(np.uint16), "g": scan["g"].astype(np.float16),
             "jump": scan["jump"], "flat": np.round(scan["flat"] * 255).astype(np.uint8)}
+    for i, c in enumerate(cands):        # 候補すべての、粗い絵（12 × 16 区画。前後 1 秒も）：ならさなかった候補も調べられるように（v1.60.0）
+        data[f"k{i}"] = scan["cells"][max(0, 2 * c[0] - 60):2 * c[1] + 62]
     try:
         for i, (s, e) in enumerate(ranges):
             if progress:
@@ -11063,7 +11167,7 @@ class FlickScanWindow:
         self.q = queue.Queue()
         self.stop = False
         self.job = False
-        self.cands, self.states, self.found = [], {}, ""
+        self.cands, self.rows, self.kinds, self.states, self.found = [], [], {}, {}, ""
         w = self.win = tk.Toplevel(app.root)
         w.title("動画全体から、明るさの揺れを探す")
         w.transient(app.root)
@@ -11082,7 +11186,7 @@ class FlickScanWindow:
         self.graph = tk.Canvas(w, width=self.GW, height=self.GH, bg="#101418", highlightthickness=0)
         self.graph.pack(padx=10)
         self.graph.bind("<Button-1>", self.on_graph)
-        ttk.Label(w, text="グラフ：動画全体の明るさ。下の印は候補の場所（黄色 ＝ まだ・緑 ＝ 直しを使う）。押すと移動します。",
+        ttk.Label(w, text="グラフ：動画全体の明るさ。下の印は候補の場所（黄色 ＝ まだ・緑 ＝ 直しを使う・茶色 ＝ 切りかわりなど）。押すと移動します。",
                   foreground=ui_color("muted")).pack(anchor="w", padx=10)
         lrow = ttk.Frame(w); lrow.pack(fill="x", **pad)
         self.tree = ttk.Treeview(lrow, columns=("fix", "at", "len", "size", "kind"), show="headings", height=8, selectmode="browse")
@@ -11095,7 +11199,7 @@ class FlickScanWindow:
         sb.pack(side="left", fill="y")
         self.tree.bind("<Double-Button-1>", lambda e: self.goto())
         self.v_all = tk.BooleanVar(value=False)
-        ttk.Checkbutton(w, text="地が 1色でない場面の候補も出す（絵の側の演出のことも多いので、見て決めてください）",
+        ttk.Checkbutton(w, text="場面の切りかわり・動き・光の演出らしい候補も出す（揺れが入っていることもあります）",
                         variable=self.v_all, command=self.fill).pack(anchor="w", padx=10)
         row = ttk.Frame(w); row.pack(fill="x", padx=10, pady=(6, 10))
         ttk.Button(row, text="その場所へ移動", command=self.goto).pack(side="left")
@@ -11172,12 +11276,13 @@ class FlickScanWindow:
         self.bar.config(value=1.0)
         scan = self.app.flick_scans[self.path]
         self.cands = flick_candidates(scan)
-        good = sum(1 for c in self.cands if c[4])
+        self.kinds = dict(zip([c[:2] for c in self.cands], flick_kinds(scan, self.cands)))
+        num = [sum(1 for k in self.kinds.values() if k[0] == x) for x in ("flick", "head", "other")]
         self.states = self.fix_states()
-        text = (f"調べ終わりました。地が 1色の場面の揺れの候補：{good} か所" if good
-                else "調べ終わりました。地が 1色の場面の揺れは、見つかりませんでした")
-        if len(self.cands) > good:
-            text += f"（ほかの場面の候補：{len(self.cands) - good} か所。下のチェックで出せます）"
+        text = (f"調べ終わりました。揺れらしい所：{num[0]} か所・場面の頭だけの所：{num[1]} か所" if num[0] or num[1]
+                else "調べ終わりました。揺れらしい所は、見つかりませんでした")
+        if num[2]:
+            text += f"（場面の切りかわり・動きらしい候補：{num[2]} か所。下のチェックで出せます）"
         self.found = text + "。"
         self.draw_graph(scan)
         self.fill()
@@ -11194,7 +11299,7 @@ class FlickScanWindow:
         if not messagebox.askokcancel(
                 APP_TITLE, f"ならした {len(ranges)} か所を、見本として 1つのファイルに書き出します。\n\n"
                            f"{os.path.basename(sample_path(self.path))}（動画と同じフォルダ）\n\n"
-                           "入るもの：明るさと色を粗い区画にした数字・直したあとの明るさ・動画全体を調べた結果\n"
+                           "入るもの：明るさと色を粗い区画にした数字・直したあとの明るさ・動画全体を調べた結果（候補の所は、粗い区画の明るさも）\n"
                            "入らないもの：動画の名前・細かい絵・音声\n\n"
                            "動画や設定は変わりません。同じ名前の見本があれば、新しいものに入れかわります。", parent=self.win):
             return
@@ -11231,7 +11336,12 @@ class FlickScanWindow:
         self.note.config(text=text, foreground=ui_color("good"))
 
     def shown(self):
-        return [c for c in self.cands if c[4] or self.v_all.get()]
+        """今、一覧に出している候補（fill で決める。直しを使う・やめるで行が入れかわらないように、次の fill まで変えない）"""
+        return self.rows
+
+    def pick_rows(self):
+        return [c for c in self.cands if self.v_all.get() or self.kinds[c[:2]][0] != "other"
+                or self.states.get(c[:2]) in ("use", "part", "todo")]          # 直しを使っている所は、いつも出す
 
     # 候補ごとの、直しの様子（v1.58.2）。一覧の「直し」の列と、グラフの印の色に使う
     FIX_TEXT = {"use": "☑ 使う", "part": "☑ 一部だけ", "todo": "☑ まだ作成前", "head": "場面の頭だけ", "": "―"}
@@ -11277,14 +11387,18 @@ class FlickScanWindow:
 
     def fill(self):
         self.tree.delete(*self.tree.get_children())
+        self.rows = []
         if self.job or not self.cands and self.path not in self.app.flick_scans:
             return
-        for k, (s, e, n, size, flat) in enumerate(self.shown()):
+        self.rows = self.pick_rows()
+        for k, (s, e, _n, _size, flat) in enumerate(self.shown()):
+            kind, size, n = self.kinds[(s, e)]
             self.tree.insert("", "end", iid=str(k), values=(
                 self.FIX_TEXT[self.states[(s, e)]],
                 f"{fmt_tc(s, self.fps)} 〜 {fmt_tc(e, self.fps)}", f"{(e - s + 1) / self.fps:.1f} 秒",
-                f"最大 {size * 100:.0f}%・{n} 回",
-                "地が 1色の場面（ならせる見込み）" if flat else "絵のある場面（演出かもしれません）"))
+                f"最大 {size:.0f}%" if n else "―",
+                {"flick": "揺れらしい" + ("（地が 1色）" if flat else "（絵のある場面）"), "head": "場面の頭だけ",
+                 "other": "切りかわり・動き・演出らしい"}[kind]))
         kids = self.tree.get_children()
         if kids:
             self.tree.selection_set(kids[0])
@@ -11302,11 +11416,11 @@ class FlickScanWindow:
         for x in range(W):
             if hi[x] >= lo[x]:
                 g.create_line(x, y(lo[x]), x, y(hi[x]) - 1, fill="#7fb4d8")
-        for s, e, _n, _size, flat in self.cands:
+        for s, e, _n, _size, _flat in self.cands:
             a, b = s * 2 * W / max(n, 1), e * 2 * W / max(n, 1)
             done = self.states[(s, e)] in ("use", "part")
             g.create_rectangle(a - 1, H - 10, max(b, a + 2) + 1, H - 2, width=0,
-                               fill="#4fd08a" if done else "#ffd54a" if flat else "#8a7a3a")
+                               fill="#4fd08a" if done else "#8a7a3a" if self.kinds[(s, e)][0] == "other" else "#ffd54a")
 
     def on_graph(self, event):
         if self.nframes:
