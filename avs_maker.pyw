@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.58.0"
+APP_VERSION = "1.58.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -11169,6 +11169,7 @@ class FlickScanWindow:
 
 class HeadWindow:
     """「場面の頭の明るさを直す」の窓（v1.58.0）。動画全体から探して直し、前と後を見比べてから、使うかを決める。元の動画は変えない"""
+    TOP = 20                                      # ふだん一覧に出す数（変え方の大きい順。v1.58.1）
     SLOW = 70                                     # 再生の間隔（ミリ秒。1フィールドずつ。ふつうの約 4 分の 1 の速さ）
 
     def __init__(self, app, path):
@@ -11180,6 +11181,7 @@ class HeadWindow:
         self.q = queue.Queue()
         self.stop, self.job = False, False
         self.data, self.shots, self.pos, self.want = None, [], 0, None
+        self.flicks, self.t_pick = [], 0.0
         w = self.win = tk.Toplevel(app.root)
         w.title("場面の頭の明るさを直す")
         w.transient(app.root)
@@ -11208,6 +11210,14 @@ class HeadWindow:
         self.bar.pack(**pad)
         self.note = ttk.Label(w, text="", justify="left", wraplength=W)
         self.note.pack(anchor="w", **pad)
+        # 全部を見なくて済むように、ふだんは変え方の大きい所だけを出す（v1.58.1）
+        self.v_all = tk.BooleanVar(value=False)
+        self.auto, self.loops = False, 0
+        srow = ttk.Frame(w); srow.pack(fill="x", padx=10)
+        self.b_auto = ttk.Button(srow, text="▶ 続けて見る", command=self.toggle_auto, state="disabled")
+        self.b_auto.pack(side="left")
+        self.c_all = ttk.Checkbutton(srow, text="全部の所を一覧に出す", variable=self.v_all, command=self.fill)
+        self.c_all.pack(side="left", padx=10)
         lrow = ttk.Frame(w); lrow.pack(fill="x", **pad)
         self.tree = ttk.Treeview(lrow, columns=("on", "at", "how"), show="headings", height=6 if low else 9, selectmode="browse")
         for c, t, wd in (("on", "直す", 60), ("at", "場所", 280), ("how", "切りかわった瞬間の明るさ", 320)):
@@ -11247,6 +11257,8 @@ class HeadWindow:
         self.app.head_job = True
         self.b_run.config(text="中止")
         self.b_use.config(state="disabled")
+        self.auto_off()
+        self.b_auto.config(state="disabled")
         self.shots, self.want = [], None
         self.canvas.delete("all")
         self.note.config(text="調べています…", foreground="")
@@ -11298,7 +11310,49 @@ class HeadWindow:
 
     # ---- 結果
     def in_flick(self, r):
-        return any(a < r["frame"] + r["count"] and r["frame"] <= b for a, b, _ in self.app.flick_fixes(self.path))
+        return any(a < r["frame"] + r["count"] and r["frame"] <= b for a, b in self.flicks)
+
+    def fill(self):
+        """一覧を書き直す。ふだんは、変え方の大きい TOP か所だけ（ならした範囲の中は、この直しを使わないので出さない）"""
+        self.auto_off()
+        self.tree.delete(*self.tree.get_children())
+        self.flicks = [x[:2] for x in self.app.flick_fixes(self.path)]     # 行ごとに調べ直すと、数が多いとき遅い
+        runs = self.data["runs"]
+        ids = list(range(len(runs)))
+        if not self.v_all.get() and len(ids) > self.TOP:
+            ids = sorted((i for i in ids if not self.in_flick(runs[i])), key=lambda i: -abs(runs[i]["amount"]))[:self.TOP]
+        for i in ids:
+            self.tree.insert("", "end", iid=str(i), values=self.row(runs[i]))
+        self.b_auto.config(state="normal" if ids else "disabled")
+        if ids:
+            self.tree.selection_set(str(ids[0]))
+            self.tree.see(str(ids[0]))
+
+    # ---- 続けて見る：一覧の上から順に、2回ずつくり返して次へ進む
+    def toggle_auto(self):
+        if self.auto:
+            self.auto_off()
+        elif self.tree.get_children() and not self.job:
+            self.auto, self.loops = True, 0
+            self.b_auto.config(text="■ 止める")
+            sel, ids = self.tree.selection(), self.tree.get_children()
+            if not sel or sel[0] == ids[-1]:
+                self.tree.selection_set(ids[0])
+                self.tree.see(ids[0])
+
+    def auto_off(self):
+        self.auto = False
+        self.b_auto.config(text="▶ 続けて見る")
+
+    def auto_next(self):
+        sel, ids = self.tree.selection(), self.tree.get_children()
+        k = ids.index(sel[0]) + 1 if sel else 0
+        if k >= len(ids):
+            self.auto_off()
+            return
+        self.loops = 0
+        self.tree.selection_set(ids[k])
+        self.tree.see(ids[k])
 
     def row(self, r):
         am = r["amount"]
@@ -11306,19 +11360,18 @@ class HeadWindow:
                 f"{abs(am):.0f} {'明るすぎ' if am > 0 else '暗すぎ'}" + ("（ならした範囲の中：そちらを使います）" if self.in_flick(r) else ""))
 
     def show_result(self):
-        self.tree.delete(*self.tree.get_children())
         d = self.data
         if not d:
+            self.auto_off()
+            self.b_auto.config(state="disabled")
+            self.tree.delete(*self.tree.get_children())
             self.bar.config(value=0)
             self.note.config(text="まだ調べていません。「調べて直す」を押すと、動画を最初から最後まで読みます（45 分の動画で数分。ディスクの速さによります）。", foreground="")
             self.b_use.config(state="disabled", text="この直しを使う")
             return
         self.bar.config(value=1.0)
-        for i, r in enumerate(d["runs"]):
-            self.tree.insert("", "end", iid=str(i), values=self.row(r))
         self.update_note()
-        if d["runs"]:
-            self.tree.selection_set("0")
+        self.fill()
 
     def update_note(self):
         d = self.data
@@ -11329,7 +11382,9 @@ class HeadWindow:
             return
         self.note.config(text=f"{n} か所を直しました（そのうち ☑ は {on} か所）。"
                               + ("今、使っています（エンコードのとき、☑ の所だけ差しかわります）。" if d.get("use") else
-                                 "いくつか選んで見比べて、おかしい所は ☑ を外してください。よければ「この直しを使う」を押します。"),
+                                 "おかしい所は ☑ を外して、よければ「この直しを使う」を押します。")
+                              + (f"\n全部を見る必要はありません。一覧には、変え方の大きい {self.TOP} か所だけを出しています"
+                                 "（まちがえていたときに目立つのは、大きい所です）。" if n > self.TOP else ""),
                          foreground=ui_color("good") if d.get("use") else "")
         self.b_use.config(state="normal", text="使うのをやめる" if d.get("use") else "この直しを使う")
 
@@ -11357,7 +11412,8 @@ class HeadWindow:
             return
         for i, r in enumerate(self.data["runs"]):
             r["on"] = on
-            self.tree.item(str(i), values=self.row(r))
+            if self.tree.exists(str(i)):
+                self.tree.item(str(i), values=self.row(r))
         self.save()
 
     def use(self):
@@ -11382,6 +11438,7 @@ class HeadWindow:
             return
         r = dict(self.data["runs"][int(sel[0])])
         self.want = r["frame"]
+        self.shots, self.loops, self.t_pick = [], 0, time.time()
         threading.Thread(target=self.load_shots, args=(r,), daemon=True).start()
 
     def load_shots(self, r):
@@ -11414,6 +11471,12 @@ class HeadWindow:
             self.canvas.delete("all")
             self.canvas.create_image(0, 0, image=self.photo, anchor="nw")
             self.canvas.create_line(self.pw, 0, self.pw, self.ph, fill="#ffffff")
+            if self.pos == 0:
+                self.loops += 1
+                if self.auto and self.loops >= 2:
+                    self.auto_next()
+        elif self.auto and not self.job and time.time() - self.t_pick > 15:
+            self.auto_next()                     # 絵を読めない所は、とばす
         try:
             self.win.after(self.SLOW, self.play)
         except tk.TclError:
