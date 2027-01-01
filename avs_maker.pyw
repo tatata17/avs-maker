@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.63.2"
+APP_VERSION = "1.63.3"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1438,12 +1438,13 @@ FLICK_L_NEAR, FLICK_L_REFS, FLICK_L_NEED = 30, 12, 6      # 手本：同じ場�
 FLICK_L_SIGMA, FLICK_L_ROWS = 14.0, 25      # 広い範囲の明るさは残して、段の前後 25 行の急な変わり目だけを戻す
 FLICK_M_EDGE = 0.025             # 動く絵：1フィールドの中で、区画 3つ（12 行）の間にこれより大きく変わったら、そこは 1行ずつ測り直す
 FLICK_P_BLACK = 32.0             # 行ごとの明るさの違いを出すとき、これより暗い所（黒い地 など）は見ない（v1.63.1）
+FLICK_P_LIFT = 30.0                # 合わせた式で、真っ黒がこれより大きく浮く状態が続く所は、合わせ方のまちがいと見て使わない（v1.63.3）
 FLICK_P_BANDS = 8                # 1フィールドの途中で明るさが変わっているとき、上下に分ける帯の高さ（区画の行数）
 
 
 # 直し方の計算の版。ならした動画の中のコメントに書いておき、「まとめてやり直す」で、作り直しが要るかを見分ける（v1.62.0）。
 # 計算を変えて仕上がりが変わったら、その直し方のほうだけ、アプリの版に上げる（上げ忘れると、やり直しの対象にならない）
-FLICK_ALGO = {"flat": "1.52.0", "picture": "1.63.2"}
+FLICK_ALGO = {"flat": "1.52.0", "picture": "1.63.3"}
 FLICK_TAG = "flickfix"
 
 
@@ -1737,6 +1738,17 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
     return A, B, refw, Q, edges, G, Wt
 
 
+def flick_doubt(A, B, Q, edges):
+    """合わせ方のまちがいを外す（v1.63.3）。画面のほとんどが 1色の場面では、その色の中のわずかな濃淡だけで式が決まり、
+    暗い所を真っ黒にすることがある。一瞬の光でも黒は浮くが、数フィールドで終わる。場面の中で長く続くものだけを、まちがいと見る"""
+    odd = np.median(A * 16.0 + B, axis=1) - 16.0 > FLICK_P_LIFT
+    for s0, s1 in zip(edges[:-1], edges[1:]):
+        idx = np.nonzero(odd[s0:s1])[0] + s0
+        for run in np.split(idx, np.nonzero(np.diff(idx) > 4)[0] + 1):       # 4 フィールドまでのとぎれは、続きと見る
+            if len(run) >= 8:
+                A[run], B[run], Q[run] = 1.0, 0.0, 0.0
+
+
 def flick_near(A, B, Q, edges):
     """揺れたフィールドの近く（同じ場面の中）で、小さなずれも戻す強さ（0〜1）と、行ごとの違いも戻すかを、フィールドごとに出す（v1.56.1）。
     3% を境に「直す・直さない」が入れかわって段差が残るのを防ぐ。揺れから離れた所は 0（今までどおり触らない）"""
@@ -1812,6 +1824,54 @@ def _flick_tone(c, ref):
     vs = np.concatenate([[g[0]] * g[2] for g in groups])
     m = ref > FLICK_P_BLACK
     return ped, np.array(xs), vs, float((np.abs(y - np.interp(ref, xs, vs))[m] < 8.0).mean())
+
+
+def flick_plain(yg, ug, vg, Q, edges):
+    """絵は動くが、画面の半分近くより多くが、同じ色で塗られた明るい面（空・壁 など）の場面の、明るさの揺れの戻し方（v1.63.3）。
+    その面の明るさはいつも同じはずなので、物差しにする。だんだん明るく・暗くなるだけの所（行って戻らない）は、演出かもしれないので触らない。
+    戻り値：{フィールド: 行ごとの明るさの比（対数）}"""
+    n, nr, nc = yg.shape
+    out = {}
+    ri = np.minimum(((np.arange(nr) + 0.5) * ug.shape[1] / nr).astype(int), ug.shape[1] - 1)
+    ci = np.minimum(((np.arange(nc) + 0.5) * ug.shape[2] / nc).astype(int), ug.shape[2] - 1)
+    for s0, s1 in zip(edges[:-1], edges[1:]):
+        m = s1 - s0
+        if m < 16 or float((Q[s0:s1] < 0.8).mean()) < 0.5:          # 今までの直し方で合っている場面は、そのまま
+            continue
+        y, u, v = yg[s0:s1], ug[s0:s1][:, ri][:, :, ci], vg[s0:s1][:, ri][:, :, ci]
+        even = np.zeros(y.shape, bool)
+        even[:, :, 1:-1] = (np.abs(y[:, :, 1:-1] - y[:, :, :-2]) < 3.0) & (np.abs(y[:, :, 1:-1] - y[:, :, 2:]) < 3.0)
+        even &= (y > 120.0) & (y < 235.0)
+        if float(even.mean()) < 0.4:
+            continue
+        even &= (np.abs(u - np.median(u[even])) < 4.0) & (np.abs(v - np.median(v[even])) < 4.0)
+        if float(even.mean((1, 2)).min()) < 0.4:
+            continue
+        L = np.full((m, nr), np.nan)
+        one = np.zeros(m)
+        for i in range(m):
+            for k in range(nr):
+                a = y[i, max(0, k - 2):k + 3][even[i, max(0, k - 2):k + 3]]
+                if len(a) >= 30:
+                    L[i, k] = np.median(a)
+            d = (y[i] - L[i][:, None])[even[i]]
+            one[i] = float((np.abs(d) < 5.0).mean())                # 塗りが 1色だけか
+        good = np.isfinite(L)
+        rows = np.nonzero(good.mean(0) > 0.5)[0]
+        if float(one.min()) < 0.8 or len(rows) < nr // 2:
+            continue
+        T = np.array([np.median(L[good[:, k], k]) for k in rows])
+        D = np.full((m, nr), np.nan)
+        D[:, rows] = np.log((L[:, rows] - FLICK_M_PIVOT) / (T - FLICK_M_PIVOT))
+        mid = np.array([np.median(x[np.isfinite(x)]) if np.isfinite(x).any() else 0.0 for x in D])
+        line = np.linspace(float(np.median(mid[:3])), float(np.median(mid[-3:])), m)
+        if not 0.03 < float(np.abs(mid - line).max()) or float(np.abs(mid).max()) > 0.25 or abs(line[0] - line[-1]) > 0.06:
+            continue
+        for i in range(m):
+            k = np.nonzero(np.isfinite(D[i]))[0]
+            x = np.interp(np.arange(nr), k, D[i, k]) if len(k) >= nr // 3 else np.full(nr, mid[i])
+            out[s0 + i] = _flick_blur(_flick_median(x[None].astype(np.float32), 5, 1), 1.5, 1)[0]
+    return out
 
 
 def flick_settle(yg, Q, edges, stop=None):
@@ -2325,6 +2385,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
         A, B, refw, Q, edges, G, Wt = flick_curves(
             np.array(yg), np.array(ug), np.array(vg), pw,
             progress=(lambda f: progress(0.25 + 0.3 * f, "揺れを調べています…")) if progress else None, stop=stop)
+        flick_doubt(A, B, Q, edges)
         near, hit = flick_near(A, B, Q, edges)
         flick_soften(A, B, refw, pw, Wt, near, hit, flick_trust(Q, edges))
         mov, use = flick_motion(np.array(yg), Q, edges, stop=stop,
@@ -2335,6 +2396,10 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
         ri = np.arange(fh)[:, None]
         settle = flick_settle(np.array(yg), Q, edges, stop)
         sharp = flick_edges(np.array(yr), mov, use, edges, rg, stop) if (use > 0.01).any() else {}
+        plain = flick_plain(np.array(yg), np.array(ug), np.array(vg), np.maximum(Q, use * 1.0), edges)
+        for j, v in plain.items():
+            mov[j], use[j] = v, 1.0
+            sharp.pop(j, None)
         del yg, ug, vg, yr
         base = 0.65
     else:
@@ -2441,7 +2506,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
         f0, f1 = 2 * (s - a0), 2 * (e - a0) + 2
         ends = [abs(after[j] - before[j]) / max(before[j] - 16.0, 8.0) for j in (0, 1, len(before) - 2, len(before) - 1)]
         return {"mode": "picture", "before": before, "after": after, "gain_min": gmin, "gain_max": gmax,
-                "edge": float(max(ends)), "calm": int(f1 - f0 - touched), "touched": touched, "lines": lines.lines,
+                "edge": float(max(ends)), "calm": int(f1 - f0 - touched), "touched": touched, "lines": lines.lines, "settled": sum(1 for j in settle if f0 <= j < f1),
                 "unfit": sum(1 for j in range(f0, f1) if Q[j] < 0.6 and use[j] < 0.5 and j not in settle), "scenes": int(sum(1 for x in edges[1:-1] if f0 < x < f1)) + 1,
                 "shots": shots, "frames": e - s + 1}
     gi = g[2 * (s - a0):2 * (e - a0) + 2]
@@ -12725,6 +12790,7 @@ class FlickWindow:
             text += (f"直したフィールド {res['touched']:,} ／ {2 * res['frames']:,}（場面 {res['scenes']} つ）。"
                      + (f"合わせられずに、そのままにしたフィールド {res['unfit']:,}（字が消えている間・動きの大きい所 など）。" if res["unfit"] else "")
                      + (f"薄い横の線を消したフィールド {res['lines']:,}。" if res.get("lines") else "")
+                     + (f"場面の頭の沈みを戻したフィールド {res['settled']:,}（だんだん明るくなる演出なら、使わないでください）。" if res.get("settled") else "")
                      + "\n")
         text += self.GUIDE
         warn = []
