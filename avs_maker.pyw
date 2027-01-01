@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.63.1"
+APP_VERSION = "1.63.2"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1443,7 +1443,7 @@ FLICK_P_BANDS = 8                # 1フィールドの途中で明るさが変�
 
 # 直し方の計算の版。ならした動画の中のコメントに書いておき、「まとめてやり直す」で、作り直しが要るかを見分ける（v1.62.0）。
 # 計算を変えて仕上がりが変わったら、その直し方のほうだけ、アプリの版に上げる（上げ忘れると、やり直しの対象にならない）
-FLICK_ALGO = {"flat": "1.52.0", "picture": "1.63.1"}
+FLICK_ALGO = {"flat": "1.52.0", "picture": "1.63.2"}
 FLICK_TAG = "flickfix"
 
 
@@ -1783,6 +1783,82 @@ def flick_soften(A, B, refw, pw, Wt, near, hit, trust):
             Wt[j] = None if Wt[j] is None else 1.0 + (np.asarray(Wt[j]) - 1.0) * t
         else:
             A[j], B[j], refw[j] = 1.0 + (A[j] - 1.0) * t, B[j] * t, pw[j] + (refw[j] - pw[j]) * t
+
+
+def _flick_tone(c, ref):
+    """落ちついた絵（ref）の明るさごとに、このフィールドでは明るさがいくつになっているかを出す。
+    戻り値：(行ごとの黒のずれ, 明るさの目もり, そのときの明るさ, 黒くない所の合った割合)。手がかりが足りなければ None"""
+    nr = len(ref)
+    black = ref < 24.0
+    ped = np.zeros(nr)
+    ok = black.sum(1) >= 12
+    if int(ok.sum()) >= nr * 2 // 3:         # 画面の途中で黒が浮いている分（上下で違う）は、先に引く
+        v = np.interp(np.arange(nr), np.nonzero(ok)[0], [np.median(c[r][black[r]]) for r in np.nonzero(ok)[0]])
+        v = np.convolve(np.pad(v, 1, mode="edge"), np.ones(3) / 3.0, mode="valid")
+        ped = v - np.median(v)
+    y = c - ped[:, None]
+    xs, groups = [], []
+    for a in range(16, 241, 8):
+        m = np.abs(ref - a) < 6.0
+        if int(m.sum()) >= 12:
+            xs.append(float(np.median(ref[m])))
+            groups.append([float(np.median(y[m])), float(m.sum()) ** 0.5, 1])
+            while len(groups) > 1 and groups[-2][0] > groups[-1][0]:      # 明るい所ほど明るい、の順は守る
+                p, q = groups.pop(), groups.pop()
+                w = p[1] + q[1]
+                groups.append([(p[0] * p[1] + q[0] * q[1]) / w, w, p[2] + q[2]])
+    if len(xs) < 6:
+        return None
+    vs = np.concatenate([[g[0]] * g[2] for g in groups])
+    m = ref > FLICK_P_BLACK
+    return ped, np.array(xs), vs, float((np.abs(y - np.interp(ref, xs, vs))[m] < 8.0).mean())
+
+
+def flick_settle(yg, Q, edges, stop=None):
+    """場面が変わった直後に、暗い色ほど大きく沈み、約 1 秒かけて落ちつく所の戻し方（v1.63.2）。
+    長く明るい画面のすぐあとに起きる。「何倍・いくつずれた」では合わないので、落ちついたあとの絵と比べて、明るさの段ごとに戻す。
+    使うのは、絵が止まっていて、今までの合わせ方では合わない所だけ。戻り値：{フィールド: (行ごとの黒のずれ, 読みかえ表[-40〜299], 混ぜる割合)}"""
+    out = {}
+    for s0, s1 in zip(edges[:-1], edges[1:]):
+        if s0 <= 0 or s1 - s0 < 64:
+            continue
+        for at in range(s0 + 40, min(s0 + 106, s1 - 23)):        # 手本：明るさが落ちついていて、絵もまだ動き出していない、はじめの所
+            m = yg[at] > FLICK_P_BLACK
+            if int(m.sum()) >= 200 and float(np.median(np.abs(yg[at + 16] - yg[at])[m])) < 1.2 and float((np.abs(yg[at + 16] - yg[at])[m] < 8.0).mean()) > 0.9:
+                break
+        else:
+            continue
+        ref = np.median(yg[at:at + 24], axis=0)
+        m = ref > FLICK_P_BLACK
+        if int(m.sum()) < 200:
+            continue
+        ratio = np.array([np.median((yg[i][m] - 16.0) / (ref[m] - 16.0)) for i in range(s0, s0 + 10)])
+        if not 0.3 < float(ratio.min()) < 0.85 or int((Q[s0:at] < 0.85).sum()) < 10:
+            continue
+        tones, quiet = [], 0
+        for i in range(s0, at + 16):
+            if stop and stop():
+                raise InterruptedError
+            t = _flick_tone(yg[i], ref)
+            if t is None or t[3] < (0.5 if i < s0 + 5 else 0.75):       # 絵が動いている
+                tones = None
+                break
+            tones.append(t)
+            quiet = quiet + 1 if float(np.abs(t[2] - t[1]).max()) < 3.0 else 0
+            if quiet >= 5:
+                break
+        if not tones:
+            continue
+        lv = np.arange(-40.0, 300.0)
+        for k, (ped, xs, vs, _q) in enumerate(tones):
+            v = vs + np.arange(len(vs)) * 1e-3
+            x = np.interp(lv, v, xs)
+            up = min(max((xs[-1] - xs[-4]) / max(v[-1] - v[-4], 1.0), 1.0), 2.0)
+            x = np.where(lv > v[-1], xs[-1] + (lv - v[-1]) * up, x)
+            low = xs[0] + 0.5 * (lv - v[0])
+            x = np.where(lv <= v[0], low, np.minimum(x, np.maximum(low, xs[0] + 4.0 * (lv - v[0] - 2.0))))      # つぶれた暗い色を、ざらつくほど持ち上げない
+            out[s0 + k] = (ped, np.clip(x, 0.0, 255.0), min(1.0, (len(tones) - k) / 10.0))
+    return out
 
 
 def _flick_mode(r, part=0.35):
@@ -2257,6 +2333,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
         rr = (np.arange(fh) - by0 + 0.5) / (4.0 * FLICK_P_BANDS) - 0.5       # フィールドの行 → 帯の位置
         rg = (np.arange(fh) - by0 + 0.5) / 4.0 - 0.5                           # フィールドの行 → 区画の行
         ri = np.arange(fh)[:, None]
+        settle = flick_settle(np.array(yg), Q, edges, stop)
         sharp = flick_edges(np.array(yr), mov, use, edges, rg, stop) if (use > 0.01).any() else {}
         del yg, ug, vg, yr
         base = 0.65
@@ -2320,6 +2397,12 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
                         old = np.arange(256, dtype=np.float32)[None, :] if lut is None else lut.astype(np.float32)
                         lut = (_flick_mlut(v) * t + old * (1.0 - t) + 0.5).astype(np.uint8)
                         aa = np.exp(v) * t + aa * (1.0 - t)
+                    if j in settle:      # 場面の頭で沈んで、落ちつくまで：明るさの段ごとに戻す
+                        ped, tone, t = settle[j]
+                        lv = np.arange(256, dtype=np.float32)[None, :]
+                        new = np.interp(lv - np.interp(rg, np.arange(nr), ped)[:, None], np.arange(-40.0, 300.0), tone)
+                        lut = (new * t + (lv if lut is None else lut) * (1.0 - t) + 0.5).clip(0, 255).astype(np.uint8)
+                        aa = (100.0 - 16.0) / np.maximum(lut[:, 100].astype(np.float32) - 16.0, 1.0)
                     if lut is not None:
                         y[k::2] = lut[ri, y[k::2]]
                         touched += 1
@@ -2359,7 +2442,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
         ends = [abs(after[j] - before[j]) / max(before[j] - 16.0, 8.0) for j in (0, 1, len(before) - 2, len(before) - 1)]
         return {"mode": "picture", "before": before, "after": after, "gain_min": gmin, "gain_max": gmax,
                 "edge": float(max(ends)), "calm": int(f1 - f0 - touched), "touched": touched, "lines": lines.lines,
-                "unfit": int(((Q[f0:f1] < 0.6) & (use[f0:f1] < 0.5)).sum()), "scenes": int(sum(1 for x in edges[1:-1] if f0 < x < f1)) + 1,
+                "unfit": sum(1 for j in range(f0, f1) if Q[j] < 0.6 and use[j] < 0.5 and j not in settle), "scenes": int(sum(1 for x in edges[1:-1] if f0 < x < f1)) + 1,
                 "shots": shots, "frames": e - s + 1}
     gi = g[2 * (s - a0):2 * (e - a0) + 2]
     return {"mode": "flat", "before": before, "after": after, "gain_min": float(gi.min()), "gain_max": float(gi.max()),
