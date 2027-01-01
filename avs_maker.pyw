@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.63.3"
+APP_VERSION = "1.63.4"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1439,12 +1439,13 @@ FLICK_L_SIGMA, FLICK_L_ROWS = 14.0, 25      # 広い範囲の明るさは残し�
 FLICK_M_EDGE = 0.025             # 動く絵：1フィールドの中で、区画 3つ（12 行）の間にこれより大きく変わったら、そこは 1行ずつ測り直す
 FLICK_P_BLACK = 32.0             # 行ごとの明るさの違いを出すとき、これより暗い所（黒い地 など）は見ない（v1.63.1）
 FLICK_P_LIFT = 30.0                # 合わせた式で、真っ黒がこれより大きく浮く状態が続く所は、合わせ方のまちがいと見て使わない（v1.63.3）
+FLICK_P_PLAIN = 0.75              # 区画のこの割合以上が同じ明るさ（まん中の値 ±10）なら、「ほとんど 1色の絵」として合わせる（v1.63.4）
 FLICK_P_BANDS = 8                # 1フィールドの途中で明るさが変わっているとき、上下に分ける帯の高さ（区画の行数）
 
 
 # 直し方の計算の版。ならした動画の中のコメントに書いておき、「まとめてやり直す」で、作り直しが要るかを見分ける（v1.62.0）。
 # 計算を変えて仕上がりが変わったら、その直し方のほうだけ、アプリの版に上げる（上げ忘れると、やり直しの対象にならない）
-FLICK_ALGO = {"flat": "1.52.0", "picture": "1.63.3"}
+FLICK_ALGO = {"flat": "1.52.0", "picture": "1.63.4"}
 FLICK_TAG = "flickfix"
 
 
@@ -1582,6 +1583,41 @@ def _flick_fit(x, y):
     return float(a), float(b), float((np.abs(r) < 4.0).mean())
 
 
+def _flick_weak(x, y, slope=None, force=False):
+    """ほとんど 1色の絵（区画の FLICK_P_PLAIN 以上が、まん中の明るさ ±10 に入る）の合わせ方（v1.63.4）。戻り値：(a, b, 合った割合)。幅のある絵では None（今までの合わせ方を使う）。
+    1色の絵では、その色の中のわずかなむら（左右の陰り など）だけで傾きが決まり、髪などの暗い所を 10〜20 も動かしたり、
+    絵の無い黒い行を灰色にしたりしていた。こういう絵では、主な明るさ（まん中の値の近く）は必ず合わせ、傾きは
+    ・slope（画面全体の傾き）があれば、それ（force ＝ 画面全体が 1色の絵だったとき。帯の中に幅があっても、帯だけでは傾きを決めない）
+    ・無ければ、暗い所はほとんど変わらないものとして決める（軸 FLICK_M_PIVOT）。ただし、主な明るさか暗い所がはっきり動いたフィールドで、
+      暗い所の集まり（主な明るさより 60 以上暗く、真っ黒ではない区画）がそろって動いていれば、その 2点を通る式に寄せる"""
+    m = y < 245.0
+    x, y = x[m], y[m]
+    if len(x) < 50:
+        return None
+    mid = float(np.median(x))
+    hi = np.abs(x - mid) <= 10.0
+    if int(hi.sum()) < 50 or mid < FLICK_M_PIVOT + 40.0 or not force and float(hi.mean()) < FLICK_P_PLAIN:
+        return None
+    xh, yh = float(np.median(x[hi])), float(np.median(y[hi]))
+    if slope is not None:
+        a, b = slope, yh - slope * xh
+    else:
+        a = (yh - FLICK_M_PIVOT) / (xh - FLICK_M_PIVOT)
+        b = FLICK_M_PIVOT * (1.0 - a)
+    d = (x > FLICK_P_BLACK) & (x < mid - 60.0)
+    if slope is None and int(d.sum()) >= 40:
+        lo = d & (x <= float(np.percentile(x[d], 25)) + 10.0)
+        r = (y - x)[lo]
+        if len(r) >= 20 and float((np.abs(r - np.median(r)) <= 4.0).mean()) >= 0.6:
+            xl, yl = float(np.median(x[lo])), float(np.median(y[lo]))
+            # 暗い所も動かすのは、主な明るさが 2〜4% より大きく動いたか、暗い集まりが 6〜12 より大きく動いたフィールドだけ
+            t = max((abs(yh - xh) / (xh - 16.0) - 0.02) / 0.02, (abs(yl - (a * xl + b)) - 6.0) / 6.0)
+            t = min(max(t, 0.0), 1.0)
+            a2 = (yh - yl) / (xh - xl)
+            a, b = a + (a2 - a) * t, b + (yl - a2 * xl - b) * t
+    return float(a), float(b), float((np.abs(y - (a * x + b)) < 4.0).mean())
+
+
 def _flick_rows(pred, y):
     """合わせた絵（pred）と実際の絵（y）の、行ごとの明るさの比（黒 16 を軸に）。1フィールドの途中で明るさが変わった分を拾う。
     黒い所は、比が出せない（0 ÷ 0 に近い）ので手がかりにしない。前は、半分より多くが真っ黒な行（黒い地に字と絵 など）を
@@ -1652,7 +1688,8 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
     yg ＝ 区画ごとの明るさ[フィールド × 行 × 列]、ug・vg ＝ 区画ごとの色、pw ＝ フィールドごとの白い所の明るさ。
     同じ場面の前後から「ふだんの絵」を作り、各フィールドがそれの何倍・どれだけずれているか（a, b）を、上下の帯ごとに出す。
     場面の切りかわりは、色の変わり方で見つける（明るさの揺れでは、色は変わらないので）。
-    戻り値：(A[フィールド × 帯], B[同じ], ふだんの白の明るさ[フィールド], 合った割合[フィールド], 場面の境目の一覧, 残った行ごとの倍率[フィールド × 行], 明るい所の行ごとの明るさの比)"""
+    戻り値：(A[フィールド × 帯], B[同じ], ふだんの白の明るさ[フィールド], 合った割合[フィールド], 場面の境目の一覧, 残った行ごとの倍率[フィールド × 行], 明るい所の行ごとの明るさの比,
+    今までの合わせ方での真っ黒の浮き[フィールド], ほとんど 1色の絵として合わせたか[フィールド])"""
     n, nr, nc = yg.shape
     c3 = yg.astype(np.float64)
     c = c3.reshape(n, -1)
@@ -1681,6 +1718,8 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
     A, B, Q = np.ones((n, nb)), np.zeros((n, nb)), np.zeros(n)
     G = np.ones((n, nr))                 # 合わせたあとに残る、行ごとの違い（v1.56.1）
     Wt = [None] * n                      # 明るい所の、行ごとの明るさの比（同じ）
+    lift = np.zeros(n)                   # 今までの合わせ方で、真っ黒がどれだけ浮くことになるか（flick_doubt 用。v1.63.4）
+    one = np.zeros(n, bool)              # ほとんど 1色の絵として合わせたフィールド（v1.63.4）
     rows = (np.arange(nr) + 0.5) / hb - 0.5
 
     def corrected():
@@ -1707,6 +1746,11 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
                     w0, w1 = window(i, s0, s1)
                     ref = np.median(cc[w0:w1], axis=0)
                 a, b, q = _flick_fit(ref, c[i])
+                lift[i] = a * 16.0 + b - 16.0
+                weak = _flick_weak(ref, c[i])
+                one[i] = weak is not None
+                if weak is not None:
+                    a, b, q = weak[0], weak[1], max(q, weak[2])
                 Wt[i] = _flick_white(ref.reshape(nr, nc), c3[i])
                 if q >= 0.8 and 0.4 < a < 2.5:
                     A[i], B[i], Q[i] = a, b, q
@@ -1715,12 +1759,16 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
                 r3, qs = ref.reshape(nr, nc), []          # 1フィールドの途中で変わっている：上下の帯ごとに合わせる
                 for k in range(nb):
                     lo, hi = k * hb, (nr if k == nb - 1 else (k + 1) * hb)
-                    ak, bk, qk = _flick_fit(r3[lo:hi].ravel(), c3[i, lo:hi].ravel())
+                    ak, bk, qk = (_flick_weak(r3[lo:hi].ravel(), c3[i, lo:hi].ravel(), a if 0.4 < a < 2.5 else None, weak is not None)
+                                  or _flick_fit(r3[lo:hi].ravel(), c3[i, lo:hi].ravel()))
                     if not 0.4 < ak < 2.5:
                         ak, bk, qk = 1.0, 0.0, 0.0
+                    if qk < FLICK_P_LOW and 0.4 < a < 2.5 and q >= FLICK_P_LOW:      # この帯だけ合わない（帯の中で絵が動いた など）：画面全体の式を使う（v1.63.4）
+                        ak, bk = a, b
                     A[i, k], B[i, k] = ak, bk
                     qs.append(qk)
                 Q[i] = float(np.mean(qs))
+                lift[i] = float(np.median(A[i] * 16.0 + B[i])) - 16.0
                 if Q[i] < FLICK_P_LOW:                # 合わない（字が消えている間・動きの大きい所 など）：そのままにする
                     A[i], B[i] = 1.0, 0.0
                 elif Q[i] >= 0.8:
@@ -1735,13 +1783,13 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
         for i in range(s0, s1):
             w0, w1 = window(i, s0, s1)
             refw[i] = np.median(pw[w0:w1])
-    return A, B, refw, Q, edges, G, Wt
+    return A, B, refw, Q, edges, G, Wt, lift, one
 
 
-def flick_doubt(A, B, Q, edges):
+def flick_doubt(A, B, Q, edges, lift):
     """合わせ方のまちがいを外す（v1.63.3）。画面のほとんどが 1色の場面では、その色の中のわずかな濃淡だけで式が決まり、
     暗い所を真っ黒にすることがある。一瞬の光でも黒は浮くが、数フィールドで終わる。場面の中で長く続くものだけを、まちがいと見る"""
-    odd = np.median(A * 16.0 + B, axis=1) - 16.0 > FLICK_P_LIFT
+    odd = lift > FLICK_P_LIFT
     for s0, s1 in zip(edges[:-1], edges[1:]):
         idx = np.nonzero(odd[s0:s1])[0] + s0
         for run in np.split(idx, np.nonzero(np.diff(idx) > 4)[0] + 1):       # 4 フィールドまでのとぎれは、続きと見る
@@ -2361,6 +2409,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
         if min(nr, nc, nrc, ncc) < 8:
             raise RuntimeError("この大きさの動画には使えません")
         yg, ug, vg, pw, yr = [], [], [], [], []
+        blank = np.ones((2, fh), bool)                         # 絵の無い行（上下の黒い縁）。どのフィールドでも真っ黒な行は、変えない（v1.63.4）
         for i, buf in enumerate(_flick_frames(ffmpeg, path, a0, total, w, h, fps)):
             if stop and stop():
                 raise InterruptedError
@@ -2372,6 +2421,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
                 yc = y[k::2][by0:by0 + nr * 4, bx0:bx0 + nc * 8]
                 yg.append(yc.reshape(nr, 4, nc, 8).mean((1, 3), dtype=np.float32))
                 yr.append((y[k::2, bx0:bx0 + nc * 8].reshape(fh, nc, 8).mean(2, dtype=np.float32) + 0.5).astype(np.uint8))
+                blank[k] &= yr[-1].max(1) <= FLICK_P_BLACK
                 ug.append(u[k::2][cy0:cy0 + nrc * 7, cx0:cx0 + ncc * 8].reshape(nrc, 7, ncc, 8).mean((1, 3), dtype=np.float32))
                 vg.append(v[k::2][cy0:cy0 + nrc * 7, cx0:cx0 + ncc * 8].reshape(nrc, 7, ncc, 8).mean((1, 3), dtype=np.float32))
                 flat = yc.ravel()
@@ -2382,10 +2432,14 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
         if len(yg) < 2 * total:
             raise RuntimeError("動画を最後まで読めませんでした")
         pw = np.array(pw, np.float32)
-        A, B, refw, Q, edges, G, Wt = flick_curves(
+        A, B, refw, Q, edges, G, Wt, lift, one = flick_curves(
             np.array(yg), np.array(ug), np.array(vg), pw,
             progress=(lambda f: progress(0.25 + 0.3 * f, "揺れを調べています…")) if progress else None, stop=stop)
-        flick_doubt(A, B, Q, edges)
+        flick_doubt(A, B, Q, edges, lift)
+        for j in np.nonzero(one)[0].tolist():
+            # ほとんど 1色の絵：主な明るさが、明るい所の別あつかい（FLICK_P_KNEE より上は、白い所の明るさで戻す）に入ってしまうので、
+            # 別あつかいが合わせた式と同じ直線になるようにする（白い所の明るさは 1 きざみで、となりのフィールドと 1〜3 ずれることがあった）
+            pw[j], Wt[j] = float(np.mean(A[j])) * refw[j] + float(np.mean(B[j])), None
         near, hit = flick_near(A, B, Q, edges)
         flick_soften(A, B, refw, pw, Wt, near, hit, flick_trust(Q, edges))
         mov, use = flick_motion(np.array(yg), Q, edges, stop=stop,
@@ -2396,7 +2450,8 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
         ri = np.arange(fh)[:, None]
         settle = flick_settle(np.array(yg), Q, edges, stop)
         sharp = flick_edges(np.array(yr), mov, use, edges, rg, stop) if (use > 0.01).any() else {}
-        plain = flick_plain(np.array(yg), np.array(ug), np.array(vg), np.maximum(Q, use * 1.0), edges)
+        # ほとんど 1色の絵は、合い方がよくても「同じ色の面を物差しにする直し」の相手にする（面の明るさを行ごとに測るほうが確か。v1.63.4）
+        plain = flick_plain(np.array(yg), np.array(ug), np.array(vg), np.where(one, 0.0, np.maximum(Q, use * 1.0)), edges)
         for j, v in plain.items():
             mov[j], use[j] = v, 1.0
             sharp.pop(j, None)
@@ -2469,6 +2524,9 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
                         lut = (new * t + (lv if lut is None else lut) * (1.0 - t) + 0.5).clip(0, 255).astype(np.uint8)
                         aa = (100.0 - 16.0) / np.maximum(lut[:, 100].astype(np.float32) - 16.0, 1.0)
                     if lut is not None:
+                        if blank[k].any():
+                            lut = lut.copy()
+                            lut[blank[k]] = np.arange(256, dtype=np.uint8)
                         y[k::2] = lut[ri, y[k::2]]
                         touched += 1
                         gmin, gmax = min(gmin, float((1.0 / aa).min())), max(gmax, float((1.0 / aa).max()))
