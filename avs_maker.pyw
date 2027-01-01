@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.65.2"
+APP_VERSION = "1.66.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1440,12 +1440,14 @@ FLICK_M_EDGE = 0.025             # 動く絵：1フィールドの中で、区�
 FLICK_P_BLACK = 32.0             # 行ごとの明るさの違いを出すとき、これより暗い所（黒い地 など）は見ない（v1.63.1）
 FLICK_P_LIFT = 30.0                # 合わせた式で、真っ黒がこれより大きく浮く状態が続く所は、合わせ方のまちがいと見て使わない（v1.63.3）
 FLICK_P_PLAIN = 0.75              # 区画のこの割合以上が同じ明るさ（まん中の値 ±10）なら、「ほとんど 1色の絵」として合わせる（v1.63.4）
+FLICK_P_JUMP = 0.025              # 帯ごとの合わせ方を使うのは、画面全体の明るさが、となりのフィールドからこの割合より大きく変わった所の前後だけ（v1.66.0）
+FLICK_P_JUMP_NEAR = 2             # その前後のフィールド数
 FLICK_P_BANDS = 8                # 1フィールドの途中で明るさが変わっているとき、上下に分ける帯の高さ（区画の行数）
 
 
 # 直し方の計算の版。ならした動画の中のコメントに書いておき、「まとめてやり直す」で、作り直しが要るかを見分ける（v1.62.0）。
 # 計算を変えて仕上がりが変わったら、その直し方のほうだけ、アプリの版に上げる（上げ忘れると、やり直しの対象にならない）
-FLICK_ALGO = {"flat": "1.52.0", "picture": "1.65.0"}
+FLICK_ALGO = {"flat": "1.52.0", "picture": "1.66.0"}
 FLICK_TAG = "flickfix"
 
 
@@ -1656,6 +1658,31 @@ def _flick_white(ref, y):
     return _flick_blur(_flick_median(g, 9, 1), 2.0, 1)[0]
 
 
+def flick_jumps(c, edges):
+    """画面全体の明るさが急に変わったフィールドと、その前後（同じ場面の中）を True にして返す（v1.66.0）。
+    「帯ごとの合わせ方」を使ってよい所。1フィールドの途中で明るさが変わるのは、揺れの始まりと終わりの 1〜2 枚だけなので、
+    帯ごとの合わせ方は、そこだけで使う。前は、画面全体の式が合いにくい所（絵が重なって切りかわる終わり など）で何枚も続けて使われ、
+    明暗の幅が小さい帯が、ばらばらの式を出して、元には無いちらつきを作っていた。
+    急に変わったかは、傾きを決めなくても測れるもの ＝ 黒くない区画の、となり（1 つ前・2 つ前）のフィールドとの比のまん中の値で見る"""
+    n = len(c)
+    lv = np.log(np.maximum(c - 16.0, 8.0))
+    lit = c > FLICK_P_BLACK
+    d = np.zeros(n)
+    for lag in (1, 2):
+        for i in range(lag, n):
+            m = lit[i] & lit[i - lag]
+            if int(m.sum()) >= 50:
+                d[i] = max(d[i], abs(float(np.median((lv[i] - lv[i - lag])[m]))))
+    hot = d > FLICK_P_JUMP
+    hot[[int(x) for x in edges[:-1]]] = True          # 場面の頭（前の場面とは比べられない）
+    out = np.zeros(n, bool)
+    k = FLICK_P_JUMP_NEAR
+    for s0, s1 in zip(edges[:-1], edges[1:]):
+        for j in np.nonzero(hot[s0:s1])[0] + s0:
+            out[max(s0, j - k):min(s1, j + k + 1)] = True
+    return out
+
+
 def flick_steps(c, edges):
     """同じ場面の途中で、明るさが一段変わったまま戻らない所（フィールドの番号）を探す（v1.60.1）。
     揺れ（しばらくすると元に戻る）とは分ける。一段変わった所をまたいで「ふだんの絵」を作ると、段の前の明るさに合わせてしまうため"""
@@ -1721,6 +1748,7 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
     lift = np.zeros(n)                   # 今までの合わせ方で、真っ黒がどれだけ浮くことになるか（flick_doubt 用。v1.63.4）
     one = np.zeros(n, bool)              # ほとんど 1色の絵として合わせたフィールド（v1.63.4）
     rows = (np.arange(nr) + 0.5) / hb - 0.5
+    banded = flick_jumps(c, edges)       # 帯ごとの合わせ方を使ってよいフィールド（v1.66.0）
 
     def corrected():
         out = np.empty_like(c3)
@@ -1769,6 +1797,15 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
                     qs.append(qk)
                 Q[i] = float(np.mean(qs))
                 lift[i] = float(np.median(A[i] * 16.0 + B[i])) - 16.0
+                if not banded[i]:            # 画面全体の明るさが急に変わった所の近くではない：帯ごとの式は使わず、画面全体の式 1つで戻す（v1.66.0）。
+                    # 絵の一部だけがゆっくり変わる場面（溶け込みの終わり・夕焼けが明るくなる など）で、帯ごとの式がその変化を揺れと読み、元に無いちらつきを作っていた。
+                    # 合った割合は、今までどおり帯ごとのものを使う（切りかえの前後で、直す・直さないが変わらないように）
+                    if Q[i] >= FLICK_P_LOW and 0.4 < a < 2.5:
+                        A[i], B[i] = a, b
+                        G[i] = 1.0
+                    else:
+                        A[i], B[i], Q[i] = 1.0, 0.0, min(Q[i], FLICK_P_LOW - 0.01)
+                    continue
                 if Q[i] < FLICK_P_LOW:                # 合わない（字が消えている間・動きの大きい所 など）：そのままにする
                     A[i], B[i] = 1.0, 0.0
                 elif Q[i] >= 0.8:
