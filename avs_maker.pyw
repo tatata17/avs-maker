@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.65.1"
+APP_VERSION = "1.65.2"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -11895,6 +11895,7 @@ class ScrollColumn:
 # どれも目安（絵が大きく動く所・場面の切りかわりの近くは、調べない）。
 FLICK_C_EDGE = 4.0          # 縁：これより大きく変わっていたら「要確認」
 FLICK_C_BAND = 4.0          # 帯：これより大きく外れていたら
+FLICK_C_BANDD = 2.0         # 帯と見るには、直した量そのものも、上下の並びからこれより外れていること
 FLICK_C_STEP = 3.0          # 段：これより大きく外れていたら
 FLICK_C_MORE = 1.5          # 帯・段：元の外れ方より、これだけ大きいときだけ数える
 FLICK_C_BUSY = 12.0         # 元がこれより大きく動いている所（切りかわり・光）は、調べない
@@ -11960,7 +11961,8 @@ def flick_check(ffmpeg, path, s, e, fix, w, h, fps, stop=None):
         dd = f - o
         bd = np.abs(dd - _check_med(dd, 9, 1))                  # 直した量そのものの、上下の並びからの外れ
         moved = np.abs(dd) > FLICK_C_MORE                       # 直しが実際に変えた所だけを数える（変えていない所は、前後が変わっただけ）
-        hit = quiet & moved & (((bf > FLICK_C_BAND) & (bf > bo + FLICK_C_MORE)) | ((bd > FLICK_C_BAND) & (bo < 1.0)))
+        hit = quiet & moved & (((bf > FLICK_C_BAND) & (bf > bo + FLICK_C_MORE) & (bd > FLICK_C_BANDD)) | ((bd > FLICK_C_BAND) & (bo < 1.0)))
+        # bd も見る：直しが帯を作ったなら、直した量が上下の並びから外れている。外れていなければ、絵の中の動き（人物が通る など）
         hit[:, [0, -2, -1]] = False                             # いちばん上と、下の 2つのまとまりは見ない（縁の行・いちばん下の乱れた行が混ざる）
         band[sl] = np.where(hit, np.maximum(bf, bd), 0.0).max(1)
         go, gf = eo.mean(1), ef.mean(1)
