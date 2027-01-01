@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.63.0"
+APP_VERSION = "1.63.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1437,12 +1437,13 @@ FLICK_L_MIN, FLICK_L_MAX = 0.012, 0.06      # 線と見る段の大きさ（明�
 FLICK_L_NEAR, FLICK_L_REFS, FLICK_L_NEED = 30, 12, 6      # 手本：同じ場面・同じ側の、前後 30 枚までの近い 12 枚（6 枚取れなければ触らない）
 FLICK_L_SIGMA, FLICK_L_ROWS = 14.0, 25      # 広い範囲の明るさは残して、段の前後 25 行の急な変わり目だけを戻す
 FLICK_M_EDGE = 0.025             # 動く絵：1フィールドの中で、区画 3つ（12 行）の間にこれより大きく変わったら、そこは 1行ずつ測り直す
+FLICK_P_BLACK = 32.0             # 行ごとの明るさの違いを出すとき、これより暗い所（黒い地 など）は見ない（v1.63.1）
 FLICK_P_BANDS = 8                # 1フィールドの途中で明るさが変わっているとき、上下に分ける帯の高さ（区画の行数）
 
 
 # 直し方の計算の版。ならした動画の中のコメントに書いておき、「まとめてやり直す」で、作り直しが要るかを見分ける（v1.62.0）。
 # 計算を変えて仕上がりが変わったら、その直し方のほうだけ、アプリの版に上げる（上げ忘れると、やり直しの対象にならない）
-FLICK_ALGO = {"flat": "1.52.0", "picture": "1.63.0"}
+FLICK_ALGO = {"flat": "1.52.0", "picture": "1.63.1"}
 FLICK_TAG = "flickfix"
 
 
@@ -1581,8 +1582,15 @@ def _flick_fit(x, y):
 
 
 def _flick_rows(pred, y):
-    """合わせた絵（pred）と実際の絵（y）の、行ごとの明るさの比（黒 16 を軸に）。1フィールドの途中で明るさが変わった分を拾う"""
-    g = np.median((y - 16.0) / np.maximum(pred - 16.0, 8.0), axis=1)
+    """合わせた絵（pred）と実際の絵（y）の、行ごとの明るさの比（黒 16 を軸に）。1フィールドの途中で明るさが変わった分を拾う。
+    黒い所は、比が出せない（0 ÷ 0 に近い）ので手がかりにしない。前は、半分より多くが真っ黒な行（黒い地に字と絵 など）を
+    「2 割暗い」と取りちがえて、暗めの色を持ち上げていた（v1.63.1）"""
+    q = (y - 16.0) / np.maximum(pred - 16.0, 8.0)
+    m = pred > FLICK_P_BLACK
+    ok = np.nonzero(m.sum(1) >= 8)[0]
+    if len(ok) < 8:
+        return np.ones(len(q), np.float32)
+    g = np.interp(np.arange(len(q)), ok, [np.median(q[k][m[k]]) for k in ok])
     g = _flick_blur(_flick_median(g[None].astype(np.float32), 5, 1), 1.0, 1)[0]
     return np.clip(g, 0.8, 1.25)
 
@@ -1650,7 +1658,13 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
     u, v = ug.reshape(n, -1).astype(np.float32), vg.reshape(n, -1).astype(np.float32)
     fr = np.zeros(n)
     if n > 2:
-        fr[2:] = ((np.abs(u[2:] - u[:-2]) + np.abs(v[2:] - v[:-2])) > 4.0).mean(1)     # 同じ側のフィールドどうしで比べる
+        # 同じ側のフィールドどうしで比べる。割合は、黒くない所の中で数える（画面の半分が真っ黒だと、全体では 6 割に届かず見のがす。v1.63.1）
+        ri = np.minimum(((np.arange(ug.shape[1]) + 0.5) * nr / ug.shape[1]).astype(int), nr - 1)
+        ci = np.minimum(((np.arange(ug.shape[2]) + 0.5) * nc / ug.shape[2]).astype(int), nc - 1)
+        lit = yg[:, ri][:, :, ci].reshape(n, -1) > FLICK_P_BLACK
+        lit = lit[2:] | lit[:-2]
+        moved = (np.abs(u[2:] - u[:-2]) + np.abs(v[2:] - v[:-2])) > 4.0
+        fr[2:] = np.where(lit.mean(1) > 0.7, moved.mean(1), (moved & lit).sum(1) / np.maximum(lit.sum(1), 0.3 * u.shape[1]))
     cut = np.zeros(n, bool)
     cut[1:] = (fr[1:] > FLICK_P_CUT) & (fr[:-1] <= FLICK_P_CUT)
     edges = [0] + [int(i) for i in np.where(cut)[0]] + [n]
