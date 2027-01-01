@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.64.0"
+APP_VERSION = "1.65.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1445,7 +1445,7 @@ FLICK_P_BANDS = 8                # 1フィールドの途中で明るさが変�
 
 # 直し方の計算の版。ならした動画の中のコメントに書いておき、「まとめてやり直す」で、作り直しが要るかを見分ける（v1.62.0）。
 # 計算を変えて仕上がりが変わったら、その直し方のほうだけ、アプリの版に上げる（上げ忘れると、やり直しの対象にならない）
-FLICK_ALGO = {"flat": "1.52.0", "picture": "1.63.4"}
+FLICK_ALGO = {"flat": "1.52.0", "picture": "1.65.0"}
 FLICK_TAG = "flickfix"
 
 
@@ -2410,6 +2410,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
             raise RuntimeError("この大きさの動画には使えません")
         yg, ug, vg, pw, yr = [], [], [], [], []
         blank = np.ones((2, fh), bool)                         # 絵の無い行（上下の黒い縁）。どのフィールドでも真っ黒な行は、変えない（v1.63.4）
+        blankc = np.ones((2, w), bool)                         # 絵の無い列（左右の黒い縁）も、同じに変えない（v1.65.0）
         for i, buf in enumerate(_flick_frames(ffmpeg, path, a0, total, w, h, fps)):
             if stop and stop():
                 raise InterruptedError
@@ -2422,6 +2423,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
                 yg.append(yc.reshape(nr, 4, nc, 8).mean((1, 3), dtype=np.float32))
                 yr.append((y[k::2, bx0:bx0 + nc * 8].reshape(fh, nc, 8).mean(2, dtype=np.float32) + 0.5).astype(np.uint8))
                 blank[k] &= yr[-1].max(1) <= FLICK_P_BLACK
+                blankc[k] &= y[k::2].max(0) <= FLICK_P_BLACK
                 ug.append(u[k::2][cy0:cy0 + nrc * 7, cx0:cx0 + ncc * 8].reshape(nrc, 7, ncc, 8).mean((1, 3), dtype=np.float32))
                 vg.append(v[k::2][cy0:cy0 + nrc * 7, cx0:cx0 + ncc * 8].reshape(nrc, 7, ncc, 8).mean((1, 3), dtype=np.float32))
                 flat = yc.ravel()
@@ -2527,7 +2529,10 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
                         if blank[k].any():
                             lut = lut.copy()
                             lut[blank[k]] = np.arange(256, dtype=np.uint8)
+                        keep = y[k::2][:, blankc[k]] if blankc[k].any() else None      # 左右の黒い縁は、元のまま残す
                         y[k::2] = lut[ri, y[k::2]]
+                        if keep is not None:
+                            y[k::2][:, blankc[k]] = keep
                         touched += 1
                         gmin, gmax = min(gmin, float((1.0 / aa).min())), max(gmax, float((1.0 / aa).max()))
             else:
@@ -11882,12 +11887,291 @@ class ScrollColumn:
             self.canvas.yview_scroll(-1 if delta > 0 else 1, "units")
 
 
+# ---- ならした結果の検査（v1.65.0。見るだけ。ならした動画・範囲・設定は変えない）
+# ならす前と後を全部のフィールドで比べて、直しが作ってしまったものを探す：
+#   縁 ＝ 絵の無い黒い縁（上下の行・左右の列）の明るさが変わった
+#   帯 ＝ 直した量が、上下の行の並びから外れている（横の帯）。元にその帯が無い所だけ
+#   段 ＝ 元は前後のフィールドと同じ明るさなのに、ならした後だけ外れている
+# どれも目安（絵が大きく動く所・場面の切りかわりの近くは、調べない）。
+FLICK_C_EDGE = 4.0          # 縁：これより大きく変わっていたら「要確認」
+FLICK_C_BAND = 4.0          # 帯：これより大きく外れていたら
+FLICK_C_STEP = 3.0          # 段：これより大きく外れていたら
+FLICK_C_MORE = 1.5          # 帯・段：元の外れ方より、これだけ大きいときだけ数える
+FLICK_C_BUSY = 12.0         # 元がこれより大きく動いている所（切りかわり・光）は、調べない
+FLICK_C_STRIP = 8           # 行を、この数ずつまとめて見る
+FLICK_C_SIDE = 16           # 左右の縁として見る列の数
+FLICK_C_BLACK = 24          # 縁と見るのは、範囲の中でずっとこれ以下の行・列（絵の端のにじみ[26〜]は、絵として扱う）
+FLICK_C_SHOW = 8            # 確認シートに出すコマの数
+
+
+def _check_med(x, k, axis):
+    """前後 k 個のまん中の値（端は、端の値をくり返す）"""
+    pad = [(0, 0)] * x.ndim
+    pad[axis] = (k // 2, k // 2)
+    p = np.pad(x, pad, mode="edge")
+    n = x.shape[axis]
+    return np.median(np.stack([np.take(p, range(i, i + n), axis=axis) for i in range(k)]), axis=0)
+
+
+def flick_check(ffmpeg, path, s, e, fix, w, h, fps, stop=None):
+    """ならした範囲 s〜e を、元（path）と ならした動画（fix）で全部のフィールドを比べる。
+    戻り値：dict（frames ＝ [(コマ番号, 点数, 理由, 前の明るさ, 後の明るさ)] を点数の高い順、bad ＝ 要確認のコマの数 ほか）。
+    点数は 1 以上で「要確認」"""
+    n, fh, st, sd = e - s + 1, h // 2, FLICK_C_STRIP, FLICK_C_SIDE
+    ns = fh // st
+    rmax, rdo, mo, mf, cmax, cdo = [], [], [], [], [], []
+    a, b = _flick_frames(ffmpeg, path, s, n, w, h, fps), _flick_frames(ffmpeg, fix, 0, n, w, h, fps)
+    try:
+        for bo, bf in zip(a, b):
+            if stop and stop():
+                raise InterruptedError
+            yo = np.frombuffer(bo, np.uint8, w * h).reshape(h, w)
+            yf = np.frombuffer(bf, np.uint8, w * h).reshape(h, w)
+            for k in (0, 1):
+                o, f = yo[k::2], yf[k::2]
+                d = f.astype(np.int16) - o
+                rmax.append(o.max(1))
+                rdo.append(d.mean(1, dtype=np.float32))
+                mo.append(o[:ns * st, sd:w - sd].reshape(ns, st, -1).mean((1, 2), dtype=np.float32))
+                mf.append(f[:ns * st, sd:w - sd].reshape(ns, st, -1).mean((1, 2), dtype=np.float32))
+                side = np.concatenate([o[:ns * st, :sd], o[:ns * st, w - sd:]], 1).reshape(ns, st, 2 * sd)
+                cmax.append(side.max((0, 1)))
+                cdo.append(np.concatenate([d[:ns * st, :sd], d[:ns * st, w - sd:]], 1).reshape(ns, st, 2 * sd).mean(1, dtype=np.float32))
+    finally:
+        a.close()
+        b.close()
+    m = len(mo)
+    if m < 2 or m % 2:
+        raise RuntimeError("ならした動画を読めませんでした")
+    rmax, rdo, mo, mf = np.array(rmax), np.array(rdo), np.array(mo), np.array(mf)
+    cmax, cdo = np.array(cmax), np.array(cdo)
+    edge, band, step = np.zeros(m), np.zeros(m), np.zeros(m)
+    for k in (0, 1):
+        sl = slice(k, m, 2)
+        rows = rmax[sl].max(0) <= FLICK_C_BLACK                  # どのフィールドでも真っ黒な行
+        cols = cmax[sl].max(0) <= FLICK_C_BLACK                  # どのフィールドでも真っ黒な列（左右の端の sd 列ずつの中で）
+        er = np.abs(rdo[sl][:, rows]).max(1) if rows.any() else np.zeros(m // 2)
+        ec = np.abs(cdo[sl][:, :, cols]).max((1, 2)) if cols.any() else np.zeros(m // 2)
+        edge[sl] = np.maximum(er, ec)
+        o, f = mo[sl], mf[sl]
+        eo, ef = o - _check_med(o, 7, 0), f - _check_med(f, 7, 0)           # 同じ側の前後 3 フィールドのまん中からの外れ
+        quiet = np.abs(eo) <= FLICK_C_BUSY
+        bo, bf = np.abs(eo - _check_med(eo, 9, 1)), np.abs(ef - _check_med(ef, 9, 1))
+        dd = f - o
+        bd = np.abs(dd - _check_med(dd, 9, 1))                  # 直した量そのものの、上下の並びからの外れ
+        moved = np.abs(dd) > FLICK_C_MORE                       # 直しが実際に変えた所だけを数える（変えていない所は、前後が変わっただけ）
+        hit = quiet & moved & (((bf > FLICK_C_BAND) & (bf > bo + FLICK_C_MORE)) | ((bd > FLICK_C_BAND) & (bo < 1.0)))
+        hit[:, [0, -2, -1]] = False                             # いちばん上と、下の 2つのまとまりは見ない（縁の行・いちばん下の乱れた行が混ざる）
+        band[sl] = np.where(hit, np.maximum(bf, bd), 0.0).max(1)
+        go, gf = eo.mean(1), ef.mean(1)
+        ok = ((np.abs(go) <= FLICK_C_BUSY) & (np.abs(gf) > FLICK_C_STEP) & (np.abs(gf) > np.abs(go) + FLICK_C_MORE)
+              & (np.abs(dd.mean(1)) > FLICK_C_MORE))
+        step[sl] = np.where(ok, np.abs(gf), 0.0)
+    before, after = mo.mean(1), mf.mean(1)
+    frames = []
+    for i in range(m // 2):
+        ev, bv, sv = edge[2 * i:2 * i + 2].max(), band[2 * i:2 * i + 2].max(), step[2 * i:2 * i + 2].max()
+        score = max(ev / FLICK_C_EDGE, bv / FLICK_C_BAND, sv / FLICK_C_STEP)
+        why = []
+        if ev >= FLICK_C_EDGE:
+            why.append(f"黒い縁が変わっている（{ev:.0f}）")
+        if bv >= FLICK_C_BAND:
+            why.append(f"横の帯（{bv:.1f}）")
+        if sv >= FLICK_C_STEP:
+            why.append(f"後だけの段差（{sv:.1f}）")
+        frames.append((s + i, float(score), "・".join(why), float(before[2 * i:2 * i + 2].mean()), float(after[2 * i:2 * i + 2].mean())))
+    frames.sort(key=lambda t: (-t[1], t[0]))
+    return {"frames": frames, "bad": sum(1 for t in frames if t[1] >= 1.0), "n": m // 2,
+            "edge": float(edge.max()), "band": float(band.max()), "step": float(step.max())}
+
+
+def flick_check_text(res, fps, limit=12):
+    """検査の結果を、文にする"""
+    if not res["bad"]:
+        return f"問題なし（{res['n']} コマを調べました。縁 {res['edge']:.1f}・帯 {res['band']:.1f}・段 {res['step']:.1f}）"
+    lines = [f"要確認：{res['bad']} コマ（{res['n']} コマのうち。目安です）"]
+    for n, sc, why, b, a in res["frames"][:limit]:
+        if sc < 1.0:
+            break
+        lines.append(f"  #{n}（{fmt_tc(n, fps)}）：{why}・明るさ {b:.1f} → {a:.1f}")
+    if res["bad"] > limit:
+        lines.append(f"  …ほか {res['bad'] - limit} コマ")
+    return "\n".join(lines)
+
+
+def _sheet_rgb(buf, w, h):
+    """取り出した 1コマ（yuv422p）を、見るための絵（RGB）にする"""
+    a = np.frombuffer(buf, np.uint8)
+    y = Image.fromarray(a[:w * h].reshape(h, w))
+    u = Image.fromarray(a[w * h:w * h + w * h // 2].reshape(h, w // 2)).resize((w, h), Image.BILINEAR)
+    v = Image.fromarray(a[w * h + w * h // 2:].reshape(h, w // 2)).resize((w, h), Image.BILINEAR)
+    return Image.merge("YCbCr", (y, u, v)).convert("RGB")
+
+
+def _sheet_jpeg(img, limit=700000):
+    """絵を JPEG にする（AI に渡す用。大きすぎるときは、画質と大きさを下げる）"""
+    for q, k in ((85, 1.0), (75, 1.0), (70, 0.8), (60, 0.65)):
+        im = img if k == 1.0 else img.resize((int(img.width * k), int(img.height * k)), Image.BILINEAR)
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=q)
+        if buf.tell() <= limit:
+            break
+    return buf.getvalue()
+
+
+def flick_sheet(ffmpeg, path, s, e, fix, w, h, fps, res, fpsv, title=""):
+    """確認シート：検査の点数の悪い順に 8 コマまで。1コマにつき、ならす前・ならした後・差を強調した絵・縁の拡大"""
+    from PIL import ImageDraw
+    picks = res["frames"][:FLICK_C_SHOW]
+    want, got, n = {t[0] for t in picks}, {}, e - s + 1
+    a, b = _flick_frames(ffmpeg, path, s, n, w, h, fps), _flick_frames(ffmpeg, fix, 0, n, w, h, fps)
+    try:
+        for i, (bo, bf) in enumerate(zip(a, b)):
+            if s + i in want:
+                got[s + i] = (bo, bf)
+                if len(got) == len(want):
+                    break
+    finally:
+        a.close()
+        b.close()
+    picks = [t for t in picks if t[0] in got]
+    pw, ph, ew, gap, top, rowh = 352, 264, 232, 8, 58, 264 + 30
+    W, H = 3 * pw + ew + 5 * gap, top + rowh * max(1, len(picks)) + 6
+    sheet = Image.new("RGB", (W, H), (28, 30, 34))
+    d = ImageDraw.Draw(sheet)
+    f1, f2 = _load_font(16)[0], _load_font(13)[0]
+    d.text((gap, 6), f"確認シート：{title} #{s} 〜 #{e}（要確認 {res['bad']} コマ／{res['n']} コマ。点数の悪い順）", fill=(240, 240, 240), font=f1)
+    heads = ("ならす前", "ならした後", "", "縁の拡大（上の端・左の端。前／後）")
+    for k, t in enumerate(heads):
+        x = gap + k * (pw + gap)
+        d.text((x, 34), t if k != 2 else "差を強調した絵（灰 ＝ 同じ・白 ＝ 明るく・黒 ＝ 暗く）", fill=(170, 176, 186), font=f2)
+    for r, (n0, sc, why, bm, am) in enumerate(picks):
+        y0 = top + r * rowh
+        bo, bf = got[n0]
+        yo = np.frombuffer(bo, np.uint8, w * h).reshape(h, w)
+        yf = np.frombuffer(bf, np.uint8, w * h).reshape(h, w)
+        sheet.paste(_sheet_rgb(bo, w, h).resize((pw, ph), Image.BILINEAR), (gap, y0))
+        sheet.paste(_sheet_rgb(bf, w, h).resize((pw, ph), Image.BILINEAR), (gap + pw + gap, y0))
+        dv = yf.astype(np.int16) - yo
+        mul = max(1.0, min(6.0, 110.0 / max(1.0, float(np.percentile(np.abs(dv), 99.5)))))      # 大きく直したコマは、白黒に振り切れないよう倍率を下げる
+        diff = np.clip(128 + dv * mul, 0, 255).astype(np.uint8)
+        sheet.paste(Image.fromarray(diff).resize((pw, ph), Image.BILINEAR).convert("RGB"), (gap + 2 * (pw + gap), y0))
+        ex = gap + 3 * (pw + gap)
+        for k, yy in enumerate((yo, yf)):          # 上の端（12 行を 4 倍）・左の端（16 列を 6 倍）
+            sheet.paste(Image.fromarray(yy[:12]).resize((ew, 44), Image.NEAREST).convert("RGB"), (ex, y0 + k * 48))
+            sheet.paste(Image.fromarray(yy[:, :16]).resize((96, ph - 104), Image.NEAREST).convert("RGB"), (ex + k * 104, y0 + 104))
+        d.text((ex + 210, y0 + 110), "前 後", fill=(170, 176, 186), font=f2, anchor="ra")
+        bad = sc >= 1.0
+        d.text((gap, y0 + ph + 5), f"#{n0}（{fmt_tc(n0, fpsv)}）　明るさ {bm:.1f} → {am:.1f}　差の絵は {mul:.1f} 倍　"
+                                   + (f"要確認：{why}" if bad else "問題は見つかっていません"),
+               fill=(255, 190, 120) if bad else (150, 210, 160), font=f2)
+    return sheet
+
+
+def flick_cand_sheet(ffmpeg, path, n, nframes, w, h, fps, fpsv, title=""):
+    """候補の確認シート：直前・頭・+1・+3・+8・+15 コマの絵と、フィールドごとの明るさの折れ線。
+    フェード・重ね合わせ・点滅と、本当の揺れを見分けるため（見るだけ）"""
+    from PIL import ImageDraw
+    offs = [k for k in (-1, 0, 1, 3, 8, 15) if 0 <= n + k < nframes]
+    a0, a1 = max(0, n - 20), min(nframes - 1, n + 40)
+    imgs, means = {}, []
+    for i, buf in enumerate(_flick_frames(ffmpeg, path, a0, a1 - a0 + 1, w, h, fps)):
+        y = np.frombuffer(buf, np.uint8, w * h).reshape(h, w)
+        means += [float(y[0::2, 16:w - 16].mean()), float(y[1::2, 16:w - 16].mean())]
+        if a0 + i - n in offs:
+            imgs[a0 + i - n] = _sheet_rgb(buf, w, h)
+    if not means:
+        raise RuntimeError("コマを取り出せませんでした")
+    pw, ph, gap, gh = 236, 177, 8, 230
+    W, H = 6 * pw + 7 * gap, 40 + ph + 26 + gh + 34
+    sheet = Image.new("RGB", (W, H), (28, 30, 34))
+    d = ImageDraw.Draw(sheet)
+    f1, f2 = _load_font(16)[0], _load_font(13)[0]
+    d.text((gap, 8), f"候補の確認シート：{title} #{n}（{fmt_tc(n, fpsv)}）の前後", fill=(240, 240, 240), font=f1)
+    names = {-1: "直前", 0: "頭", 1: "+1", 3: "+3", 8: "+8", 15: "+15"}
+    for k, off in enumerate((-1, 0, 1, 3, 8, 15)):
+        x = gap + k * (pw + gap)
+        if off in imgs:
+            sheet.paste(imgs[off].resize((pw, ph), Image.BILINEAR), (x, 40))
+            j = 2 * (n + off - a0)
+            d.text((x, 40 + ph + 4), f"{names[off]}　#{n + off}　明るさ {means[j]:.1f}／{means[j + 1]:.1f}", fill=(200, 205, 214), font=f2)
+    gx0, gy0, gw = gap + 44, 40 + ph + 30, W - 2 * gap - 50
+    lo, hi = min(means) - 3.0, max(means) + 3.0
+    d.rectangle((gx0, gy0, gx0 + gw, gy0 + gh), fill=(16, 18, 22), outline=(70, 74, 84))
+    px = lambda j: gx0 + gw * j / max(1, len(means) - 1)
+    py = lambda v: gy0 + gh - gh * (v - lo) / (hi - lo)
+    for v in (lo + 3.0, (lo + hi) / 2, hi - 3.0):
+        d.line((gx0, py(v), gx0 + gw, py(v)), fill=(44, 48, 56))
+        d.text((gx0 - 6, py(v)), f"{v:.0f}", fill=(150, 156, 166), font=f2, anchor="rm")
+    for off in imgs:
+        x = px(2 * (n + off - a0))
+        d.line((x, gy0, x, gy0 + gh), fill=(120, 110, 50) if off else (230, 200, 70))
+        d.text((x + 3, gy0 + 3), names[off], fill=(230, 200, 70), font=f2)
+    d.line([(px(j), py(v)) for j, v in enumerate(means)], fill=(110, 200, 255), width=2)
+    d.text((gx0, gy0 + gh + 8), f"フィールドごとの画面全体の明るさ（#{a0} 〜 #{a1}。値のまま）。黄色の線 ＝ 上の絵の位置。"
+                                "行って戻るのが揺れ・片方へ進むだけならフェード、という目安です。", fill=(170, 176, 186), font=f2)
+    return sheet
+
+
+class SheetWindow:
+    """確認シート（1枚の絵）を見る窓。見るだけ"""
+    def __init__(self, app, img, title, name):
+        self.app, self.img, self.name = app, img, name
+        self.win = w = tk.Toplevel(app.root)
+        w.title(title)
+        w.transient(app.root)
+        sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
+        k = min(1.0, (sw - 80) / img.width)
+        self.show = img if k >= 1.0 else img.resize((int(img.width * k), int(img.height * k)), Image.LANCZOS)
+        foot = ttk.Frame(w, padding=(10, 6))
+        foot.pack(side="bottom", fill="x")
+        ttk.Button(foot, text="絵を保存…", command=self.save).pack(side="left")
+        ttk.Button(foot, text="絵をコピー", command=self.copy).pack(side="left", padx=6)
+        ttk.Button(foot, text="閉じる", command=w.destroy).pack(side="right")
+        ttk.Label(foot, text="見るだけです（ならした動画・範囲・設定は変わりません）。検査は目安です。", foreground=ui_color("muted")).pack(side="left", padx=8)
+        box = ttk.Frame(w)
+        box.pack(fill="both", expand=True)
+        vh = min(self.show.height, sh - 170)
+        self.canvas = c = tk.Canvas(box, width=self.show.width, height=vh, highlightthickness=0, bg="#1c1e22",
+                                    scrollregion=(0, 0, self.show.width, self.show.height))
+        sb = ttk.Scrollbar(box, orient="vertical", command=c.yview)
+        c.configure(yscrollcommand=sb.set)
+        c.pack(side="left", fill="both", expand=True)
+        if self.show.height > vh:
+            sb.pack(side="left", fill="y")
+        self.photo = ImageTk.PhotoImage(self.show)
+        c.create_image(0, 0, anchor="nw", image=self.photo)
+        c.bind("<MouseWheel>", lambda e: c.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+        add_tips(w, {"絵を保存…": "この確認シートを、PNG の絵として保存します（だれかに見せる・AI に相談するとき用）。",
+                     "絵をコピー": "この確認シートを、クリップボードに入れます（チャットに貼れます）。",
+                     "閉じる": "この窓を閉じます。"})
+        w.update_idletasks()
+        w.geometry(f"+{max(0, (sw - w.winfo_width()) // 2)}+10")
+
+    def save(self):
+        p = filedialog.asksaveasfilename(parent=self.win, defaultextension=".png", initialfile=self.name + ".png",
+                                         filetypes=[("PNG", "*.png")])
+        if p:
+            try:
+                self.img.save(p)
+            except OSError as e:
+                messagebox.showerror(APP_TITLE, f"保存できませんでした：{e}", parent=self.win)
+
+    def copy(self):
+        try:
+            copy_image_to_clipboard(self.img)
+        except Exception as e:
+            messagebox.showinfo(APP_TITLE, f"コピーできませんでした（「絵を保存…」を使ってください）：{e}", parent=self.win)
+
+
 # ---- 明るさの揺れの窓の、部品ごとの説明（v1.64.0。add_tips で付ける。部品の文字を変えたら、ここも直す）
 TIPS_FSCAN = {
     "場面の切りかわり・動き・光の演出らしい候補も出す（揺れが入っていることもあります）":
         "ふだんは、揺れらしい候補だけを出しています。\n☑ にすると、場面の切りかわり・絵の動き・光の演出らしい候補も一覧に出します。\n"
         "探している揺れが一覧に無いときに、入れてみてください。",
     "その場所へ移動": "選んだ候補の頭へ、メインの画面のプレビューを移します。何も変えません。",
+    "確認シート…": "選んだ候補の頭の、直前・頭・+1・+3・+8・+15 コマの絵と、明るさの折れ線を、1枚の絵で出します（見るだけ）。\n"
+                   "だんだん明るく・暗くなるだけ（フェード）、前の絵と次の絵が重なる、光の点滅、と、本当の揺れを見分けるためのものです。",
     "開始点〜終了点に入れる": "選んだ候補の前後 約 1.5 秒を足した範囲を、「明るさの揺れ」のタブの開始点・終了点に入れます。\n"
                               "入れるだけで、まだ何も直しません（範囲を自分で少し動かしたいとき用）。",
     "この候補をならす…": "選んだ候補の前後 約 1.5 秒を足した範囲で、ならす窓を開きます。\n"
@@ -12005,6 +12289,7 @@ class FlickScanWindow:
                         variable=self.v_all, command=self.fill).pack(anchor="w", padx=10)
         row = ttk.Frame(w); row.pack(fill="x", padx=10, pady=(6, 10))
         ttk.Button(row, text="その場所へ移動", command=self.goto).pack(side="left")
+        ttk.Button(row, text="確認シート…", command=self.sheet).pack(side="left", padx=(6, 0))
         ttk.Button(row, text="開始点〜終了点に入れる", command=self.to_pend).pack(side="left", padx=6)
         ttk.Button(row, text="この候補をならす…", command=self.fix).pack(side="left")
         ttk.Button(row, text="閉じる", command=self.close).pack(side="right")
@@ -12249,6 +12534,12 @@ class FlickScanWindow:
         c = self.picked()
         if c and self.ready():
             self.app.goto_frame(c[0])
+
+    def sheet(self):
+        """選んだ候補の頭の前後を、1枚の絵で見る（v1.65.0。見るだけ）"""
+        c = self.picked()
+        if c and self.ready():
+            self.app.open_cand_sheet(c[0])
 
     def to_pend(self, quiet=False):
         """候補の前後に約 1.5 秒ずつ足して、メインの「開始点」「終了点」に入れる（残す区間は変えない）"""
@@ -13511,6 +13802,7 @@ class App:
         self.prev_list, self.prev_auto = [], False     # 前の一覧（load_settings が入れる）／次の起動で自動で戻すか
         self.mcp, self.mcp_win, self.mcp_q = None, None, queue.Queue()     # AI とつなぐ窓口（ベータ。v1.64.0）
         self.mcp_count, self.mcp_last, self.mcp_error = 0, "", ""
+        self.flick_checks, self.flick_checking, self.sheet_busy = {}, False, False     # ならした結果の検査（v1.65.0。起動している間だけ覚える）
         self.vars = {}
         for key, val in DEFAULTS.items():
             self.vars[key] = tk.BooleanVar() if isinstance(val, bool) else tk.StringVar()
@@ -14495,11 +14787,17 @@ class App:
         self.b_flick_goto.pack(side="left", padx=6)
         self.b_flick_drop = ttk.Button(r4, text="やめる", command=self.flick_drop_selected, state="disabled")
         self.b_flick_drop.pack(side="left")
+        self.b_flick_sheet = ttk.Button(r4, text="確認シート…", command=self.open_flick_sheet, state="disabled")
+        self.b_flick_sheet.pack(side="left", padx=6)
+        ToolTip(self.b_flick_sheet, "選んだ範囲の、ならす前と後を全部のコマで比べた結果を、1枚の絵で出します（見るだけ）。\n"
+                                    "検査の点数の悪い順に 8 コマまで。1コマにつき、ならす前・ならした後・差を強調した絵・縁の拡大。\n"
+                                    "「検査」の欄が「要確認」の範囲は、ここで確かめてから、使うか・作り直すか・やめるかを決めます。")
+        self.tabs.bind("<<NotebookTabChanged>>", lambda e: self.flick_check_kick(), add="+")
         self.b_flick_redo = ttk.Button(r4, text="まとめてやり直す…", command=self.open_flick_redo)
         self.b_flick_redo.pack(side="right")
         lrow = ttk.Frame(g4); lrow.pack(fill="x", padx=8, pady=(2, 6))
-        self.flicklist = ttk.Treeview(lrow, columns=("st", "at", "len", "how"), show="headings", height=3, selectmode="browse")
-        for col, text, wid, anc in (("st", "様子", 120, "w"), ("at", "場所", 210, "w"), ("len", "長さ", 70, "w"), ("how", "直し方", 200, "w")):
+        self.flicklist = ttk.Treeview(lrow, columns=("st", "chk", "at", "len", "how"), show="headings", height=3, selectmode="browse")
+        for col, text, wid, anc in (("st", "様子", 110, "w"), ("chk", "検査", 120, "w"), ("at", "場所", 200, "w"), ("len", "長さ", 64, "w"), ("how", "直し方", 180, "w")):
             self.flicklist.heading(col, text=text, anchor=anc)
             self.flicklist.column(col, width=wid, minwidth=60, anchor=anc, stretch=(col == "how"))
         sb = ttk.Scrollbar(lrow, orient="vertical", command=self.flicklist.yview)
@@ -14511,6 +14809,8 @@ class App:
         ToolTip(self.flicklist, "この動画で、揺れをならすことにした範囲です。ダブルクリックで、その場所へ移ります。\n"
                                 "「☑ 使う」＝ ならした動画が出来ていて、エンコードで使われます。\n"
                                 "「まだ作っていない」＝ 範囲の印だけがあります（「開く・作り直す…」で作れます）。\n"
+                                "「検査」＝ ならす前と後を全部のコマで比べて、直しが作ってしまったもの（黒い縁の変化・横の帯・後だけの段差）を\n"
+                                "　探した結果です（このタブを出している間に、裏で調べます。目安）。「要確認」は「確認シート…」で見られます。\n"
                                 "「直し方」に「前の版の計算」とあるものは、「まとめてやり直す…」で、今の版の計算に作り直せます。")
         ToolTip(self.b_flick, "選んだ範囲の、ならす窓を開きます。直し方を変える・範囲を動かす・作り直す、ができます。\n"
                               "「この直しを使う」を押すまでは、今のものがそのまま残ります。")
@@ -14551,12 +14851,14 @@ class App:
             for s, e in sorted(tuple(x) for x in self.flicks.get(self.cur_path, [])):
                 ready = flick_ready(self.cur_path, s, e)
                 lst.insert("", "end", iid=f"{s}-{e}",
-                           values=("☑ 使う" if ready else "まだ作っていない", f"{fmt_tc(s, fps)} 〜 {fmt_tc(e, fps)}",
+                           values=("☑ 使う" if ready else "まだ作っていない", self.flick_check_text(self.cur_path, s, e) if ready else "―",
+                                   f"{fmt_tc(s, fps)} 〜 {fmt_tc(e, fps)}",
                                    fmt_dur((e - s + 1) / fps), self.flick_how(flick_path(self.cur_path, s, e)) if ready else "―"))
         keep = [i for i in sel if lst.exists(i)]
         if keep:
             lst.selection_set(keep)
         self.update_flick_button()
+        self.flick_check_kick()
 
     def flick_selected(self):
         """「明るさの揺れ」のタブの一覧で選んでいる範囲 (開始, 終了)。選んでいなければ None"""
@@ -15105,8 +15407,8 @@ class App:
         self.fl_scan_note.config(text="" if not path else ("調べ済み（押すと、候補の一覧が出ます）" if path in self.flick_scans
                                                             else "まだ調べていません"))
         state = "normal" if self.flick_target() else "disabled"
-        for b in (self.b_flick, self.b_flick_goto, self.b_flick_drop):
-            b.config(state=state if HAS_PREVIEW or b is not self.b_flick else "disabled")
+        for b in (self.b_flick, self.b_flick_goto, self.b_flick_drop, self.b_flick_sheet):
+            b.config(state=state if HAS_PREVIEW or b in (self.b_flick_goto, self.b_flick_drop) else "disabled")
 
     def open_flick(self):
         t = self.flick_target()
@@ -16576,6 +16878,148 @@ class App:
             self.mcp.close()
         self.root.destroy()
 
+    # ---------- ならした結果の検査・確認シート（v1.65.0。見るだけ。ならした動画・範囲・設定は変えない）
+    def flick_tab_shown(self):
+        try:
+            return (self.pages.index("current") == self.pages.index(self.tab_enc)
+                    and self.tabs.select() == str(self.flick_tab))
+        except (tk.TclError, AttributeError):
+            return False
+
+    def flick_check_text(self, path, s, e):
+        """一覧の「検査」の欄の文"""
+        fp = flick_path(path, s, e)
+        r = self.flick_checks.get((fp, file_mtime(fp)))
+        if r is None:
+            return "―"
+        if r == "busy":
+            return "検査中…"
+        if isinstance(r, str):
+            return "検査できず"
+        return f"要確認（{r['bad']} コマ）" if r["bad"] else "問題なし"
+
+    def refresh_flick_marks(self):
+        """一覧の「検査」の欄だけを、今の結果に合わせる"""
+        lst, path = getattr(self, "flicklist", None), self.cur_path
+        if lst is None or not path:
+            return
+        for iid in lst.get_children():
+            a, _, b = iid.partition("-")
+            if a.isdigit() and b.isdigit() and flick_ready(path, int(a), int(b)):
+                lst.set(iid, "chk", self.flick_check_text(path, int(a), int(b)))
+
+    def flick_check_kick(self):
+        """「明るさの揺れ」のタブを出している間、まだ検査していない ならした範囲を、裏で順に検査する。
+        録画中は検査しない（同じドライブを読むので）"""
+        if self.flick_checking or not HAS_PREVIEW or not self.cur_path or not self.flick_tab_shown():
+            return
+        rec = self.recorder
+        if rec is not None and rec.job:
+            return
+        path, ff = self.cur_path, self.tool("ffmpeg")
+        todo = [(a, b, fp) for a, b, fp in self.flick_fixes(path) if (fp, file_mtime(fp)) not in self.flick_checks]
+        if not todo or not ff:
+            return
+        self.flick_checking = True
+        for a, b, fp in todo:
+            self.flick_checks[(fp, file_mtime(fp))] = "busy"
+        self.refresh_flick_marks()
+        threading.Thread(target=self._flick_check_work, args=(path, todo, ff, self.tool("ffprobe")), daemon=True).start()
+
+    def flick_check_one(self, path, s, e, fp, ff, probe, st=None):
+        """範囲 1つを検査する（もう結果があれば、それを返す）。どのスレッドから呼んでもよい"""
+        key = (fp, file_mtime(fp))
+        r = self.flick_checks.get(key)
+        if isinstance(r, dict):
+            return r
+        st = st or flick_stream(probe or "ffprobe", path)
+        if isinstance(st, str):
+            raise RuntimeError(st)
+        r = flick_check(ff, path, s, e, fp, st[0], st[1], st[2])
+        r["fps"] = st[2]
+        self.flick_checks[key] = r
+        return r
+
+    def _flick_check_work(self, path, todo, ff, probe):
+        st = flick_stream(probe or "ffprobe", path)
+        for a, b, fp in todo:
+            key = (fp, file_mtime(fp))
+            try:
+                self.flick_checks.pop(key, None)
+                self.flick_check_one(path, a, b, fp, ff, probe, st)
+            except Exception as ex:
+                self.flick_checks[key] = f"検査できませんでした：{ex}"
+            self.mcp_q.put((self.refresh_flick_marks, {}, threading.Event()))
+        self.mcp_q.put((self._flick_check_done, {}, threading.Event()))
+
+    def _flick_check_done(self):
+        self.flick_checking = False
+        self.refresh_flick_marks()
+        self.flick_check_kick()          # 待っている間に、ほかの動画・新しい範囲が出ていれば、続けて検査する
+
+    def _sheet_run(self, make, title, name, busy):
+        """確認シートを裏で作って、出来たら窓に出す"""
+        if self.sheet_busy:
+            return
+        self.sheet_busy = True
+        self.status.config(text=busy)
+
+        def show(img):
+            self.sheet_busy = False
+            if isinstance(img, Exception):
+                self.status.config(text="")
+                messagebox.showinfo(APP_TITLE, f"確認シートを作れませんでした：{img}")
+            else:
+                self.status.config(text="確認シートを出しました（見るだけです。ならした動画・設定は変わりません）。")
+                SheetWindow(self, img, title, name)
+
+        def work():
+            try:
+                img = make()
+            except Exception as ex:
+                img = ex
+            self.mcp_q.put((lambda: show(img), {}, threading.Event()))
+        threading.Thread(target=work, daemon=True).start()
+
+    def open_flick_sheet(self):
+        """選んだ ならした範囲の確認シート（検査の点数の悪い順に 8 コマまで。前・後・差・縁の拡大）"""
+        path, t, info = self.cur_path, self.flick_target(), self.cur_info()
+        if not (path and t and info):
+            messagebox.showinfo(APP_TITLE, "「明るさの揺れ」のタブの一覧で、範囲を選んでから押してください。")
+            return
+        s, e = t
+        fp = flick_path(path, s, e)
+        if not flick_ready(path, s, e):
+            messagebox.showinfo(APP_TITLE, "この範囲は、ならした動画がまだ出来ていません。「開く・作り直す…」で作ると、検査できます。")
+            return
+        ff, probe, fpsv, base = self.tool("ffmpeg"), self.tool("ffprobe"), info["fps"], os.path.basename(path)
+        if not ff:
+            messagebox.showinfo(APP_TITLE, "「通常用ffmpeg」が見つかりません。「④ エンコード」で選んでください。")
+            return
+
+        def make():
+            st = flick_stream(probe or "ffprobe", path)
+            if isinstance(st, str):
+                raise RuntimeError(st)
+            res = self.flick_check_one(path, s, e, fp, ff, probe, st)
+            return flick_sheet(ff, path, s, e, fp, st[0], st[1], st[2], res, fpsv, base)
+        self._sheet_run(make, f"確認シート：#{s} 〜 #{e}", f"{os.path.splitext(base)[0]}.確認シート_{s}-{e}", "確認シートを作っています…")
+
+    def open_cand_sheet(self, n):
+        """コマ n の前後の確認シート（直前・頭・+1・+3・+8・+15 コマと、明るさの折れ線）"""
+        path, info = self.cur_path, self.cur_info()
+        ff, probe = self.tool("ffmpeg"), self.tool("ffprobe")
+        if not (path and info and ff):
+            return
+        fpsv, total, base = info["fps"], info["nframes"], os.path.basename(path)
+
+        def make():
+            st = flick_stream(probe or "ffprobe", path)
+            if isinstance(st, str):
+                raise RuntimeError(st)
+            return flick_cand_sheet(ff, path, n, total, st[0], st[1], st[2], fpsv, base)
+        self._sheet_run(make, f"候補の確認シート：#{n}", f"{os.path.splitext(base)[0]}.候補の確認シート_{n}", "候補の確認シートを作っています…")
+
     # ---------- AI とつなぐ（ベータ。v1.64.0 から。読むだけ）
     def open_mcp(self):
         if self.mcp_win is not None:
@@ -16745,14 +17189,55 @@ class App:
         pos = args.get("position")
         try:
             if pos is None or not str(pos).strip():
-                if name != "get_frame" or p != s["cur"] or s["frame"] is None:
+                if name == "check_flicker_fix":
+                    n = None
+                elif name != "get_frame" or p != s["cur"] or s["frame"] is None:
                     return mcp_text("position（コマ番号か時間）を指定してください。", True)
-                n = s["frame"]
+                else:
+                    n = s["frame"]
             else:
                 n = parse_position(str(pos), fps, i["nframes"])
         except ValueError as e:
             return mcp_text(f"位置が読めません：{e}", True)
-        n = max(0, min(last, int(n)))
+        n = None if n is None else max(0, min(last, int(n)))
+
+        if name in ("check_flicker_fix", "get_fix_sheet"):
+            fixes = [x for x in s["fixes"] if n is None or x[0] <= n <= x[1]]
+            if not s["fixes"]:
+                return mcp_text(f"{base(p)} には、ならした範囲（ならした動画が出来ているもの）がありません。", name != "check_flicker_fix")
+            if not fixes:
+                return mcp_text(f"コマ {n} は、ならした範囲の中ではありません。get_settings で範囲を確かめてください。", True)
+            st = flick_stream(s["ffprobe"] or "ffprobe", p)
+            if isinstance(st, str):
+                return mcp_text(st, True)
+            if name == "get_fix_sheet":
+                a, b, fp = fixes[0]
+                res = self.flick_check_one(p, a, b, fp, s["ffmpeg"], s["ffprobe"], st)
+                img = flick_sheet(s["ffmpeg"], p, a, b, fp, st[0], st[1], st[2], res, fps, base(p))
+                self.mcp_q.put((self.refresh_flick_marks, {}, threading.Event()))
+                return {"content": [{"type": "text", "text": f"{base(p)} #{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）\n" + flick_check_text(res, fps)
+                                     + "\n絵は上から点数の悪い順。左から：ならす前・ならした後・差を強調した絵（灰 ＝ 同じ）・縁の拡大（上の端・左の端。前／後）。"},
+                                    {"type": "image", "data": base64.b64encode(_sheet_jpeg(img)).decode("ascii"), "mimeType": "image/jpeg"}],
+                        "isError": False}
+            lines = [f"動画：{base(p)}・ならした範囲 {len(fixes)} つ（検査は目安。見るだけで、何も変えていません）"]
+            for a, b, fp in fixes:
+                try:
+                    res = self.flick_check_one(p, a, b, fp, s["ffmpeg"], s["ffprobe"], st)
+                    lines.append(f"#{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）：" + flick_check_text(res, fps))
+                except Exception as ex:
+                    lines.append(f"#{a} 〜 #{b}：検査できませんでした（{type(ex).__name__}）")
+            self.mcp_q.put((self.refresh_flick_marks, {}, threading.Event()))
+            return mcp_text("\n".join(lines))
+
+        if name == "get_candidate_sheet":
+            st = flick_stream(s["ffprobe"] or "ffprobe", p)
+            if isinstance(st, str):
+                return mcp_text(st, True)
+            img = flick_cand_sheet(s["ffmpeg"], p, n, i["nframes"], st[0], st[1], st[2], fps, base(p))
+            return {"content": [{"type": "text", "text": f"{base(p)} の コマ {n}（{fmt_tc(n, fps)}）の前後。上：直前・頭・+1・+3・+8・+15 コマ。"
+                                                         "下：フィールドごとの画面全体の明るさ（黄色の線が、上の絵の位置）。"},
+                                {"type": "image", "data": base64.b64encode(_sheet_jpeg(img)).decode("ascii"), "mimeType": "image/jpeg"}],
+                    "isError": False}
 
         if name == "get_frame":
             raw = grab_frame(s["ffmpeg"], p, max(0.0, (n - 0.3) / fps), o["deint"], o["field"])
@@ -17569,6 +18054,17 @@ MCP_TOOLS = [
     _mcp_tool("get_record_log", "動画の横にある録画の記録（.録画の記録.json）を読む：コマ数、足したコマ・落としたコマ、"
                                 "音声とのずれ、書き込みの遅れ、テープの終わりの候補など。長い一覧は頭だけ。",
               {"video": _MCP_VIDEO}),
+    _mcp_tool("check_flicker_fix", "「揺れをならす範囲」の、ならす前と後を全部のコマで比べた検査の結果を読む：直しが作ってしまったもの"
+                                   "（黒い縁の明るさの変化・横の帯・元は平らなのに後だけの段差）を、点数の悪い順にコマ番号と理由で返す。"
+                                   "position を省くと、その動画の ならした範囲の全部。目安で、絵が大きく動く所・切りかわりの近くは調べていない。"
+                                   "見るだけで、ならし直したり範囲を変えたりはしない。",
+              {"video": _MCP_VIDEO, "position": dict(_MCP_POS, description="ならした範囲の中の位置（コマ番号か時間）。省くと、全部の範囲")}),
+    _mcp_tool("get_fix_sheet", "ならした範囲 1つの確認シートを絵で受け取る：検査の点数の悪い順に 8 コマまで、1コマにつき"
+                               "「ならす前／ならした後／差を強調した絵／縁の拡大（上の端・左の端）」。コマ番号と明るさの数字つき。",
+              {"video": _MCP_VIDEO, "position": dict(_MCP_POS, description="ならした範囲の中の位置（コマ番号か時間）")}, ("position",)),
+    _mcp_tool("get_candidate_sheet", "ある位置の前後の確認シートを絵で受け取る：直前・頭・+1・+3・+8・+15 コマの絵と、フィールドごとの明るさの折れ線。"
+                                     "揺れの候補が、フェード・重ね合わせ・点滅なのか、本当の揺れなのかを見分ける用（list_flicker_candidates の候補の頭を渡す）。",
+              {"video": _MCP_VIDEO, "position": _MCP_POS}, ("position",)),
 ]
 MCP_GUIDE = ("テープ工房（VHS の録画・補正・エンコードのソフト）の状態を読むための道具です。どれも読むだけで、設定や動画は変えません。"
              "設定を変えたいときは、値を提案して、人にソフトの画面で入れてもらってください。"
@@ -17775,14 +18271,15 @@ class McpWindow:
         self.state = ttk.Label(f, text="", wraplength=560, justify="left")
         self.state.pack(anchor="w")
         ttk.Label(f, wraplength=560, justify="left", foreground=ui_color("muted"), text=(
-            "・AIができるのは、読むことだけです（状態・設定・1コマの絵・明るさの数字・揺れの候補・録画の記録）。\n"
+            "・AIができるのは、読むことだけです（状態・設定・1コマの絵・明るさの数字・揺れの候補・ならした結果の検査と確認シート・録画の記録）。\n"
             "　設定・動画・録画を、AIが変えることはできません。\n"
             "・AIに渡した内容（動画の名前・絵・設定）は、そのAIのサービスに送られます。\n"
             "・使えるのは、このソフトを起動していて、上がオンの間だけです。ほかのパソコンからは、つながりません。"
             )).pack(anchor="w", pady=(8, 8))
         ttk.Label(f, wraplength=560, justify="left", text=(
-            "つなぎ方（Claudeのデスクトップ版）：設定→開発者→「構成を編集」で開くファイル（claude_desktop_config.json）に、"
-            "下の内容を入れて保存し、Claudeをいったん完全に終了して、開き直します。\n"
+            "つなぎ方（Claudeのデスクトップ版）：設定ファイル claude_desktop_config.json に、下の内容を入れて保存し、"
+            "Claudeをいったん完全に終了して（通知領域のアイコンを右クリック→終了）、開き直します。\n"
+            "ファイルの場所は、使い方ページの「AI連携」に書いてあります。\n"
             "（もうmcpServersがある場合は、その中に\"tape-kobo\"の所だけを足します）")).pack(anchor="w")
         self.text = tk.Text(f, height=13, width=78, wrap="none")
         self.text.insert("1.0", mcp_config_text())
