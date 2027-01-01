@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.66.2"
+APP_VERSION = "1.67.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1455,13 +1455,43 @@ FLICK_TAG = "flickfix"
 
 
 def flick_tag(mode):
-    return f"{FLICK_TAG} {mode} {FLICK_ALGO[mode]}"
+    """ならした動画の中に書く印：直し方・計算の版・作った日時（日時は v1.67.0 から）"""
+    return f"{FLICK_TAG} {mode} {FLICK_ALGO[mode]} {time.strftime('%Y-%m-%dT%H:%M')}"
 
 
 def flick_made(path):
     """ならした動画に書いてある (直し方, 計算の版)。書いていない（v1.61.1 までに作った）ものは None"""
     t = avi_comment(path).split()
-    return (t[1], t[2]) if len(t) == 3 and t[0] == FLICK_TAG and t[1] in FLICK_ALGO else None
+    return (t[1], t[2]) if len(t) in (3, 4) and t[0] == FLICK_TAG and t[1] in FLICK_ALGO else None
+
+
+FLICK_MODE_NAMES = {"flat": "地が 1色の場面", "picture": "絵のある場面"}
+
+
+def flick_info(path):
+    """ならした動画 1つの記録（v1.67.0）：直し方・計算の版・作った日時・今の版の計算か。
+    日時は、動画の中の印から。印に無い（v1.66.2 までに作った）ものは、ファイルの更新日時（at_file が True）"""
+    t = avi_comment(path).split()
+    made = (t[1], t[2]) if len(t) in (3, 4) and t[0] == FLICK_TAG and t[1] in FLICK_ALGO else None
+    at, at_file = "", False
+    if made and len(t) == 4 and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d", t[3]):
+        at = t[3].replace("T", " ")
+    else:
+        m = file_mtime(path)
+        if m is not None:
+            at, at_file = time.strftime("%Y-%m-%d %H:%M", time.localtime(m)), True
+    if made is None:
+        how, old = "古い計算かもしれません（版の記録なし）", True
+    else:
+        old = made[1] != FLICK_ALGO[made[0]]
+        how = FLICK_MODE_NAMES.get(made[0], made[0]) + (f"・古い計算のまま（v{made[1]}。今は v{FLICK_ALGO[made[0]]}）" if old else f"（v{made[1]}）")
+    return {"mode": made[0] if made else None, "ver": made[1] if made else None, "at": at, "at_file": at_file, "old": old, "how": how}
+
+
+def flick_info_text(path):
+    """AI連携の文に足す 1言"""
+    r = flick_info(path)
+    return f"{r['how']}・作った日時 {r['at'] or '不明'}" + ("（ファイルの更新日時）" if r["at_file"] and r["at"] else "")
 
 
 def flick_old(path, s, e):
@@ -15047,8 +15077,8 @@ class App:
         self.b_flick_redo = ttk.Button(r4, text="まとめてやり直す…", command=self.open_flick_redo)
         self.b_flick_redo.pack(side="right")
         lrow = ttk.Frame(g4); lrow.pack(fill="x", padx=8, pady=(2, 6))
-        self.flicklist = ttk.Treeview(lrow, columns=("st", "chk", "at", "len", "how"), show="headings", height=3, selectmode="browse")
-        for col, text, wid, anc in (("st", "様子", 110, "w"), ("chk", "検査", 120, "w"), ("at", "場所", 200, "w"), ("len", "長さ", 64, "w"), ("how", "直し方", 180, "w")):
+        self.flicklist = ttk.Treeview(lrow, columns=("st", "chk", "at", "len", "how", "made"), show="headings", height=3, selectmode="browse")
+        for col, text, wid, anc in (("st", "様子", 110, "w"), ("chk", "検査", 120, "w"), ("at", "場所", 200, "w"), ("len", "長さ", 64, "w"), ("how", "直し方・計算の版", 230, "w"), ("made", "作った日時", 120, "w")):
             self.flicklist.heading(col, text=text, anchor=anc)
             self.flicklist.column(col, width=wid, minwidth=60, anchor=anc, stretch=(col == "how"))
         sb = ttk.Scrollbar(lrow, orient="vertical", command=self.flicklist.yview)
@@ -15062,7 +15092,9 @@ class App:
                                 "「まだ作っていない」＝ 範囲の印だけがあります（「開く・作り直す…」で作れます）。\n"
                                 "「検査」＝ ならす前と後を全部のコマで比べて、直しが作ってしまったもの（黒い縁の変化・横の帯・後だけの段差）を\n"
                                 "　探した結果です（このタブを出している間に、裏で調べます。目安）。「要確認」は「確認シート…」で見られます。\n"
-                                "「直し方」に「前の版の計算」とあるものは、「まとめてやり直す…」で、今の版の計算に作り直せます。")
+                                "「直し方・計算の版」に「古い計算のまま」とあるものは、ソフトの更新で計算が変わる前に作ったものです。\n"
+                                "　「まとめてやり直す…」で、今の版の計算に作り直せます（今の仕上がりで良ければ、そのままで大丈夫です）。\n"
+                                "「作った日時」＝ ならした動画を作った日時です（v1.66.2 までに作ったものは、ファイルの更新日時）。")
         ToolTip(self.b_flick, "選んだ範囲の、ならす窓を開きます。直し方を変える・範囲を動かす・作り直す、ができます。\n"
                               "「この直しを使う」を押すまでは、今のものがそのまま残ります。")
         ToolTip(self.b_flick_goto, "選んだ範囲の頭へ、プレビューを移します。")
@@ -15077,16 +15109,11 @@ class App:
         self.refresh_flick_list()
 
     def flick_how(self, path):
-        """ならした動画の「直し方」の欄の文（動画の中の印を読む。同じ動画は 1回だけ読む）"""
+        """ならした動画の記録（直し方・計算の版・作った日時。同じ動画は 1回だけ読む）"""
         key = (path, file_mtime(path))
         memo = self.__dict__.setdefault("_flick_how", {})
         if key not in memo:
-            made = flick_made(path)
-            if made is None:
-                memo[key] = "前の版の計算（直し方の記録なし）"
-            else:
-                name = {"flat": "地が 1色の場面", "picture": "絵のある場面"}.get(made[0], made[0])
-                memo[key] = name + ("" if made[1] == FLICK_ALGO[made[0]] else "・前の版の計算")
+            memo[key] = flick_info(path)
         return memo[key]
 
     def refresh_flick_list(self):
@@ -15101,10 +15128,11 @@ class App:
             fps = info["fps"]
             for s, e in sorted(tuple(x) for x in self.flicks.get(self.cur_path, [])):
                 ready = flick_ready(self.cur_path, s, e)
+                rec = self.flick_how(flick_path(self.cur_path, s, e)) if ready else None
                 lst.insert("", "end", iid=f"{s}-{e}",
                            values=("☑ 使う" if ready else "まだ作っていない", self.flick_check_text(self.cur_path, s, e) if ready else "―",
                                    f"{fmt_tc(s, fps)} 〜 {fmt_tc(e, fps)}",
-                                   fmt_dur((e - s + 1) / fps), self.flick_how(flick_path(self.cur_path, s, e)) if ready else "―"))
+                                   fmt_dur((e - s + 1) / fps), rec["how"] if rec else "―", rec["at"] if rec else "―"))
         keep = [i for i in sel if lst.exists(i)]
         if keep:
             lst.selection_set(keep)
@@ -17392,7 +17420,7 @@ class App:
                       for n, c in enumerate(cuts, 1)]
             ready = {(a, b) for a, b, _ in s["fixes"]}
             lines.append("揺れをならす範囲：" + ("なし" if not s["flicks"].get(p) else ""))
-            lines += [f"  #{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）" + ("・ならした動画あり" if (a, b) in ready else "・まだ作っていない")
+            lines += [f"  #{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）" + ("・ならした動画あり・" + flick_info_text(flick_path(p, a, b)) if (a, b) in ready else "・まだ作っていない")
                       for a, b in sorted(s["flicks"].get(p, []))]
             try:
                 parts = build_part_scripts(p, dict(o, _flick=s["fixes"], _head=head_fix(p)), cuts, i["nframes"] if i else 0)
@@ -17466,7 +17494,7 @@ class App:
                 res = self.flick_check_one(p, a, b, fp, s["ffmpeg"], s["ffprobe"], st)
                 img = flick_sheet(s["ffmpeg"], p, a, b, fp, st[0], st[1], st[2], res, fps, base(p))
                 self.mcp_q.put((self.refresh_flick_marks, {}, threading.Event()))
-                return {"content": [{"type": "text", "text": f"{base(p)} #{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）\n" + flick_check_text(res, fps)
+                return {"content": [{"type": "text", "text": f"{base(p)} #{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）［{flick_info_text(fp)}］\n" + flick_check_text(res, fps)
                                      + "\n絵は上から、要確認のコマ（点数の悪い順）→ 場面の頭 → 前後の差が大きい順。左から：ならす前・ならした後・差を強調した絵（灰 ＝ 同じ）・縁の拡大（上の端・左の端。前／後）。"},
                                     {"type": "image", "data": base64.b64encode(_sheet_jpeg(img)).decode("ascii"), "mimeType": "image/jpeg"}],
                         "isError": False}
@@ -17476,7 +17504,7 @@ class App:
                     res = self.flick_check_one(p, a, b, fp, s["ffmpeg"], s["ffprobe"], st)
                     if n is not None:
                         lines.append(flick_check_frame(res, n, fps))
-                    lines.append(f"#{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）：" + flick_check_text(res, fps, 12 if n is None else 400))
+                    lines.append(f"#{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）［{flick_info_text(fp)}］：" + flick_check_text(res, fps, 12 if n is None else 400))
                 except Exception as ex:
                     lines.append(f"#{a} 〜 #{b}：検査できませんでした（{type(ex).__name__}）")
             self.mcp_q.put((self.refresh_flick_marks, {}, threading.Event()))
