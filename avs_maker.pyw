@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.67.0"
+APP_VERSION = "1.68.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -13186,6 +13186,34 @@ class HeadWindow:
             pass
 
 
+def flick_result_text(res, guide=""):
+    """ならした結果の文と、気をつける点（ならす窓と AI連携の両方が、ここから出す）"""
+    b, a = np.array(res["before"]), np.array(res["after"])
+    text = (f"できました。明るさの細かい動き（最大）：今のまま {flick_wob(b):.1f} → ならしたあと {flick_wob(a):.1f}"
+            f"　／　掛けた倍率 {res['gain_min']:.2f}〜{res['gain_max']:.2f} 倍\n")
+    if res.get("mode") == "picture":
+        text += (f"直したフィールド {res['touched']:,} ／ {2 * res['frames']:,}（場面 {res['scenes']} つ）。"
+                 + (f"合わせられずに、そのままにしたフィールド {res['unfit']:,}（字が消えている間・動きの大きい所 など）。" if res["unfit"] else "")
+                 + (f"薄い横の線を消したフィールド {res['lines']:,}。" if res.get("lines") else "")
+                 + (f"場面の頭の沈みを戻したフィールド {res['settled']:,}（だんだん明るくなる演出なら、使わないでください）。" if res.get("settled") else "")
+                 + "\n")
+    text += guide
+    warn = []
+    if res.get("mode") == "picture" and res["touched"] == 0:
+        warn.append("直す所が見つかりませんでした。場面が切りかわった瞬間だけ光る（暗くなる）所は、"
+                    "「明るさの揺れ」のタブの「場面の頭の明るさを直す…」で直せます。")
+    if res.get("mode") == "picture" and res["unfit"] > 0.3 * 2 * res["frames"]:
+        warn.append("合わせられないフィールドが多い範囲です（動きの大きい場面のようです）。揺れている所の前後だけの、短い範囲にしてください。")
+    if res["edge"] > 0.03:
+        warn.append(f"区間の端で、明るさを {res['edge'] * 100:.0f}% 変えています。前後とのつなぎ目で明るさが変わって見えるかもしれません"
+                    "（区間の端を、揺れていない所まで広げると、なめらかにつながります）。")
+    if res.get("mode") != "picture" and (res["gain_min"] <= FLICK_GAIN_MIN + 1e-3 or res["gain_max"] >= FLICK_GAIN_MAX - 1e-3):
+        warn.append("倍率が上限・下限に届いています。この場面には合っていない可能性があります。")
+    if warn:
+        text += "気をつける点（目安）：" + " ".join(warn)
+    return text, warn
+
+
 class FlickWindow:
     """「この範囲の明るさの揺れをならす」の窓（v1.52.0）。ならした動画を作って、前と後を見比べてから、使うかを決める。
     元の動画は変えない。使うと決めるまで、エンコードには何も影響しない"""
@@ -13503,29 +13531,7 @@ class FlickWindow:
         self.res = res
         self.done = True
         self.bar.config(value=1.0)
-        b, a = np.array(res["before"]), np.array(res["after"])
-        text = (f"できました。明るさの細かい動き（最大）：今のまま {flick_wob(b):.1f} → ならしたあと {flick_wob(a):.1f}"
-                f"　／　掛けた倍率 {res['gain_min']:.2f}〜{res['gain_max']:.2f} 倍\n")
-        if res.get("mode") == "picture":
-            text += (f"直したフィールド {res['touched']:,} ／ {2 * res['frames']:,}（場面 {res['scenes']} つ）。"
-                     + (f"合わせられずに、そのままにしたフィールド {res['unfit']:,}（字が消えている間・動きの大きい所 など）。" if res["unfit"] else "")
-                     + (f"薄い横の線を消したフィールド {res['lines']:,}。" if res.get("lines") else "")
-                     + (f"場面の頭の沈みを戻したフィールド {res['settled']:,}（だんだん明るくなる演出なら、使わないでください）。" if res.get("settled") else "")
-                     + "\n")
-        text += self.GUIDE
-        warn = []
-        if res.get("mode") == "picture" and res["touched"] == 0:
-            warn.append("直す所が見つかりませんでした。場面が切りかわった瞬間だけ光る（暗くなる）所は、"
-                        "「明るさの揺れ」のタブの「場面の頭の明るさを直す…」で直せます。")
-        if res.get("mode") == "picture" and res["unfit"] > 0.3 * 2 * res["frames"]:
-            warn.append("合わせられないフィールドが多い範囲です（動きの大きい場面のようです）。揺れている所の前後だけの、短い範囲にしてください。")
-        if res["edge"] > 0.03:
-            warn.append(f"区間の端で、明るさを {res['edge'] * 100:.0f}% 変えています。前後とのつなぎ目で明るさが変わって見えるかもしれません"
-                        "（区間の端を、揺れていない所まで広げると、なめらかにつながります）。")
-        if res.get("mode") != "picture" and (res["gain_min"] <= FLICK_GAIN_MIN + 1e-3 or res["gain_max"] >= FLICK_GAIN_MAX - 1e-3):
-            warn.append("倍率が上限・下限に届いています。この場面には合っていない可能性があります。")
-        if warn:
-            text += "気をつける点（目安）：" + " ".join(warn)
+        text, warn = flick_result_text(res, self.GUIDE)
         text = self.note_full = text.rstrip("\n")
         self.note.config(text=text, foreground=ui_color("note") if warn else "")
         if res["shots"]:
@@ -14083,6 +14089,9 @@ class App:
         self.prev_list, self.prev_auto = [], False     # 前の一覧（load_settings が入れる）／次の起動で自動で戻すか
         self.mcp, self.mcp_win, self.mcp_q = None, None, queue.Queue()     # AI とつなぐ窓口（ベータ。v1.64.0）
         self.mcp_count, self.mcp_last, self.mcp_error = 0, "", ""
+        self.mcp_act_last = ""
+        self.mcp_act = read_mcp_act_setting()      # AI に操作も許すか（v1.68.0。はじめは切）
+        self.mcp_acts = McpActs(self)              # AI からの操作（揺れを探す・ならす・外す）。読むだけの道具とは分けてある
         self.flick_checks, self.flick_checking, self.sheet_busy = {}, False, False     # ならした結果の検査（v1.65.0。起動している間だけ覚える）
         self.vars = {}
         for key, val in DEFAULTS.items():
@@ -17068,6 +17077,7 @@ class App:
         data["last_list"] = list(self.files) or list(self.prev_list)
         data["last_list_restore"] = bool(self.prev_auto)
         data[MCP_SETTING] = self.mcp is not None          # AI とつなぐ（ベータ）のオン・オフ
+        data[MCP_ACT_SETTING] = bool(self.mcp_act)        # AI に操作も許すか
         if self.flick_keep:                   # 「まとめてやり直す」で、前の直しに戻した所（v1.62.1）
             data["flick_keep"] = self.flick_keep
         try:      # 書いている途中で止まっても壊れないよう、別名で書いてから入れ替える
@@ -17085,7 +17095,8 @@ class App:
         rec, asst = self.recorder, self.assistant
         want = bool(self.running or self._covering
                     or (rec is not None and (rec.job or getattr(rec, "importing", False) or getattr(rec, "streak_job", None)))
-                    or (asst is not None and asst.scan_job) or self.flick_scan_job or self.head_job or self.flick_redoing())
+                    or (asst is not None and asst.scan_job) or self.flick_scan_job or self.head_job or self.flick_redoing()
+                    or self.mcp_acts.busy())
         if want != self._awake:
             self._awake = want
             keep_awake(want)
@@ -17153,6 +17164,7 @@ class App:
             rec.stop_player()
             rec.save_settings()
         self.save_settings()
+        self.mcp_acts.shutdown()
         if self.mcp is not None:
             self.mcp.close()
         self.root.destroy()
@@ -17347,7 +17359,7 @@ class App:
             raise box["e"]
         return box["r"]
 
-    def mcp_snapshot(self, name, video):
+    def mcp_snapshot(self, name, video, direct=None):
         """画面の側で、今の状態を写し取る（このあとの重い仕事は、別のスレッドで行う）"""
         self.mcp_count += 1
         self.mcp_last = f"{name}（{time.strftime('%H:%M:%S')}）"
@@ -17361,7 +17373,10 @@ class App:
              "tab": "録画" if self.pages.index("current") == self.pages.index(self.tab_rec) else "エンコード"}
         p, err = None, ""
         v = "" if video is None else str(video).strip()
-        if not self.files:
+        if direct is not None:               # 試しの番号から決まった動画
+            p = direct if direct in self.files else None
+            err = "" if p else "その試しの動画は、もう一覧にありません。"
+        elif not self.files:
             err = "エンコードの一覧に、動画が 1本もありません。"
         elif not v:
             p = s["sel"]
@@ -17382,8 +17397,21 @@ class App:
         return s
 
     def mcp_call(self, name, args):
-        """AI から届いた操作 1つ（窓口のスレッドで動く）。どれも読むだけ"""
-        s = self.mcp_main(lambda: self.mcp_snapshot(name, args.get("video")))
+        """AI から届いた操作 1つ（窓口のスレッドで動く）。操作の道具（MCP_ACT_NAMES）のほかは、どれも読むだけ"""
+        if name in MCP_ACT_NAMES:
+            return self.mcp_acts.call(name, args)
+        trial = None
+        if str(args.get("trial") or "").strip():          # 採用前の試しを見る（v1.68.0）
+            if name not in ("check_flicker_fix", "get_fix_sheet", "get_brightness"):
+                return mcp_text("trial（試しの番号）は、check_flicker_fix・get_fix_sheet・get_brightness で使えます。", True)
+            trial = self.mcp_acts.trial(args.get("trial"))
+            if trial is None:
+                return mcp_text(f"その試しはありません：{args.get('trial')}（採用したか、捨てたか、ソフトを開き直したあとです）", True)
+        s = self.mcp_main(lambda: self.mcp_snapshot(name, args.get("video"), trial["path"] if trial else None))
+        if trial and s.get("path"):
+            s["fixes"] = [(trial["s"], trial["e"], trial["tmp"])]
+            if not str(args.get("position") or "").strip():
+                args = dict(args, position=str(trial["s"]))
         base = os.path.basename
 
         def info(p):
@@ -17446,8 +17474,10 @@ class App:
             return mcp_text("このパソコンの Python に Pillow・numpy が無いので、絵と数字は出せません。", True)
         if name == "list_flicker_candidates":
             if s["scan"] is None:
-                return mcp_text(f"{base(p)} は、まだ調べていません。テープ工房の「明るさの揺れ」のタブの「動画全体から探す…」を、"
-                                "人に押してもらってください（ソフトを起動している間だけ、結果を覚えています）。")
+                return mcp_text(f"{base(p)} は、まだ調べていません。" + (
+                    "scan_flicker で調べられます（時間がかかるので、仕事の番号が返ります）。" if self.mcp_act else
+                    "テープ工房の「明るさの揺れ」のタブの「動画全体から探す…」を、人に押してもらってください"
+                    "（ソフトを起動している間だけ、結果を覚えています）。"))
             cands = flick_candidates(s["scan"])
             kinds = flick_kinds(s["scan"], cands)
             fps = i["fps"] if i else 30000 / 1001
@@ -17494,11 +17524,12 @@ class App:
                 res = self.flick_check_one(p, a, b, fp, s["ffmpeg"], s["ffprobe"], st)
                 img = flick_sheet(s["ffmpeg"], p, a, b, fp, st[0], st[1], st[2], res, fps, base(p))
                 self.mcp_q.put((self.refresh_flick_marks, {}, threading.Event()))
-                return {"content": [{"type": "text", "text": f"{base(p)} #{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）［{flick_info_text(fp)}］\n" + flick_check_text(res, fps)
+                return {"content": [{"type": "text", "text": (f"試し {trial['id']}（まだ採用していません）：" if trial else "") + f"{base(p)} #{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）［{flick_info_text(fp)}］\n" + flick_check_text(res, fps)
                                      + "\n絵は上から、要確認のコマ（点数の悪い順）→ 場面の頭 → 前後の差が大きい順。左から：ならす前・ならした後・差を強調した絵（灰 ＝ 同じ）・縁の拡大（上の端・左の端。前／後）。"},
                                     {"type": "image", "data": base64.b64encode(_sheet_jpeg(img)).decode("ascii"), "mimeType": "image/jpeg"}],
                         "isError": False}
-            lines = [f"動画：{base(p)}・ならした範囲 {len(fixes)} つ（検査は目安。見るだけで、何も変えていません）"]
+            lines = [f"動画：{base(p)}・" + (f"試し {trial['id']}（まだ採用していません）" if trial else f"ならした範囲 {len(fixes)} つ")
+                     + "（検査は目安。見るだけで、何も変えていません）"]
             for a, b, fp in fixes:
                 try:
                     res = self.flick_check_one(p, a, b, fp, s["ffmpeg"], s["ffprobe"], st)
@@ -18306,6 +18337,8 @@ MCP_BRIGHT_MAX = 20.0              # get_brightness で 1回に読む長さ（�
 _MCP_VIDEO = {"type": "string", "description": "動画。一覧の番号（1 から）か、ファイル名の一部。省くと、今選んでいる動画"}
 _MCP_POS = {"type": "string", "description": "位置。コマ番号（例 70029）か時間（例 38:56.6、1:02:03）"}
 
+_MCP_TRIAL = {"type": "string", "description": "試しの番号（make_fix の結果に出る。例 T1）。付けると、採用前の試しの ならした動画を見る（video は要らない）"}
+
 
 def _mcp_tool(name, text, props=None, need=()):
     return {"name": name, "description": text,
@@ -18327,10 +18360,10 @@ MCP_TOOLS = [
                                 "数字で受け取る。明るさの揺れを調べる用。範囲が「揺れをならす範囲」と重なるときは、ならした後の値も並ぶ。"
                                 "位置は 1コマほどずれることがある（目安）。",
               {"video": _MCP_VIDEO, "position": _MCP_POS,
-               "seconds": {"type": "number", "description": f"読む長さ（秒）。省くと 4。上限 {MCP_BRIGHT_MAX:g}"}},
-              ("position",)),
+               "seconds": {"type": "number", "description": f"読む長さ（秒）。省くと 4。上限 {MCP_BRIGHT_MAX:g}"},
+               "trial": _MCP_TRIAL}),
     _mcp_tool("list_flicker_candidates", "「動画全体から、明るさの揺れを探す」の結果（候補の位置・飛びの数・大きさ・見立て）を読む。"
-                                         "まだ調べていない動画では、その旨が返る（調べるのは、人がソフトの画面で行う）。",
+                                         "まだ調べていない動画では、その旨が返る（調べるのは、人がソフトの画面で行うか、scan_flicker）。",
               {"video": _MCP_VIDEO}),
     _mcp_tool("get_record_log", "動画の横にある録画の記録（.録画の記録.json）を読む：コマ数、足したコマ・落としたコマ、"
                                 "音声とのずれ、書き込みの遅れ、テープの終わりの候補など。長い一覧は頭だけ。",
@@ -18340,17 +18373,30 @@ MCP_TOOLS = [
                                    "position を省くと、その動画の ならした範囲の全部（範囲ごとに悪い順で 12 コマまで）。position を付けると、そのコマの判定と数字（要確認でなくても）を"
                                    "先頭に出し、その範囲の要確認のコマを全部出す。目安で、絵が大きく動く所・切りかわりの近くは調べていない。"
                                    "見るだけで、ならし直したり範囲を変えたりはしない。",
-              {"video": _MCP_VIDEO, "position": dict(_MCP_POS, description="ならした範囲の中の位置（コマ番号か時間）。省くと、全部の範囲")}),
+              {"video": _MCP_VIDEO, "position": dict(_MCP_POS, description="ならした範囲の中の位置（コマ番号か時間）。省くと、全部の範囲"),
+               "trial": _MCP_TRIAL}),
     _mcp_tool("get_fix_sheet", "ならした範囲 1つの確認シートを絵で受け取る：8 コマまで（要確認のコマ → 場面の頭 → 前後の差が大きい順）、1コマにつき"
                                "「ならす前／ならした後／差を強調した絵／縁の拡大（上の端・左の端）」。コマ番号と明るさの数字つき。",
-              {"video": _MCP_VIDEO, "position": dict(_MCP_POS, description="ならした範囲の中の位置（コマ番号か時間）")}, ("position",)),
+              {"video": _MCP_VIDEO, "position": dict(_MCP_POS, description="ならした範囲の中の位置（コマ番号か時間）。trial を付けたときは省ける"),
+               "trial": _MCP_TRIAL}),
     _mcp_tool("get_candidate_sheet", "ある位置の前後の確認シートを絵で受け取る：直前・頭・+1・+3・+8・+15 コマの絵と、フィールドごとの明るさの折れ線。"
                                      "揺れの候補が、フェード・重ね合わせ・点滅なのか、本当の揺れなのかを見分ける用（list_flicker_candidates の候補の頭を渡す）。",
               {"video": _MCP_VIDEO, "position": _MCP_POS}, ("position",)),
 ]
-MCP_GUIDE = ("テープ工房（VHS の録画・補正・エンコードのソフト）の状態を読むための道具です。どれも読むだけで、設定や動画は変えません。"
-             "設定を変えたいときは、値を提案して、人にソフトの画面で入れてもらってください。"
+MCP_GUIDE = ("テープ工房（VHS の録画・補正・エンコードのソフト）の道具です。get_・list_・check_ で始まる道具は読むだけで、設定や動画は変えません。"
+             "scan_flicker・make_fix・apply_fix・discard_fix・remove_fix・get_job は、明るさの揺れを探す・ならす操作で、"
+             "人が「AI連携」の窓で「AIに操作も許す」に印を入れている間だけ使えます（元の録画ファイルは変えません）。"
+             "補正の設定を変えたいときは、値を提案して、人にソフトの画面で入れてもらってください。"
              "ソフトが起動していて、右上の「AI連携…」がオンの間だけ使えます。")
+
+
+def read_mcp_act_setting():
+    """設定ファイルに入っている「AI に操作も許す」のオン・オフ（無ければ切）"""
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            return bool(json.load(f).get(MCP_ACT_SETTING))
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def read_mcp_setting():
@@ -18410,10 +18456,10 @@ def mcp_answer(msg):
     elif method == "ping":
         res = {}
     elif method == "tools/list":
-        res = {"tools": MCP_TOOLS}
+        res = {"tools": MCP_TOOLS + MCP_ACT_TOOLS}
     elif method == "tools/call":
         name, args = params.get("name"), params.get("arguments")
-        if name not in [t["name"] for t in MCP_TOOLS]:
+        if name not in [t["name"] for t in MCP_TOOLS + MCP_ACT_TOOLS]:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"Unknown tool: {name}"}}
         res = mcp_forward(name, args if isinstance(args, dict) else {})
     else:
@@ -18465,6 +18511,381 @@ def mcp_jpeg(imgs, h=480):
     buf = io.BytesIO()
     out.save(buf, "JPEG", quality=92)
     return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+# ---------- AI連携：操作の道具（v1.68.0。揺れを探す・試しにならす・採用する・捨てる・範囲を外す）
+# 読むだけの道具とは分けてある。外すときは、この節と、MCP_ACT_ の付いた行・McpActs を使っている行を消す。
+# ・「AI連携」の窓の「AIに操作も許す」に印がある間だけ動く（はじめは切）
+# ・計算は、画面のボタンと同じ関数（flick_scan・flick_make）を呼ぶだけ。元の録画ファイルは変えない・消さない
+# ・画面で選んでいる動画・位置は変えない。AI が変えたことは、日時つきで MCP_ACT_LOG に残す
+MCP_ACT_SETTING = "mcp_act"
+MCP_ACT_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "avs_maker_AIの操作の記録.txt")
+MCP_TRIAL_MAX = 8                  # 採用前の試しを、同時に持てる数
+
+
+def _mcp_act(name, text, props=None, need=(), destructive=False):
+    return {"name": name, "description": text,
+            "inputSchema": {"type": "object", "properties": props or {}, "required": list(need)},
+            "annotations": {"readOnlyHint": False, "destructiveHint": bool(destructive), "openWorldHint": False}}
+
+
+_MCP_TID = {"type": "string", "description": "試しの番号（make_fix の結果に出る。例 T1）"}
+MCP_ACT_TOOLS = [
+    _mcp_act("scan_flicker", "動画全体から、明るさの揺れの候補を探す（画面の「動画全体から探す…」と同じ処理）。時間がかかるので、すぐ仕事の番号を返す。"
+                             "進み具合と結果は get_job、候補の一覧は list_flicker_candidates で読む。動画・設定は変えない。",
+             {"video": _MCP_VIDEO, "again": {"type": "boolean", "description": "もう調べてある動画を、調べ直すとき true"}}),
+    _mcp_act("make_fix", "範囲を、試しにならす（画面の「この範囲をならす…」と同じ計算）。まだ採用しない：エンコードにも一覧にも影響しない。"
+                         "すぐ仕事の番号を返す。出来たら get_job に、試しの番号・細かい動きの前→後・倍率・注意文・つなぎ目の段差（%）が出る。"
+                         f"1回に {FLICK_MAX_SEC:.0f} 秒まで。揺れていない所から始めて、揺れていない所で終える。"
+                         "もうある範囲と重なるときは、どれと重なるかを返して止まる（置きかえるなら replace=true）。"
+                         "試しは get_fix_sheet・check_flicker_fix・get_brightness に trial を付けて見てから、apply_fix か discard_fix。",
+             {"video": _MCP_VIDEO, "start": dict(_MCP_POS, description="範囲の頭。コマ番号か時間"),
+              "end": dict(_MCP_POS, description="範囲の終わり（このコマまで）。コマ番号か時間"),
+              "mode": {"type": "string", "enum": [k for k, _ in FLICK_MODES],
+                       "description": "直し方。flat ＝ 地が 1色の場面（白い地に字が流れる など）／ picture ＝ 絵のある場面"},
+              "replace": {"type": "boolean", "description": "重なる範囲を、この試しで置きかえるとき true（採用したときに、重なる範囲は一覧から外れ、その ならした動画は消える）"}},
+             ("start", "end", "mode")),
+    _mcp_act("apply_fix", "試しを採用する（画面の「この直しを使う」と同じ）。範囲が一覧に入り、エンコードのとき、その範囲だけ ならした動画に差しかわる。"
+                          "同じ範囲の前の ならした動画と、replace=true で作った試しの「重なる範囲」の ならした動画は、入れかわって消える。",
+             {"trial": _MCP_TID}, ("trial",), True),
+    _mcp_act("discard_fix", "試しを捨てる（試しの ならした動画を消す。一覧・エンコードは、もとから変わっていない）。", {"trial": _MCP_TID}, ("trial",)),
+    _mcp_act("remove_fix", "範囲を、揺れをならす一覧から外す（エンコードで、元の絵がそのまま使われる）。ならした動画は残す"
+                           "（delete_file=true のときだけ消す）。元の録画ファイルは変えない。",
+             {"video": _MCP_VIDEO, "position": dict(_MCP_POS, description="外す範囲の中の位置（コマ番号か時間）"),
+              "delete_file": {"type": "boolean", "description": "ならした動画（.明るさ直し_….avi）も消すとき true"}}, ("position",), True),
+    _mcp_act("get_job", "scan_flicker・make_fix の仕事の、進み具合と結果を読む。", {"job": {"type": "string", "description": "仕事の番号（例 J1）。省くと、いちばん新しい仕事"}}),
+]
+MCP_ACT_NAMES = tuple(t["name"] for t in MCP_ACT_TOOLS)
+MCP_ACT_OFF = ("「AIに操作も許す」が切なので、この操作はできません（読むだけの道具は使えます）。"
+               "使うときは、人に、テープ工房の右上の「AI連携…」の窓で「AIに操作も許す」に印を入れてもらってください。")
+
+
+class McpActs:
+    """AI からの操作（v1.68.0）。窓口のスレッドから呼ばれる。画面の部品に触る所は、app.mcp_main で画面のスレッドに渡す"""
+    def __init__(self, app):
+        self.app, self.jobs, self.trials, self.nj, self.nt = app, {}, {}, 0, 0
+
+    # ----- 共通
+    def busy(self):
+        return any(j["state"] == "running" for j in self.jobs.values())
+
+    def trial(self, tid):
+        return self.trials.get(str(tid or "").strip().upper())
+
+    def log(self, text):
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {text}"
+        self.app.mcp_act_last = line
+        try:
+            with open(MCP_ACT_LOG, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+    def stop_jobs(self):
+        for j in self.jobs.values():
+            j["stop"] = True
+
+    def shutdown(self):
+        """ソフトを閉じるとき：仕事を止め、採用していない試しを消す"""
+        self.stop_jobs()
+        for t in list(self.trials.values()):
+            try:
+                os.remove(t["tmp"])
+            except OSError:
+                pass
+        self.trials.clear()
+
+    def later(self, fn):
+        self.app.mcp_q.put((fn, {}, threading.Event()))
+
+    def state(self, p):
+        """画面の側の、今の様子（画面のスレッドで読む）"""
+        app = self.app
+        w = app.flick_win
+        return {"scan": bool(app.flick_scan_job), "redo": bool(app.flick_redoing()), "enc": bool(app.running),
+                "win": bool(w and w.path == p), "has_scan": p in app.flick_scans,
+                "flicks": [tuple(x) for x in app.flicks.get(p, [])]}
+
+    def in_use(self, st, what):
+        """同じ処理が画面の側で動いているときの文（無ければ空）"""
+        if self.busy():
+            j = [k for k, v in self.jobs.items() if v["state"] == "running"][0]
+            return f"使用中：AI連携の別の仕事（{j}）が動いています。get_job で終わりを待ってください。"
+        if st["redo"]:
+            return "使用中：画面で「ならした所を、まとめてやり直す」が動いています。終わってから頼んでください。"
+        if "win" in what and st["win"]:
+            return "使用中：画面で、この動画の「明るさの揺れをならす」の窓が開いています。閉じてから頼んでください。"
+        if "scan" in what and st["scan"]:
+            return "使用中：画面で「動画全体から探す」（か、見本の書き出し）が動いています。終わってから頼んでください。"
+        if "enc" in what and st["enc"]:
+            return "使用中：エンコード中です（使っている ならした動画を、途中で入れかえないため）。終わってから頼んでください。"
+        return ""
+
+    def new_job(self, kind, path, label):
+        self.nj += 1
+        jid = f"J{self.nj}"
+        self.jobs[jid] = {"id": jid, "kind": kind, "path": path, "label": label, "state": "running", "frac": 0.0,
+                          "note": "", "result": "", "stop": False, "t0": time.time(), "t1": None}
+        for k in sorted(self.jobs, key=lambda x: int(x[1:]))[:-20]:          # 古い仕事の記録は 20 個まで
+            if self.jobs[k]["state"] != "running":
+                del self.jobs[k]
+        return self.jobs[jid]
+
+    def end_job(self, job, state, result):
+        job["state"], job["result"], job["t1"] = state, result, time.time()
+
+    def call(self, name, args):
+        app = self.app
+        s = app.mcp_main(lambda: app.mcp_snapshot(name, args.get("video")))
+        if not app.mcp_act:
+            return mcp_text(MCP_ACT_OFF, True)
+        if not HAS_PREVIEW:
+            return mcp_text("このパソコンの Python に Pillow・numpy が無いので、この操作はできません。", True)
+        return getattr(self, "do_" + name)(args, s)
+
+    def video(self, s):
+        """(動画, 長さなど) か、できない理由の文"""
+        if s["err"] or not s["path"]:
+            return s["err"] or "動画を選べませんでした。"
+        if not s["ffmpeg"]:
+            return "ffmpeg が見つかりません（テープ工房の「④ エンコード」の「通常用ffmpeg」）。"
+        p = s["path"]
+        i = s["finfo"].get(p) or probe_video(s["ffprobe"], p)
+        if not i:
+            return f"{os.path.basename(p)} の長さを調べられませんでした。"
+        return p, i
+
+    # ----- 探す
+    def do_scan_flicker(self, args, s):
+        v = self.video(s)
+        if isinstance(v, str):
+            return mcp_text(v, True)
+        p, i = v
+        app, base = self.app, os.path.basename(p)
+        st = app.mcp_main(lambda: self.state(p))
+        use = self.in_use(st, ("scan",))
+        if use:
+            return mcp_text(use, True)
+        if st["has_scan"] and not args.get("again"):
+            return mcp_text(f"{base} は、もう調べてあります。list_flicker_candidates で候補を読めます（調べ直すなら again=true）。")
+        job = self.new_job("scan", p, f"動画全体から、明るさの揺れを探す：{base}")
+        threading.Thread(target=self.scan_work, args=(job, s["ffmpeg"], p, i["nframes"]), daemon=True).start()
+        return mcp_text(f"仕事 {job['id']} を始めました：{job['label']}（{i['nframes']} コマ）。get_job で進み具合と結果を読めます。")
+
+    def scan_work(self, job, ff, p, nframes):
+        app = self.app
+        try:
+            res = flick_scan(ff, p, nframes, progress=lambda f: job.update(frac=float(f)), stop=lambda: job["stop"])
+            cands = flick_candidates(res)
+            kinds = [k[0] for k in flick_kinds(res, cands)]
+
+            def done():
+                app.flick_scans[p] = res
+                app.update_flick_button()
+                w = app.flick_scan_win
+                if w and w.path == p and not w.job:
+                    try:
+                        w.show_result()
+                    except Exception:
+                        pass
+            self.later(done)
+            self.end_job(job, "done", f"候補 {len(cands)} か所（揺れらしい {kinds.count('flick')}・場面の頭だけ {kinds.count('head')}・"
+                                      f"切りかわり・動き・演出らしい {kinds.count('other')}。目安）。list_flicker_candidates で一覧を読めます。")
+            self.log(f"探した  {os.path.basename(p)}  候補 {len(cands)} か所")
+        except InterruptedError:
+            self.end_job(job, "stopped", "途中で止めました。")
+        except Exception as ex:
+            self.end_job(job, "error", str(ex) if isinstance(ex, RuntimeError) else type(ex).__name__)
+
+    # ----- 試しにならす
+    def do_make_fix(self, args, s):
+        v = self.video(s)
+        if isinstance(v, str):
+            return mcp_text(v, True)
+        p, i = v
+        app, base, fps = self.app, os.path.basename(p), i["fps"]
+        mode = str(args.get("mode") or "")
+        if mode not in [k for k, _ in FLICK_MODES]:
+            return mcp_text("mode（直し方）は、flat（地が 1色の場面）か picture（絵のある場面）です。", True)
+        try:
+            a = int(parse_position(str(args.get("start", "")), fps, i["nframes"]))
+            b = int(parse_position(str(args.get("end", "")), fps, i["nframes"]))
+        except ValueError as e:
+            return mcp_text(f"start・end が読めません：{e}", True)
+        a, b = max(0, a), min(i["nframes"] - 1, b)
+        if b < a:
+            return mcp_text("end が、start より前になっています。", True)
+        sec = (b - a + 1) / fps
+        if sec > FLICK_MAX_SEC:
+            return mcp_text(f"この範囲は {fmt_dur(sec)} あります。1回にならせるのは {FLICK_MAX_SEC:.0f} 秒までです。揺れている所の前後だけの、短い範囲にしてください。", True)
+        st = app.mcp_main(lambda: self.state(p))
+        use = self.in_use(st, ("win",))
+        if use:
+            return mcp_text(use, True)
+        over = sorted(x for x in st["flicks"] if x != (a, b) and x[0] <= b and a <= x[1])
+        if over and not args.get("replace"):
+            u0, u1 = min([a] + [x[0] for x in over]), max([b] + [x[1] for x in over])
+            return mcp_text("もうある「揺れをならす範囲」と重なっています：" + "、".join(f"#{x} 〜 #{y}（{fmt_tc(x, fps)} 〜 {fmt_tc(y, fps)}）" for x, y in over)
+                            + f"。\n何も作っていません。重ならない範囲にするか、置きかえるなら replace=true を付けてください"
+                              f"（採用したときに、重なる範囲は一覧から外れ、その ならした動画は消えます。全部を合わせた範囲は #{u0} 〜 #{u1}）。", True)
+        if len(self.trials) >= MCP_TRIAL_MAX:
+            return mcp_text(f"採用していない試しが {len(self.trials)} つあります（{'・'.join(sorted(self.trials))}）。apply_fix か discard_fix で片づけてから頼んでください。", True)
+        self.nt += 1
+        tid = f"T{self.nt}"
+        tmp = f"{flick_path(p, a, b)}.{os.getpid()}-ai{self.nt}.part"
+        name = dict(FLICK_MODES)[mode].split("（")[0]
+        job = self.new_job("make", p, f"試しにならす：{base} #{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}・{b - a + 1} コマ）・直し方 {name}")
+        t = {"id": tid, "path": p, "s": a, "e": b, "mode": mode, "tmp": tmp, "replaces": over, "fps": fps,
+             "again": (a, b) in st["flicks"] and flick_ready(p, a, b)}
+        threading.Thread(target=self.make_work, args=(job, t, s["ffmpeg"], s["ffprobe"], i["nframes"]), daemon=True).start()
+        return mcp_text(f"仕事 {job['id']} を始めました：{job['label']}。出来ると、試しの番号 {tid} で見られます。get_job で進み具合と結果を読めます。")
+
+    def make_work(self, job, t, ff, probe, nframes):
+        p, a, b = t["path"], t["s"], t["e"]
+        try:
+            st = flick_stream(probe or "ffprobe", p)
+            if isinstance(st, str):
+                raise RuntimeError(st)
+            res = flick_make(ff, p, a, b, nframes, st[0], st[1], st[2], t["tmp"], mode=t["mode"], want_shots=False,
+                             progress=lambda f, note: job.update(frac=float(f), note=str(note)), stop=lambda: job["stop"])
+            text, _ = flick_result_text(res)
+            self.trials[t["id"]] = t
+            fps = t["fps"]
+            extra = ""
+            if t["again"]:
+                extra += "この範囲には、もう ならした動画があります。採用すると、今のものと入れかわります。\n"
+            if t["replaces"]:
+                extra += ("採用すると、重なる範囲（" + "、".join(f"#{x} 〜 #{y}" for x, y in t["replaces"])
+                          + "）は一覧から外れ、その ならした動画は消えます。\n")
+            self.end_job(job, "done", f"試し {t['id']}：{os.path.basename(p)} #{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）\n{text.rstrip()}\n"
+                                      f"つなぎ目の段差（範囲の端で、明るさを変えた量）：{res['edge'] * 100:.1f}%\n{extra}"
+                                      f"まだ採用していません。get_fix_sheet・check_flicker_fix・get_brightness に trial={t['id']} を付けると見られます。"
+                                      f"よければ apply_fix、やめるなら discard_fix。")
+            self.log(f"試しを作った  {t['id']}  {os.path.basename(p)}  #{a}〜#{b}  {t['mode']}")
+        except InterruptedError:
+            self.end_job(job, "stopped", "途中で止めました（何も変えていません）。")
+        except Exception as ex:
+            try:
+                os.remove(t["tmp"])
+            except OSError:
+                pass
+            self.end_job(job, "error", "できませんでした：" + (str(ex) if isinstance(ex, RuntimeError) else type(ex).__name__))
+
+    # ----- 採用する・捨てる・外す
+    def do_apply_fix(self, args, s):
+        t = self.trial(args.get("trial"))
+        if t is None:
+            return mcp_text(f"その試しはありません：{args.get('trial')}（採用したか、捨てたか、ソフトを開き直したあとです）", True)
+        app, p, a, b, fps = self.app, t["path"], t["s"], t["e"], t["fps"]
+
+        def go():
+            if p not in app.files:
+                return "この動画は、もう一覧にありません。"
+            use = self.in_use(self.state(p), ("win", "enc"))
+            if use:
+                return use
+            fl = [tuple(x) for x in app.flicks.get(p, [])]
+            over = [x for x in fl if x != (a, b) and x[0] <= b and a <= x[1]]
+            more = [x for x in over if x not in t["replaces"]]
+            if more:
+                return ("試しを作ったあとで、重なる範囲が増えています（" + "、".join(f"#{x} 〜 #{y}" for x, y in more)
+                        + "）。採用していません。discard_fix で捨てて、作り直してください。")
+            if not os.path.exists(t["tmp"]):
+                return "試しの ならした動画が見つかりません。作り直してください。"
+            try:
+                os.replace(t["tmp"], flick_path(p, a, b))
+            except OSError:
+                return "使用中：ならした動画を置けませんでした（同じ範囲の前の動画を、ほかで開いているようです）。少し待って、もう一度頼んでください。"
+            if (a, b) not in fl:
+                app.flicks[p] = fl + [(a, b)]
+            app.flick_replaced(p, over)
+            app.flick_changed(f"AI連携：明るさの揺れをならす範囲を採用しました（{os.path.basename(p)} #{a} 〜 #{b}）。")
+            app.scan_marks()
+            app.save_settings()
+            return over
+        r = app.mcp_main(go)
+        if isinstance(r, str):
+            return mcp_text(r, True)
+        self.trials.pop(t["id"], None)
+        gone = ("・置きかえた範囲 " + "、".join(f"#{x}〜#{y}" for x, y in r)) if r else ""
+        self.log(f"採用した  {t['id']}  {os.path.basename(p)}  #{a}〜#{b}  {t['mode']}{gone}")
+        return mcp_text(f"採用しました：{os.path.basename(p)} #{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）。エンコードのとき、この範囲に ならした動画を使います。"
+                        + (f"\n重なっていた範囲（{'、'.join(f'#{x} 〜 #{y}' for x, y in r)}）は一覧から外し、その ならした動画は消しました。" if r else "")
+                        + "\ncheck_flicker_fix・get_fix_sheet で、出来上がりを確かめられます。やめるときは remove_fix。")
+
+    def do_discard_fix(self, args, s):
+        t = self.trial(args.get("trial"))
+        if t is None:
+            return mcp_text(f"その試しはありません：{args.get('trial')}", True)
+        try:
+            os.remove(t["tmp"])
+        except OSError:
+            pass
+        self.trials.pop(t["id"], None)
+        self.log(f"試しを捨てた  {t['id']}  {os.path.basename(t['path'])}  #{t['s']}〜#{t['e']}")
+        return mcp_text(f"試し {t['id']} を捨てました（一覧・エンコードは、もとから変わっていません）。")
+
+    def do_remove_fix(self, args, s):
+        v = self.video(s)
+        if isinstance(v, str):
+            return mcp_text(v, True)
+        p, i = v
+        app, fps = self.app, i["fps"]
+        try:
+            n = int(parse_position(str(args.get("position", "")), fps, i["nframes"]))
+        except ValueError as e:
+            return mcp_text(f"位置が読めません：{e}", True)
+        wipe = bool(args.get("delete_file"))
+
+        def go():
+            use = self.in_use(self.state(p), ("win", "enc"))
+            if use:
+                return use
+            fl = [tuple(x) for x in app.flicks.get(p, [])]
+            hit = [x for x in fl if x[0] <= n <= x[1]]
+            if not hit:
+                return (f"コマ {n} を含む「揺れをならす範囲」はありません。今の範囲："
+                        + ("、".join(f"#{x} 〜 #{y}" for x, y in sorted(fl)) or "なし"))
+            a, b = hit[0]
+            app.flicks[p] = [x for x in fl if x != (a, b)]
+            left = os.path.exists(flick_path(p, a, b))
+            if wipe and left:
+                try:
+                    os.remove(flick_path(p, a, b))
+                    left = False
+                except OSError:
+                    pass
+            app.flick_changed(f"AI連携：明るさの揺れをならす範囲を外しました（{os.path.basename(p)} #{a} 〜 #{b}）。")
+            app.scan_marks()
+            app.save_settings()
+            return a, b, left
+        r = app.mcp_main(go)
+        if isinstance(r, str):
+            return mcp_text(r, True)
+        a, b, left = r
+        self.log(f"範囲を外した  {os.path.basename(p)}  #{a}〜#{b}" + ("" if left else "  ならした動画も消した"))
+        return mcp_text(f"外しました：{os.path.basename(p)} #{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）。エンコードでは、元の絵がそのまま使われます。"
+                        + ("ならした動画（ファイル）は残してあります（同じ範囲をもう一度ならして採用すると、入れかわります）。" if left and not wipe else
+                           "ならした動画は消せませんでした（残っています）。" if left else "ならした動画は、ありません（消しました・もともと無い）。"))
+
+    def do_get_job(self, args, s):
+        jid = str(args.get("job") or "").strip().upper()
+        if not self.jobs:
+            return mcp_text("まだ、仕事はありません。", True)
+        if not jid:
+            jid = max(self.jobs, key=lambda k: int(k[1:]))
+        j = self.jobs.get(jid)
+        if j is None:
+            return mcp_text(f"その仕事はありません：{jid}（今ある仕事：{'・'.join(sorted(self.jobs, key=lambda k: int(k[1:])))}）", True)
+        el = (j["t1"] or time.time()) - j["t0"]
+        word = {"running": "動いています", "done": "終わりました", "error": "失敗しました", "stopped": "止めました"}[j["state"]]
+        lines = [f"仕事 {jid}：{j['label']}", f"状態：{word}（{el:.0f} 秒）"]
+        if j["state"] == "running":
+            lines.append(f"進み具合：{j['frac'] * 100:.0f}%" + (f"・{j['note']}" if j["note"] else ""))
+            lines.append("少し待ってから、もう一度 get_job で読んでください。")
+        else:
+            lines.append(j["result"])
+        return mcp_text("\n".join(lines), j["state"] == "error")
 
 
 class McpServer:
@@ -18552,9 +18973,15 @@ class McpWindow:
                         command=self.toggle).pack(anchor="w", pady=(10, 2))
         self.state = ttk.Label(f, text="", wraplength=560, justify="left")
         self.state.pack(anchor="w")
+        self.v_act = tk.BooleanVar(value=bool(app.mcp_act))
+        ttk.Checkbutton(f, text="AIに操作も許す（明るさの揺れを探す・ならす・範囲を外す）", variable=self.v_act,
+                        command=self.toggle_act).pack(anchor="w", pady=(6, 0))
+        self.act_state = ttk.Label(f, text="", wraplength=560, justify="left", foreground=ui_color("muted"))
+        self.act_state.pack(anchor="w")
         ttk.Label(f, wraplength=560, justify="left", foreground=ui_color("muted"), text=(
-            "・AIができるのは、読むことだけです（状態・設定・1コマの絵・明るさの数字・揺れの候補・ならした結果の検査と確認シート・録画の記録）。\n"
-            "　設定・動画・録画を、AIが変えることはできません。\n"
+            "・ふだん、AIができるのは読むことだけです（状態・設定・1コマの絵・明るさの数字・揺れの候補・ならした結果の検査と確認シート・録画の記録）。\n"
+            "・「AIに操作も許す」に印がある間だけ、AIが、明るさの揺れを探す・試しにならす・採用する・範囲を外す、もできます。\n"
+            "　元の録画ファイルと、補正の設定・エンコード・録画を、AIが変えることはできません。AIが変えたことは、日時つきで記録に残ります。\n"
             "・AIに渡した内容（動画の名前・絵・設定）は、そのAIのサービスに送られます。\n"
             "・使えるのは、このソフトを起動していて、上がオンの間だけです。ほかのパソコンからは、つながりません。"
             )).pack(anchor="w", pady=(8, 8))
@@ -18563,7 +18990,7 @@ class McpWindow:
             "Claudeをいったん完全に終了して（通知領域のアイコンを右クリック→終了）、開き直します。\n"
             "ファイルの場所は、使い方ページの「AI連携」に書いてあります。\n"
             "（もうmcpServersがある場合は、その中に\"tape-kobo\"の所だけを足します）")).pack(anchor="w")
-        self.text = tk.Text(f, height=13, width=78, wrap="none")
+        self.text = tk.Text(f, height=9, width=78, wrap="none")
         self.text.insert("1.0", mcp_config_text())
         self.text.config(state="disabled")
         self.text.pack(anchor="w", pady=(6, 6))
@@ -18575,6 +19002,12 @@ class McpWindow:
         add_tips(w, {
             "AIから、このソフトの状態を読めるようにする":
                 "☑ の間だけ、このパソコンの中の AI のアプリから、このソフトの状態を読めます。\n外すと、すぐに読めなくなります。はじめは外れています。",
+            "AIに操作も許す（明るさの揺れを探す・ならす・範囲を外す）":
+                "☑ の間だけ、AI が、画面のボタンと同じ処理を呼べます：動画全体から揺れを探す・範囲を試しにならす・\n"
+                "その試しを採用する（「この直しを使う」と同じ）・試しを捨てる・範囲を一覧から外す。\n"
+                "元の録画ファイルは変えません。画面で選んでいる動画や位置も変えません。\n"
+                "AI が変えたことは、ソフトと同じフォルダの「avs_maker_AIの操作の記録.txt」に、日時つきで残ります。\n"
+                "外すと、動いている AI の仕事は止まります。はじめは外れています。",
             "この内容をコピー": "下の枠の内容を、クリップボードに入れます。AI のアプリの設定ファイルに貼ります。",
             "閉じる": "この窓を閉じます（オン・オフは、そのままです）。"})
         self.tick()
@@ -18584,8 +19017,24 @@ class McpWindow:
         self.v_on.set(self.app.mcp is not None)
         self.show()
 
+    def toggle_act(self):
+        app = self.app
+        app.mcp_act = bool(self.v_act.get())
+        if not app.mcp_act:
+            app.mcp_acts.stop_jobs()
+        app.schedule_save()
+        self.show()
+
     def show(self):
         app = self.app
+        acts = app.mcp_acts
+        if not app.mcp_act:
+            self.act_state.config(text="　切です（AIは、読むだけです）。")
+        else:
+            run = [j["id"] for j in acts.jobs.values() if j["state"] == "running"]
+            self.act_state.config(text="　入です。" + (f"動いている仕事：{'・'.join(run)}。" if run else "")
+                                  + (f"採用前の試し：{len(acts.trials)} つ。" if acts.trials else "")
+                                  + (f"\n　いちばん新しい記録：{app.mcp_act_last}" if app.mcp_act_last else ""))
         if app.mcp is not None:
             last = f"・いちばん新しい操作：{app.mcp_last}" if app.mcp_last else ""
             self.state.config(text=f"オンです。AIから届いた操作：{app.mcp_count} 回{last}", foreground=ui_color("good"))
