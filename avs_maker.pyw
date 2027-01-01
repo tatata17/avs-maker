@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.69.1"
+APP_VERSION = "1.70.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -3364,7 +3364,17 @@ def flick_scan(ffmpeg, path, nframes, progress=None, stop=None):
     m = len(cells) // 2 * 2
     cells[:m] = cells[:m].reshape(-1, 2, *cells.shape[1:])[:, ::-1].reshape(cells[:m].shape)
     return {"cells": cells, "mean": np.array(means, np.float32), "g": np.array(gs, np.float32),
-            "jump": np.array(jumps, bool), "flat": np.array(flats, np.float32)}
+            "jump": np.array(jumps, bool), "flat": np.array(flats, np.float32),
+            "read": len(means) // 2, "expect": int(nframes)}
+
+
+def scan_short_text(scan, fps=30000 / 1001):
+    """動画全体を読んだとき、途中から読めなかったら、その知らせの文（読めていれば ""）。v1.70.0"""
+    got, want = scan.get("read"), scan.get("expect")
+    if got is None or not want or got >= want - 5:
+        return ""
+    return (f"【注意】この動画は、{got:,} コマ目（{fmt_clock(got / fps)}）から先が読めませんでした（全部で {want:,} コマ・{fmt_clock(want / fps)} のはず）。"
+            "ファイルがこわれているか、途中までしか書かれていないようです。候補は、読めた所までのものです。")
 
 
 def flick_candidates(scan):
@@ -7600,6 +7610,49 @@ def load_rec_settings():
         return {}
 
 
+def settle_file(path, timeout=60.0):
+    """録れたファイルを、ディスクへ書き切らせる（Windows がメモリにためている分を書かせる。中身は変えない）。v1.70.0
+    戻り値：True = 書き切った ／ False = できなかった ／ None = 時間内に終わらなかった"""
+    box = {}
+
+    def work():
+        try:
+            fd = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            box["ok"] = True
+        except OSError as ex:
+            box["ok"], box["why"] = False, str(ex)
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(timeout)
+    return box.get("ok")
+
+
+READ_CHECK_AT = (0.25, 0.5, 0.75)     # 録画のあとに読んでみる位置（長さに対する割合）。ほかに、終わりの 2 秒手前
+
+
+def read_check(ffmpeg, path, seconds, timeout=40.0):
+    """録れたファイルの途中と終わり近くのコマを、実際に 1コマずつ読んでみる。v1.70.0
+    戻り値：[(位置の秒, 読めたか)]。調べられなければ []"""
+    if not ffmpeg or not seconds or seconds < 20:
+        return []
+    out = []
+    for t in [seconds * f for f in READ_CHECK_AT] + [seconds - 2.0]:
+        try:
+            r = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-ss", f"{t:.3f}", "-i", path, "-map", "0:v:0", "-frames:v", "1",
+                                "-vf", "scale=64:48", "-pix_fmt", "gray", "-f", "rawvideo", "-"],
+                               capture_output=True, timeout=timeout, creationflags=NOCONSOLE)
+            out.append((t, len(r.stdout) == 64 * 48))
+        except subprocess.TimeoutExpired:
+            out.append((t, False))
+        except OSError:
+            return []
+    return out
+
+
 def probe_recording(ffprobe, path):
     """録れたファイルの、映像のコマ数・長さと、音声の長さ（ずれを見るため）。分からない所は None"""
     out = {"frames": None, "vdur": None, "adur": None, "codec": None}
@@ -10102,8 +10155,20 @@ class RecordWindow:
                 lines.append(f"終わりの候補: {fmt_clock(tn['end_candidate_seconds'])} ごろ（ここから、{end_phrase(tn['end_candidate_kind'])}が続いていました。"
                              "目安です。ファイルは切っていません）")
             fp = find_tool("ffprobe", self.app.vars["ffmpeg"].get()) or self.app.tool("ffprobe")
+            job["flushed"] = settle_file(job["out"])
             if fp:
                 info = probe_recording(fp, job["out"])
+                want = info["vdur"] or (info["frames"] or 0) * 1001 / 30000
+                job["read_check"] = read_check(self.app.tool("ffmpeg"), job["out"], want)
+                badr = [t for t, ok in job["read_check"] if not ok]
+                if badr:
+                    job["bad"] = True
+                    lines.append("【注意】録れたファイルを読んでみたら、読めない所がありました: "
+                                 + "、".join(fmt_clock(t) for t in badr)
+                                 + "。ファイルがこわれているおそれがあります。テープを片づける前に、動画を再生して確かめてください")
+                elif job["read_check"]:
+                    lines.append("読めるかの確かめ: " + "、".join(fmt_clock(t) for t, _ in job["read_check"]) + " のコマを読めました"
+                                 + ("" if job["flushed"] else "（ディスクへ書き切ったかは、確かめられませんでした）"))
                 if info["frames"] is not None:
                     lines.append(f"映像: {info['frames']:,} コマ（29.97fps なら {info['frames'] * 1001 / 30000:.3f} 秒）・形式 {info['codec']}")
                 if info["vdur"] is not None and info["adur"] is not None:
@@ -10443,6 +10508,8 @@ class RecordWindow:
             "frames": to_int(p.get("frame")), "dup_frames": to_int(p.get("dup_frames")) or 0,
             "drop_frames": to_int(p.get("drop_frames")) or 0, "buffer_warnings": job["overflow"],
             "file_frames": info["frames"] if info else None,
+            "disk_flushed": job.get("flushed"),
+            "read_check": [[round(t, 1), bool(ok)] for t, ok in job.get("read_check") or []],
             "video_seconds": info["vdur"] if info else None, "audio_seconds": info["adur"] if info else None,
             "audio_start": ck.start, "audio_clock_drift": ck.drift, "audio_time_jumps": ck.gaps,
             "audio_clock_slope_per_hour": (ck.slope * 3600 if ck.slope is not None else None),
@@ -12889,6 +12956,9 @@ class FlickScanWindow:
         if num[2]:
             text += f"（場面の切りかわり・動きらしい候補：{num[2]} か所。下のチェックで出せます）"
         self.found = text + "。"
+        short = scan_short_text(scan)
+        if short:
+            self.found = short + "\n" + self.found
         self.draw_graph(scan)
         self.fill()
 
@@ -17745,6 +17815,8 @@ class App:
             word = {"flick": "揺れらしい", "head": "場面の頭だけ", "other": "切りかわり・動き・演出らしい"}
             ready = [(a, b) for a, b, _ in s["fixes"]]
             lines = [f"動画：{base(p)}・候補 {len(cands)} か所（目安。絵の側のものも混ざります）"]
+            if scan_short_text(s["scan"], fps):
+                lines.insert(0, scan_short_text(s["scan"], fps))
             for c, k in zip(cands, kinds):
                 fixed = "・ならした範囲と重なる" if any(a <= c[1] and c[0] <= b for a, b in ready) else ""
                 lines.append(f"  #{c[0]} 〜 #{c[1]}（{fmt_tc(c[0], fps)} 〜 {fmt_tc(c[1], fps)}）：飛び {c[2]} 回・最大 {c[3] * 100:.0f}%・"
@@ -19003,7 +19075,8 @@ class McpActs:
                     except Exception:
                         pass
             self.later(done)
-            self.end_job(job, "done", f"候補 {len(cands)} か所（揺れらしい {kinds.count('flick')}・場面の頭だけ {kinds.count('head')}・"
+            short = scan_short_text(res)
+            self.end_job(job, "done", (short + "\n" if short else "") + f"候補 {len(cands)} か所（揺れらしい {kinds.count('flick')}・場面の頭だけ {kinds.count('head')}・"
                                       f"切りかわり・動き・演出らしい {kinds.count('other')}。目安）。list_flicker_candidates で一覧を読めます。")
             self.log(f"探した  {os.path.basename(p)}  候補 {len(cands)} か所")
         except InterruptedError:
