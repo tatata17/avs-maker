@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.66.1"
+APP_VERSION = "1.66.2"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1442,12 +1442,15 @@ FLICK_P_LIFT = 30.0                # 合わせた式で、真っ黒がこれよ�
 FLICK_P_PLAIN = 0.75              # 区画のこの割合以上が同じ明るさ（まん中の値 ±10）なら、「ほとんど 1色の絵」として合わせる（v1.63.4）
 FLICK_P_JUMP = 0.025              # 帯ごとの合わせ方を使うのは、画面全体の明るさが、となりのフィールドからこの割合より大きく変わった所の前後だけ（v1.66.0）
 FLICK_P_JUMP_NEAR = 2             # その前後のフィールド数
+FLICK_P_MID = 0.05                # 帯ごとの合わせ方を使うのは、となりのフィールドとの比が、上下の帯どうしでこの割合より違うフィールドだけ（v1.66.2。0 で切れる）
+FLICK_P_SLOPE = 0.03              # 「傾きの手がかりがある」と見るのは、暗い所と明るい所で、となりのフィールドからの変わり方が、この割合より違うとき（v1.66.2）
+FLICK_P_SURE = 0.8                # 合った割合がこれより低いフィールドは、式の傾きを使わず、主な明るさでの倍率 1つで戻す（v1.66.2。0 で切れる）
 FLICK_P_BANDS = 8                # 1フィールドの途中で明るさが変わっているとき、上下に分ける帯の高さ（区画の行数）
 
 
 # 直し方の計算の版。ならした動画の中のコメントに書いておき、「まとめてやり直す」で、作り直しが要るかを見分ける（v1.62.0）。
 # 計算を変えて仕上がりが変わったら、その直し方のほうだけ、アプリの版に上げる（上げ忘れると、やり直しの対象にならない）
-FLICK_ALGO = {"flat": "1.52.0", "picture": "1.66.0"}
+FLICK_ALGO = {"flat": "1.52.0", "picture": "1.66.2"}
 FLICK_TAG = "flickfix"
 
 
@@ -1658,7 +1661,7 @@ def _flick_white(ref, y):
     return _flick_blur(_flick_median(g, 9, 1), 2.0, 1)[0]
 
 
-def flick_jumps(c, edges):
+def flick_jumps(c, edges, c3=None):
     """画面全体の明るさが急に変わったフィールドと、その前後（同じ場面の中）を True にして返す（v1.66.0）。
     「帯ごとの合わせ方」を使ってよい所。1フィールドの途中で明るさが変わるのは、揺れの始まりと終わりの 1〜2 枚だけなので、
     帯ごとの合わせ方は、そこだけで使う。前は、画面全体の式が合いにくい所（絵が重なって切りかわる終わり など）で何枚も続けて使われ、
@@ -1668,18 +1671,44 @@ def flick_jumps(c, edges):
     lv = np.log(np.maximum(c - 16.0, 8.0))
     lit = c > FLICK_P_BLACK
     d = np.zeros(n)
+    head = np.zeros(n, int)                            # そのフィールドが入っている場面の頭
+    for s0, s1 in zip(edges[:-1], edges[1:]):
+        head[s0:s1] = s0
     for lag in (1, 2):
         for i in range(lag, n):
+            if i - lag < head[i]:                      # 前の場面とは比べない（v1.66.2。前は、場面の頭をいつも「急に変わった所」にしていた。
+                continue                               # 場面の頭で明るさが動いていれば、同じ場面の次のフィールドとの比に出る）
             m = lit[i] & lit[i - lag]
             if int(m.sum()) >= 50:
                 d[i] = max(d[i], abs(float(np.median((lv[i] - lv[i - lag])[m]))))
     hot = d > FLICK_P_JUMP
-    hot[[int(x) for x in edges[:-1]]] = True          # 場面の頭（前の場面とは比べられない）
     out = np.zeros(n, bool)
     k = FLICK_P_JUMP_NEAR
     for s0, s1 in zip(edges[:-1], edges[1:]):
         for j in np.nonzero(hot[s0:s1])[0] + s0:
             out[max(s0, j - k):min(s1, j + k + 1)] = True
+    if c3 is not None and FLICK_P_MID > 0.0:
+        # そのうち、本当に「1フィールドの途中で明るさが変わっている」ものだけを残す（v1.66.2）：
+        # となり（前後 1・2 つ）のフィールドとの比を、上下の帯ごとに出して、帯どうしで違っているか。
+        # 画面全体が同じだけ変わっているフィールド（場面の頭で、全体が少し明るい など）では、帯ごとの式は要らない
+        nr = c3.shape[1]
+        hb = FLICK_P_BANDS
+        nb = max(1, nr // hb)
+        l3, t3 = np.log(np.maximum(c3 - 16.0, 8.0)), c3 > FLICK_P_BLACK
+        for i in np.nonzero(out)[0].tolist():
+            worst = 0.0
+            for j in (i - 2, i - 1, i + 1, i + 2):
+                if j < head[i] or j >= n or head[j] != head[i]:
+                    continue
+                r = []
+                for b in range(nb):
+                    lo, hi = b * hb, (nr if b == nb - 1 else (b + 1) * hb)
+                    m = t3[i, lo:hi] & t3[j, lo:hi]
+                    if int(m.sum()) >= 20:
+                        r.append(float(np.median((l3[i, lo:hi] - l3[j, lo:hi])[m])))
+                if len(r) >= 3:
+                    worst = max(worst, max(r) - min(r))
+            out[i] = worst > FLICK_P_MID
     return out
 
 
@@ -1748,7 +1777,8 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
     lift = np.zeros(n)                   # 今までの合わせ方で、真っ黒がどれだけ浮くことになるか（flick_doubt 用。v1.63.4）
     one = np.zeros(n, bool)              # ほとんど 1色の絵として合わせたフィールド（v1.63.4）
     rows = (np.arange(nr) + 0.5) / hb - 0.5
-    banded = flick_jumps(c, edges)       # 帯ごとの合わせ方を使ってよいフィールド（v1.66.0）
+    banded = flick_jumps(c, edges, c3)   # 帯ごとの合わせ方を使ってよいフィールド（v1.66.0）
+    whole = np.zeros((n, 2))             # 画面全体の式（倍率・ずれ。使えないときは 0）
 
     def corrected():
         out = np.empty_like(c3)
@@ -1774,6 +1804,7 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
                     w0, w1 = window(i, s0, s1)
                     ref = np.median(cc[w0:w1], axis=0)
                 a, b, q = _flick_fit(ref, c[i])
+                whole[i] = (a, b) if 0.4 < a < 2.5 else (0.0, 0.0)
                 lift[i] = a * 16.0 + b - 16.0
                 weak = _flick_weak(ref, c[i])
                 one[i] = weak is not None
@@ -1815,6 +1846,44 @@ def flick_curves(yg, ug, vg, pw, progress=None, stop=None):
                     G[i] = 1.0
         if rnd + 1 < rounds:
             cc = corrected()
+    if FLICK_P_SURE > 0.0:
+        # よく合っていないフィールド（絵が動いている・場面の頭で絵が寄っていく など）：式の「傾き」は当てにならない（v1.66.2）。
+        # 画面全体の明るさが急に変わった所の近く（banded）でなければ、主な明るさでの倍率だけを使い、暗い所を軸にした 1つの倍率で戻す
+        # （行ごとの違い・白の行ごとの比は使わない）。
+        # 前は、場面の頭から絵が動く場面で、ばらばらの傾きが出て、平らな色の中に縦の明るさの差ができていた
+        pv = FLICK_M_PIVOT
+        lvl, litc = np.log(np.maximum(c - 16.0, 8.0)), c > FLICK_P_BLACK
+        first = np.zeros(n, int)
+        for s0, s1 in zip(edges[:-1], edges[1:]):
+            first[s0:s1] = s0
+
+        def sloped(i):
+            """暗い所と明るい所で、となり（前後 1・2 つ。同じ場面）のフィールドからの変わり方が違うか ＝ 傾きの手がかりがあるか"""
+            for j in (i - 2, i - 1, i + 1, i + 2):
+                if j < first[i] or j >= n or first[j] != first[i]:
+                    continue
+                m = litc[i] & litc[j]
+                if int(m.sum()) < 50:
+                    continue
+                md = float(np.median(c[i][m]))
+                hi, lo = m & (c[i] > md) & (c[j] > md), m & (c[i] <= md) & (c[j] <= md)
+                if int(hi.sum()) >= 25 and int(lo.sum()) >= 25:
+                    dd = lvl[i] - lvl[j]
+                    if abs(float(np.median(dd[hi]) - np.median(dd[lo]))) > FLICK_P_SLOPE:
+                        return True
+            return False
+        for i in np.nonzero((Q < FLICK_P_SURE) & ~banded & ((np.abs(A - 1.0).max(1) > 1e-6) | (np.abs(B).max(1) > 1e-6)) & ~one)[0].tolist():
+            if sloped(i):                # 傾きの手がかりがある（暗い所と明るい所で、変わり方が違う）：今までどおり、式をそのまま使う
+                continue
+            lit = c[i] > FLICK_P_BLACK
+            ga, gb = whole[i]
+            if ga <= 0.0 or int(lit.sum()) < 50:
+                A[i], B[i], G[i], Wt[i] = 1.0, 0.0, 1.0, None
+                continue
+            mid = float(np.median(c[i][lit]))
+            k = (mid - pv) / max((mid - gb) / ga - pv, 8.0) if mid > pv + 8.0 else 1.0
+            k = min(max(k, 0.4), 2.5)
+            A[i], B[i], G[i], Wt[i] = k, pv * (1.0 - k), 1.0, None
     refw = np.zeros(n)
     for s0, s1 in zip(edges[:-1], edges[1:]):
         for i in range(s0, s1):
@@ -2172,13 +2241,21 @@ def _flick_lut(a, b, cw, rw, near=0.0, white=None):
     a, b = a[:, None].astype(np.float32), b[:, None].astype(np.float32)
     t = (lv - b) / a
     cm = a * FLICK_P_KNEE + b
-    if cw >= 250 and rw < 240:           # 白で頭打ちになったフィールド：頭打ちの所を、ふだんの白に
+    sat = cw >= 250 and rw < 240
+    if sat:                              # 白で頭打ちになったフィールド：頭打ちの所を、ふだんの白に
         cm, cw, white = np.minimum(cm, 225.0), 245.0, None
     if white is not None:
         cw = np.maximum(16.0 + (rw - 16.0) * np.asarray(white, np.float32)[:, None], cm + 20.0)
     if rw > FLICK_P_KNEE + 30 and float(np.min(cw - cm)) >= 20:
         hi = FLICK_P_KNEE + (lv - cm) * (rw - FLICK_P_KNEE) / (cw - cm)
-        t = np.where(lv > cm, np.minimum(hi, rw + 3.0), t)
+        if sat:
+            hi = np.minimum(hi, rw + 3.0)
+        else:
+            # 「白」（cw ＝ 明るいほうから 0.2% の所）より明るい所：白と同じ割合で戻す（v1.66.2）。
+            # 前は「ふだんの白 + 3」で頭打ちにしていて、暗い場面の小さな明るい物（月・牙 など。画面の 0.2% より小さい）が暗くなっていた
+            k = np.clip((rw - 16.0) / np.maximum(cw - 16.0, 8.0), 0.8, 1.25)
+            hi = np.where(lv > cw, rw + (lv - cw) * k, hi)
+        t = np.where(lv > cm, hi, t)
     return np.clip(t + 0.5, 0, 255).astype(np.uint8)
 
 
@@ -11930,6 +12007,7 @@ class ScrollColumn:
 #   帯 ＝ 直した量が、上下の行の並びから外れている（横の帯）。元にその帯が無い所だけ
 #   段 ＝ 元は前後のフィールドと同じ明るさなのに、ならした後だけ外れている
 #   小さい所 ＝ 画面のほとんどは変わっていないのに、小さな所（月・灯り・字 など）だけが大きく変わっている（v1.66.1）
+#   傾き ＝ 元は平らな色の面（縦に並ぶマスが同じ明るさ）なのに、後だけ、上と下で明るさが違う（v1.66.2）
 # どれも目安（絵が大きく動く所・場面の切りかわりの近くは、調べない）。
 FLICK_C_EDGE = 4.0          # 縁：これより大きく変わっていたら「要確認」
 FLICK_C_BAND = 4.0          # 帯：これより大きく外れていたら
@@ -11946,6 +12024,9 @@ FLICK_C_SPOT = 6.0          # 小さい所：ほかのマスより、これよ�
 FLICK_C_FEW = 0.03          # 小さい所：そういうマスが、画面のこの割合まで（これより多ければ、小さい所ではない）
 FLICK_C_SPOT1 = 9.0         # 小さい所：マスが 1つだけのときは、これより大きいときだけ数える
 FLICK_C_CUT = 0.4           # 場面の切りかわり：同じ側の前のフィールドから 12 より大きく変わったマスが、この割合より多い
+FLICK_C_TILT = 4.0          # 傾き：元は平らな色の面（縦に並ぶマス）の中で、後だけ、明るさの差がこれより大きくなっていたら（v1.66.2）
+FLICK_C_TILTN = 4           # 傾き：縦にこの数のマス（FLICK_C_STRIP 行ずつ）が続く面で見る
+FLICK_C_FLAT = 3.0          # 傾き：平らな面と見るのは、マスの中のばらつき・マスどうしの差が、これ以下のとき
 
 
 def _check_med(x, k, axis):
@@ -11963,7 +12044,7 @@ def flick_check(ffmpeg, path, s, e, fix, w, h, fps, stop=None):
     点数は 1 以上で「要確認」"""
     n, fh, st, sd = e - s + 1, h // 2, FLICK_C_STRIP, FLICK_C_SIDE
     ns = fh // st
-    rmax, rdo, mo, mf, cmax, cdo, co, cf = [], [], [], [], [], [], [], []
+    rmax, rdo, mo, mf, cmax, cdo, co, cf, cs = [], [], [], [], [], [], [], [], []
     cw = FLICK_C_CELL
     nc = (w - 2 * sd) // cw
     a, b = _flick_frames(ffmpeg, path, s, n, w, h, fps), _flick_frames(ffmpeg, fix, 0, n, w, h, fps)
@@ -11984,6 +12065,7 @@ def flick_check(ffmpeg, path, s, e, fix, w, h, fps, stop=None):
                 cmax.append(side.max((0, 1)))
                 cdo.append(np.concatenate([d[:ns * st, :sd], d[:ns * st, w - sd:]], 1).reshape(ns, st, 2 * sd).mean(1, dtype=np.float32))
                 co.append(o[:ns * st, sd:sd + nc * cw].reshape(ns, st, nc, cw).mean((1, 3), dtype=np.float32))
+                cs.append(o[:ns * st, sd:sd + nc * cw].reshape(ns, st, nc, cw).std((1, 3), dtype=np.float32))
                 cf.append(f[:ns * st, sd:sd + nc * cw].reshape(ns, st, nc, cw).mean((1, 3), dtype=np.float32))
     finally:
         a.close()
@@ -11992,7 +12074,7 @@ def flick_check(ffmpeg, path, s, e, fix, w, h, fps, stop=None):
     if m < 2 or m % 2:
         raise RuntimeError("ならした動画を読めませんでした")
     rmax, rdo, mo, mf = np.array(rmax), np.array(rdo), np.array(mo), np.array(mf)
-    cmax, cdo, co, cf = np.array(cmax), np.array(cdo), np.array(co), np.array(cf)
+    cmax, cdo, co, cf, cs = np.array(cmax), np.array(cdo), np.array(co), np.array(cf), np.array(cs)
     edge, band, step, spot, skip = np.zeros(m), np.zeros(m), np.zeros(m), np.zeros(m), np.zeros(m, bool)
     cut = np.zeros(m, bool)                                      # 場面の切りかわり（このフィールドから、次の場面）
     cut[2:] = (np.abs(co[2:] - co[:-2]) > 12.0).mean((1, 2)) > FLICK_C_CUT
@@ -12039,15 +12121,24 @@ def flick_check(ffmpeg, path, s, e, fix, w, h, fps, stop=None):
     hit = dev > FLICK_C_SPOT
     cnt, top = hit.sum((1, 2)), np.where(hit, dev, 0.0).max((1, 2))
     spot = np.where(calm & ((cnt >= 2) | (top >= FLICK_C_SPOT1)) & (cnt <= FLICK_C_FEW * hit[0].size), top, 0.0)
+    # 傾き：元は平らな色の面（縦に並ぶマスが、どれも同じ明るさ）なのに、後だけ、上と下で明るさが違う（v1.66.2）
+    tilt = np.zeros(m)
+    tn = FLICK_C_TILTN
+    if ns - 3 >= tn:
+        win = np.lib.stride_tricks.sliding_window_view
+        wo, wf = win(co[:, 1:-2], tn, axis=1), win(cf[:, 1:-2], tn, axis=1)          # いちばん上と、下の 2つのまとまりは見ない
+        ro, rf = wo.max(-1) - wo.min(-1), wf.max(-1) - wf.min(-1)
+        flat = (win(cs[:, 1:-2], tn, axis=1).max(-1) <= FLICK_C_FLAT) & (ro <= FLICK_C_FLAT) & (wo.min(-1) > FLICK_C_BLACK)
+        tilt = np.where(flat, rf - ro, 0.0).max((1, 2))
     before, after = mo.mean(1), mf.mean(1)
     chg = np.abs(cf - co).mean((1, 2))                           # 前後の差の大きさ（マスの平均）
     frames, detail, change = [], {}, {}
     for i in range(m // 2):
         ev, bv, sv = edge[2 * i:2 * i + 2].max(), band[2 * i:2 * i + 2].max(), step[2 * i:2 * i + 2].max()
-        pv = spot[2 * i:2 * i + 2].max()
-        detail[s + i] = (float(ev), float(bv), float(sv), float(pv))
+        pv, tv = spot[2 * i:2 * i + 2].max(), tilt[2 * i:2 * i + 2].max()
+        detail[s + i] = (float(ev), float(bv), float(sv), float(pv), float(tv))
         change[s + i] = float(chg[2 * i:2 * i + 2].max())
-        score = max(ev / FLICK_C_EDGE, bv / FLICK_C_BAND, sv / FLICK_C_STEP, pv / FLICK_C_SPOT)
+        score = max(ev / FLICK_C_EDGE, bv / FLICK_C_BAND, sv / FLICK_C_STEP, pv / FLICK_C_SPOT, tv / FLICK_C_TILT)
         why = []
         if ev >= FLICK_C_EDGE:
             why.append(f"黒い縁が変わっている（{ev:.0f}）")
@@ -12057,12 +12148,15 @@ def flick_check(ffmpeg, path, s, e, fix, w, h, fps, stop=None):
             why.append(f"後だけの段差（{sv:.1f}）")
         if pv >= FLICK_C_SPOT:
             why.append(f"小さい所だけが変わっている（{pv:.0f}）")
+        if tv >= FLICK_C_TILT:
+            why.append(f"平らな色の中に、縦の明るさの差（{tv:.1f}）")
         frames.append((s + i, float(score), "・".join(why), float(before[2 * i:2 * i + 2].mean()), float(after[2 * i:2 * i + 2].mean())))
     frames.sort(key=lambda t: (-t[1], t[0]))
     skipped = sorted({s + int(i) // 2 for i in np.nonzero(skip)[0]})
     heads = sorted({s + int(i) // 2 for i in np.nonzero(cut)[0]})
     return {"frames": frames, "detail": detail, "bad": sum(1 for t in frames if t[1] >= 1.0), "n": m // 2,
             "edge": float(edge.max()), "band": float(band.max()), "step": float(step.max()), "spot": float(spot.max()),
+            "tilt": float(tilt.max()),
             "skipped": skipped, "heads": heads, "change": change}
 
 
@@ -12090,7 +12184,7 @@ def flick_check_text(res, fps, limit=12):
     """検査の結果を、文にする"""
     sk = flick_check_skipped(res)
     if not res["bad"]:
-        return (f"問題なし（{res['n']} コマを調べました。縁 {res['edge']:.1f}・帯 {res['band']:.1f}・段 {res['step']:.1f}・小さい所 {res.get('spot', 0.0):.1f}）"
+        return (f"問題なし（{res['n']} コマを調べました。縁 {res['edge']:.1f}・帯 {res['band']:.1f}・段 {res['step']:.1f}・小さい所 {res.get('spot', 0.0):.1f}・傾き {res.get('tilt', 0.0):.1f}）"
                 + (f"\n  {sk}" if sk else ""))
     lines = [f"要確認：{res['bad']} コマ（{res['n']} コマのうち。目安です）"]
     for n, sc, why, b, a in res["frames"][:limit]:
@@ -12110,13 +12204,13 @@ def flick_check_frame(res, n, fps):
     if t is None:
         return f"コマ #{n}：この範囲の検査に入っていません。"
     d = (res.get("detail") or {}).get(n)
-    num = f"縁 {d[0]:.1f}・帯 {d[1]:.1f}・段 {d[2]:.1f}・" + (f"小さい所 {d[3]:.1f}・" if len(d) > 3 else "") if d else ""
+    num = f"縁 {d[0]:.1f}・帯 {d[1]:.1f}・段 {d[2]:.1f}・" + (f"小さい所 {d[3]:.1f}・" if len(d) > 3 else "") + (f"傾き {d[4]:.1f}・" if len(d) > 4 else "") if d else ""
     if n in (res.get("skipped") or []):
         num += "帯と段は調べていません（元の絵が大きく動く所）・"
     rank = 1 + sum(1 for x in res["frames"] if x[1] > t[1])
     verdict = f"要確認（{t[2]}。悪い順で {rank} 番目）" if t[1] >= 1.0 else "問題なし"
     return (f"指定のコマ #{n}（{fmt_tc(n, fps)}）：{verdict}・{num}点数 {t[1]:.2f}（1 以上で要確認。"
-            f"しきい：縁 {FLICK_C_EDGE:.0f}・帯 {FLICK_C_BAND:.0f}・段 {FLICK_C_STEP:.0f}・小さい所 {FLICK_C_SPOT:.0f}）・明るさ {t[3]:.1f} → {t[4]:.1f}")
+            f"しきい：縁 {FLICK_C_EDGE:.0f}・帯 {FLICK_C_BAND:.0f}・段 {FLICK_C_STEP:.0f}・小さい所 {FLICK_C_SPOT:.0f}・傾き {FLICK_C_TILT:.0f}）・明るさ {t[3]:.1f} → {t[4]:.1f}")
 
 
 def _sheet_rgb(buf, w, h):
@@ -18214,7 +18308,7 @@ MCP_TOOLS = [
                                 "音声とのずれ、書き込みの遅れ、テープの終わりの候補など。長い一覧は頭だけ。",
               {"video": _MCP_VIDEO}),
     _mcp_tool("check_flicker_fix", "「揺れをならす範囲」の、ならす前と後を全部のコマで比べた検査の結果を読む：直しが作ってしまったもの"
-                                   "（黒い縁の明るさの変化・横の帯・元は平らなのに後だけの段差・画面のほとんどは変わらないのに小さい所だけが変わっている）を、点数の悪い順にコマ番号と理由で返す。帯と段を調べなかったコマ（元の絵が大きく動く所）の数と番号も返す。"
+                                   "（黒い縁の明るさの変化・横の帯・元は平らなのに後だけの段差・画面のほとんどは変わらないのに小さい所だけが変わっている・元は平らな色の面の中に、後だけ縦の明るさの差ができている）を、点数の悪い順にコマ番号と理由で返す。帯と段を調べなかったコマ（元の絵が大きく動く所）の数と番号も返す。"
                                    "position を省くと、その動画の ならした範囲の全部（範囲ごとに悪い順で 12 コマまで）。position を付けると、そのコマの判定と数字（要確認でなくても）を"
                                    "先頭に出し、その範囲の要確認のコマを全部出す。目安で、絵が大きく動く所・切りかわりの近くは調べていない。"
                                    "見るだけで、ならし直したり範囲を変えたりはしない。",
