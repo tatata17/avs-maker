@@ -68,6 +68,7 @@ Type: filesandordirs; Name: "{app}\avs_maker_gvusb2"
 Type: files; Name: "{app}\avs_maker.pyw"
 Type: files; Name: "{app}\avs_maker_old.pyw"
 Type: files; Name: "{app}\ccd_64bit.vdf"
+Type: files; Name: "{app}\avs_maker_mcp.json"
 Type: dirifempty; Name: "{app}"
 
 [Code]

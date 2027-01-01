@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.63.4"
+APP_VERSION = "1.64.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -4681,6 +4681,23 @@ def install_new_version(data):
 
 
 # ---------------------------------------------------------------- ツールチップ（マウスを置くと説明が出る）
+def add_tips(widget, table, owner=None, named=None):
+    """窓の中の部品に、まとめて説明（ツールチップ）を付ける（v1.64.0）。table は {部品に書いてある文字: 説明}。
+    文字の無い部品（一覧・グラフなど）は、named ＝ {owner の持ち物の名前: 説明} で付ける"""
+    try:
+        text = str(widget.cget("text"))
+    except tk.TclError:
+        text = ""
+    if text in table:
+        ToolTip(widget, table[text])
+    for c in widget.winfo_children():
+        add_tips(c, table)
+    for name, tip in (named or {}).items():
+        w = getattr(owner, name, None)
+        if w is not None:
+            ToolTip(w, tip)
+
+
 class ToolTip:
     """ウィジェットにマウスを置いて少し待つと、説明の小窓を出す"""
     DELAY_MS = 600
@@ -11865,6 +11882,81 @@ class ScrollColumn:
             self.canvas.yview_scroll(-1 if delta > 0 else 1, "units")
 
 
+# ---- 明るさの揺れの窓の、部品ごとの説明（v1.64.0。add_tips で付ける。部品の文字を変えたら、ここも直す）
+TIPS_FSCAN = {
+    "場面の切りかわり・動き・光の演出らしい候補も出す（揺れが入っていることもあります）":
+        "ふだんは、揺れらしい候補だけを出しています。\n☑ にすると、場面の切りかわり・絵の動き・光の演出らしい候補も一覧に出します。\n"
+        "探している揺れが一覧に無いときに、入れてみてください。",
+    "その場所へ移動": "選んだ候補の頭へ、メインの画面のプレビューを移します。何も変えません。",
+    "開始点〜終了点に入れる": "選んだ候補の前後 約 1.5 秒を足した範囲を、「明るさの揺れ」のタブの開始点・終了点に入れます。\n"
+                              "入れるだけで、まだ何も直しません（範囲を自分で少し動かしたいとき用）。",
+    "この候補をならす…": "選んだ候補の前後 約 1.5 秒を足した範囲で、ならす窓を開きます。\n"
+                          "そこで前と後を見比べて、「この直しを使う」を押したときだけ、使われます。",
+    "調べ直す": "動画を最初から読み直します（数分かかります）。ソフトを更新したあと・動画を録り直したあとに使います。",
+    "見本を書き出す…": "ならした所と候補の、粗い明るさの記録を、動画の横に 1つのファイル（.揺れの見本.zip）で書き出します。\n"
+                        "直し方の調整のために、作った人に渡すためのものです。絵そのもの・音声は入りません。",
+    "閉じる": "この窓を閉じます。調べた結果は、ソフトを終了するまで覚えています。",
+}
+TIPS_FSCAN_NAMED = {
+    "graph": "動画全体の明るさです。下の印が候補の場所で、押すとその場所へ移ります。\n黄色 ＝ まだ何もしていない・緑 ＝ 直しを使う・茶色 ＝ 切りかわりなど。",
+    "tree": "候補の一覧です。行を選ぶと、下のボタンが使えます。ダブルクリックで、その場所へ移ります。\n"
+            "「直し」の列 ＝ その候補に、もう直しを使っているか。\n「見立て」は目安です。絵の側の演出（光の点滅など）が混ざることがあります。",
+}
+TIPS_FLICK = {
+    "範囲を変える ▼": "ならす範囲を、この窓の中で動かす欄を開きます。\n揺れが範囲の端にかかっているとき・範囲が長すぎるときに使います。残す区間は変わりません。",
+    "◀1秒": "1 秒ぶん、前へ動かします。",
+    "1秒▶": "1 秒ぶん、後ろへ動かします。",
+    "今の位置": "下の絵で今見ているコマを、ここに入れます。",
+    "この範囲で作り直す": "欄の範囲で、ならした動画を作り直します。\n「この直しを使う」を押すまでは、前のものがそのまま残ります。",
+    FLICK_MODES[0][1]: "白い地に字が流れる場面など、地の明るさが変わらないはずの場面に使います。行ごとに明るさを整えます。\n"
+                       "絵が動く場面に使うと、横の帯が出るなど、かえっておかしくなります。\n色・音声・コマ数は変えません。",
+    FLICK_MODES[1][1]: "絵のある場面で、画面全体が一瞬暗く・明るくなる揺れに使います。前後の「ふだんの明るさ」に合わせて戻します。\n"
+                       "本編の演出（画面全体が光る・だんだん明るくなる）も同じように消してしまうので、揺れの前後だけの短い範囲で使います。\n"
+                       "色・音声・コマ数は変えません。",
+    "▶ 再生（くり返し）": "前（左）と後（右）を並べて、くり返し再生します。点滅が残っていないか・線や帯が出ていないかを見ます。",
+    "この直しを使う": "このならした動画を、エンコードで使うようにします（avs で、この範囲のコマだけが差しかわります）。\n"
+                      "元の動画は変えません。あとで「明るさの揺れ」のタブの一覧から、やめられます。",
+    "やめる（何も変えない）": "作りかけを捨てて、窓を閉じます。前に使っていた直しがあれば、それはそのまま残ります。",
+}
+TIPS_FLICK_NAMED = {
+    "canvas": "左 ＝ 今のまま・右 ＝ ならしたあと。",
+    "graph": "画面の明るさの動きです（赤 ＝ 今のまま・水色 ＝ ならしたあと）。押すと、その位置の絵に移ります。\n"
+             "水色がなめらかになっていれば、揺れは取れています。",
+}
+TIPS_HEAD = {
+    "調べて直す": "動画を最初から読んで、場面が変わった直後だけ明るすぎる・暗すぎる所を探し、直したコマを作ります（数分かかります）。\n"
+                  "作っただけでは使われません。「この直しを使う」を押したときに、使われます。",
+    "この直しを使う": "☑ の付いた所の直しを、エンコードで使うようにします。元の動画は変えません。\nもう一度押すと、やめられます。",
+    "その場所へ移動": "選んだ所へ、メインの画面のプレビューを移します。",
+    "全部 ☑": "見つかった所の全部に ☑ を付けます（一覧に出ていない所も）。",
+    "全部 ☐": "全部の ☑ を外します。",
+    "▶ 続けて見る": "一覧の上から順に、2回ずつ再生して、自動で次へ進みます。まとめて確かめるとき用です。",
+    "全部の所を一覧に出す": "ふだんは、変え方の大きい 20 か所だけを出しています。☑ にすると、全部を時刻の順に出します。\n"
+                            "出ていない所も、☑ のままなら直しに使われます。",
+    "閉じる": "この窓を閉じます。",
+}
+TIPS_HEAD_NAMED = {
+    "tree": "見つかった所の一覧です。行を選ぶと、下に前と後が出ます。\n左の ☑ を外すと、その所は直しません（演出の光を直してしまった所など）。",
+    "canvas": "左 ＝ 今のまま・右 ＝ 直したあと。切りかわりの前後を、ゆっくりくり返します。",
+}
+TIPS_REDO = {
+    "☑ の所をやり直す": "☑ の付いた所を、同じ範囲・同じ直し方で、今の版の計算で作り直します。\n"
+                        "出来た所から入れかわります。前のものは、この窓を閉じるまで残ります。",
+    "選んだ所を、前の直しに戻す": "やり直した結果より、前のほうがよかった所を、前の直しに戻します。",
+    "その場所へ移動": "選んだ所へ、メインの画面のプレビューを移します。",
+    "全部 ☑": "一覧の全部に ☑ を付けます。",
+    "全部 ☐": "全部の ☑ を外します。",
+    "▶ 見比べる": "元・前の直し・今の直しを並べて、くり返し再生します。",
+    "閉じる": "この窓を閉じます。前の直しを残してあるときは、消すかを聞きます。",
+}
+TIPS_REDO_NAMED = {
+    "tree": "一覧の動画の、ならした所です。左の ☑ を付けた所だけ、やり直します。\n"
+            "開いたときは、☑ は 1つも付いていません（今の仕上がりでよい所を、うっかり作り直さないため）。\n"
+            "「※前より大きめ」は、やり直したあとの揺れの残りが前より大きい、という目安です。",
+    "canvas": "左から、元の動画・前の直し・今の直し。一覧から選んで「見比べる」を押すと、くり返し再生します。",
+}
+
+
 class FlickScanWindow:
     """「動画全体から、明るさの揺れを探す」の窓（v1.53.0）。見るだけ。候補を選んで、その場所へ移ったり、ならす窓へ進んだりできる"""
     GW, GH = 760, 110
@@ -11886,9 +11978,8 @@ class FlickScanWindow:
         w.protocol("WM_DELETE_WINDOW", self.close)
         pad = dict(padx=10, pady=4)
         ttk.Label(w, text=os.path.basename(path), font=app.font_bold).pack(anchor="w", **pad)
-        ttk.Label(w, text="動画を最初から最後まで読んで、「絵はそのままなのに、画面全体の明るさが、短い間に何度も上がり下がりする所」を探します。\n"
-                          "見るだけです（設定・動画は変えません）。目安なので、候補の場所は、必ず目で確かめてください。\n"
-                          "絵の側の演出（光の点滅など）を拾うことや、ゆるい揺れを見逃すことがあります。暗い場面は調べられません。",
+        ttk.Label(w, text="動画全体を読んで、明るさが短い間に何度も上がり下がりする所（揺れの候補）を探します。見るだけで、何も変えません。\n"
+                          "目安です（演出の光を拾う・ゆるい揺れを見逃すことがあります）。部品にマウスを置くと、説明が出ます。",
                   foreground=ui_color("muted"), justify="left", wraplength=self.GW).pack(anchor="w", **pad)
         self.bar = ttk.Progressbar(w, maximum=1.0, length=self.GW)
         self.bar.pack(**pad)
@@ -11897,7 +11988,7 @@ class FlickScanWindow:
         self.graph = tk.Canvas(w, width=self.GW, height=self.GH, bg="#101418", highlightthickness=0)
         self.graph.pack(padx=10)
         self.graph.bind("<Button-1>", self.on_graph)
-        ttk.Label(w, text="グラフ：動画全体の明るさ。下の印は候補の場所（黄色 ＝ まだ・緑 ＝ 直しを使う・茶色 ＝ 切りかわりなど）。押すと移動します。",
+        ttk.Label(w, text="印：黄色 ＝ まだ・緑 ＝ 直しを使う・茶色 ＝ 切りかわりなど（押すと移動）",
                   foreground=ui_color("muted")).pack(anchor="w", padx=10)
         lrow = ttk.Frame(w); lrow.pack(fill="x", **pad)
         self.tree = ttk.Treeview(lrow, columns=("fix", "at", "len", "size", "kind"), show="headings", height=8, selectmode="browse")
@@ -11917,6 +12008,7 @@ class FlickScanWindow:
         ttk.Button(row, text="開始点〜終了点に入れる", command=self.to_pend).pack(side="left", padx=6)
         ttk.Button(row, text="この候補をならす…", command=self.fix).pack(side="left")
         ttk.Button(row, text="閉じる", command=self.close).pack(side="right")
+        self.win.after(1, lambda: add_tips(self.win, TIPS_FSCAN, self, TIPS_FSCAN_NAMED))      # 部品ごとの説明（v1.64.0）
         self.b_again = ttk.Button(row, text="調べ直す", command=self.start)
         self.b_again.pack(side="right", padx=6)
         self.b_out = ttk.Button(row, text="見本を書き出す…", command=self.export, state="disabled")     # v1.59.0
@@ -11986,6 +12078,7 @@ class FlickScanWindow:
     def show_result(self):
         self.bar.config(value=1.0)
         scan = self.app.flick_scans[self.path]
+        self.app.update_flick_button()
         self.cands = flick_candidates(scan)
         self.kinds = dict(zip([c[:2] for c in self.cands], flick_kinds(scan, self.cands)))
         num = [sum(1 for k in self.kinds.values() if k[0] == x) for x in ("flick", "head", "other")]
@@ -12215,15 +12308,15 @@ class HeadWindow:
         self.b_use = ttk.Button(foot, text="この直しを使う", command=self.use, state="disabled")
         self.b_use.pack(side="right")
         ttk.Button(foot, text="閉じる", command=self.close).pack(side="right", padx=6)
+        self.win.after(1, lambda: add_tips(self.win, TIPS_HEAD, self, TIPS_HEAD_NAMED))      # 部品ごとの説明（v1.64.0）
         self.b_run = ttk.Button(foot, text="調べて直す", command=self.start)
         self.b_run.pack(side="left")
         ttk.Button(foot, text="その場所へ移動", command=self.goto).pack(side="left", padx=6)
         ttk.Button(foot, text="全部 ☑", command=lambda: self.mark_all(True)).pack(side="left")
         ttk.Button(foot, text="全部 ☐", command=lambda: self.mark_all(False)).pack(side="left", padx=6)
         ttk.Label(w, text=os.path.basename(path), font=app.font_bold).pack(anchor="w", **pad)
-        ttk.Label(w, text="場面が切りかわった直後の一瞬だけ、画面が明るすぎる・暗すぎる所を、動画全体から探して、すぐあとの明るさにそろえます。\n"
-                          "変えるのは明るさだけで、元の動画は変えません（直したコマだけを、動画の横の別のファイルに入れます）。"
-                          "目安なので、演出の光を直してしまうことや、絵が大きく動く場面を見逃すことがあります。",
+        ttk.Label(w, text="場面が切りかわった直後の一瞬だけ明るすぎる・暗すぎる所を探して、すぐあとの明るさにそろえます。元の動画は変えません。\n"
+                          "目安です（演出の光を直してしまうことがあります）。部品にマウスを置くと、説明が出ます。",
                   foreground=ui_color("muted"), justify="left", wraplength=W).pack(anchor="w", **pad)
         self.bar = ttk.Progressbar(w, maximum=1.0, length=W)
         self.bar.pack(**pad)
@@ -12564,7 +12657,7 @@ class FlickWindow:
         self.b_more.pack(side="right", anchor="n")
         self.set_head()
         # 範囲を変える（v1.57.0）。この窓の中で、開始・終了を動かして作り直せる。残す区間は変えない
-        rf = self.rangef = ttk.LabelFrame(w, text="範囲を変える（揺れていない所から始めて、揺れていない所で終えます。残す区間は変わりません）")
+        rf = self.rangef = ttk.LabelFrame(w, text="範囲を変える（揺れていない所から始めて、揺れていない所で終えます）")
         self.v_s, self.v_e = tk.StringVar(value=str(self.s)), tk.StringVar(value=str(self.e))
         step = max(1, int(round(self.fps)))
         r1 = ttk.Frame(rf); r1.pack(fill="x", padx=8, pady=(2, 0))
@@ -12586,7 +12679,7 @@ class FlickWindow:
         self.range_changed()
         # 直し方（v1.55.0）。選び直すと、その直し方で作り直す。起動している間は、前に選んだものを覚えておく
         self.mode = tk.StringVar(value=getattr(app, "flick_mode", "flat"))
-        mf = ttk.LabelFrame(w, text="直し方（揺れの形に合うほうを選びます。選び直すと、作り直します）")
+        mf = ttk.LabelFrame(w, text="直し方（選び直すと、作り直します）")
         mf.pack(fill="x", **pad)
         for key, label in FLICK_MODES:
             ttk.Radiobutton(mf, text=label, value=key, variable=self.mode, command=self.restart).pack(anchor="w", padx=8)
@@ -12607,13 +12700,14 @@ class FlickWindow:
         self.graph.pack(padx=10, pady=(4, 0))
         self.graph.bind("<Button-1>", self.on_graph)
         self.graph.bind("<B1-Motion>", self.on_graph)
-        self.graph_cap = ttk.Label(w, text="グラフ：画面の明るさ（赤＝今のまま・水色＝ならしたあと）。押すと、その位置へ移ります。",
+        self.graph_cap = ttk.Label(w, text="グラフ：画面の明るさ（赤 ＝ 今のまま・水色 ＝ ならしたあと）",
                                    foreground=ui_color("muted"))
         self.graph_cap.pack(anchor="w", padx=10)
         self.b_play = ttk.Button(row, text="▶ 再生（くり返し）", command=self.toggle_play, state="disabled")
         self.b_play.pack(side="left")
         self.pos_label = ttk.Label(row, text="")
         self.pos_label.pack(side="left", padx=10)
+        self.win.after(1, lambda: add_tips(self.win, TIPS_FLICK, self, TIPS_FLICK_NAMED))      # 部品ごとの説明（v1.64.0）
         self.b_use = ttk.Button(row2, text="この直しを使う", command=self.use, state="disabled")
         self.b_use.pack(side="right")
         ttk.Button(row2, text="やめる（何も変えない）", command=self.cancel).pack(side="right", padx=6)
@@ -12753,13 +12847,9 @@ class FlickWindow:
 
     def set_about(self):
         self.about.config(text=(
-            "同じ場面の前後から「ふだんの明るさ」を出して、一瞬暗く・明るくなったフィールドを、それに合わせて戻します。"
-            "場面の切りかわりは、またぎません。\n本編の演出（画面全体が光る・暗くなる）も、同じように消してしまいます。"
-            "明るさだけを変えます（色・音声・コマ数は変えません）。元の動画は変えません。"
+            "前後の「ふだんの明るさ」に合わせて戻します。本編の演出の光も消してしまうので、揺れの前後だけの短い範囲で使います。"
             if self.mode.get() == "picture" else
-            "白い地に字が流れる場面など、「地の明るさが変わらないはずの場面」だけに使えます。"
-            "絵が動く場面に使うと、かえっておかしくなります。\n"
-            "明るさだけを行ごとに整えます（色・音声・コマ数は変えません）。元の動画は変えません。"))
+            "地の明るさが変わらないはずの場面（白い地に字が流れる など）だけに使えます。絵が動く場面には向きません。"))
 
     def restart(self):
         """直し方を選び直した：今の作業をやめて、選んだ直し方で作り直す"""
@@ -12854,7 +12944,7 @@ class FlickWindow:
         warn = []
         if res.get("mode") == "picture" and res["touched"] == 0:
             warn.append("直す所が見つかりませんでした。場面が切りかわった瞬間だけ光る（暗くなる）所は、"
-                        "「カット編集」の「場面の頭の明るさを直す…」で直せます。")
+                        "「明るさの揺れ」のタブの「場面の頭の明るさを直す…」で直せます。")
         if res.get("mode") == "picture" and res["unfit"] > 0.3 * 2 * res["frames"]:
             warn.append("合わせられないフィールドが多い範囲です（動きの大きい場面のようです）。揺れている所の前後だけの、短い範囲にしてください。")
         if res["edge"] > 0.03:
@@ -12966,14 +13056,15 @@ class FlickRedoWindow:
         W = 3 * self.pw
         pad = dict(padx=10, pady=4)
         foot = ttk.Frame(w); foot.pack(side="bottom", fill="x", padx=10, pady=(4, 10))
+        self.win.after(1, lambda: add_tips(self.win, TIPS_REDO, self, TIPS_REDO_NAMED))      # 部品ごとの説明（v1.64.0）
         self.b_run = ttk.Button(foot, text="☑ の所をやり直す", command=self.start)
         self.b_run.pack(side="right")
         ttk.Button(foot, text="閉じる", command=self.close).pack(side="right", padx=6)
         self.b_back = ttk.Button(foot, text="選んだ所を、前の直しに戻す", command=self.back, state="disabled")
         self.b_back.pack(side="left")
         ttk.Button(foot, text="その場所へ移動", command=self.goto).pack(side="left", padx=6)
-        ttk.Label(w, text="一覧の動画の、ならした所を、範囲と直し方はそのままで、今の版の計算で作り直します。元の動画は変えません。\n"
-                          "出来た所から入れかわります。前のものは、この窓を閉じるまで残してあるので、見比べて、前のほうがよければ戻せます。",
+        ttk.Label(w, text="ならした所を、範囲と直し方はそのままで、今の版の計算で作り直します。元の動画は変えません。\n"
+                          "前のものは、この窓を閉じるまで残るので、見比べて戻せます。部品にマウスを置くと、説明が出ます。",
                   foreground=ui_color("muted"), justify="left", wraplength=W).pack(anchor="w", **pad)
         self.bar = ttk.Progressbar(w, maximum=1.0, length=W)
         self.bar.pack(**pad)
@@ -13418,6 +13509,8 @@ class App:
         self._save_job = None
         self.flick_keep = {}          # 「まとめてやり直す」で前の直しに戻した、ならした動画 {場所: 更新日時}（v1.62.1）
         self.prev_list, self.prev_auto = [], False     # 前の一覧（load_settings が入れる）／次の起動で自動で戻すか
+        self.mcp, self.mcp_win, self.mcp_q = None, None, queue.Queue()     # AI とつなぐ窓口（ベータ。v1.64.0）
+        self.mcp_count, self.mcp_last, self.mcp_error = 0, "", ""
         self.vars = {}
         for key, val in DEFAULTS.items():
             self.vars[key] = tk.BooleanVar() if isinstance(val, bool) else tk.StringVar()
@@ -13521,7 +13614,7 @@ class App:
         ToolTip(self.seglist, "残す区間のリストです。開始点だけ決めて追加＝そこから最後まで／終了点だけ＝先頭からそこまで。\n"
                               "左端の □ を押すと、その区間だけ 24p化（QTGMC＋SRestore）が ☑ オン／□ オフになります。\n"
                               "下から上に流れる文字（警告文・スクロールするクレジット）の区間はオフのまま（59.94p）にします。\n"
-                              "区間名をダブルクリックすると、その区間の開始位置へ移動します。")
+                              "区間名をダブルクリックすると、その区間の開始位置へ移動します。右クリックで、直す・分ける・つなげる。")
         ToolTip(self.preview, "今の設定で作られる avs の中身です（一覧で選んだ動画の分）。")
 
     # ---------- プレビューの大きさ
@@ -13687,6 +13780,10 @@ class App:
         ToolTip(self.c_theme, "見た目（色）を選びます。選ぶと、その場で変わります。\n"
                               "「これまでの見た目」にすると、v1.38.0 までと同じ見た目に戻ります。\n"
                               "録画やエンコードの中身には、関係しません。")
+        self.b_mcp = ttk.Button(top, text="AI連携…", width=9, command=self.open_mcp)
+        self.b_mcp.pack(side="left", padx=(0, 8))
+        ToolTip(self.b_mcp, "Claude などの AI のアプリから、このソフトの状態を読めるようにします（ベータ版）。\n"
+                            "AI ができるのは読むことだけで、設定・動画・録画は変えられません。はじめはオフです。")
         self.ver_label = ttk.Label(top, text=f"v{APP_VERSION}", foreground=ui_color("faint"))
         self.ver_label.pack(side="left", padx=(0, 6))
         self.b_update = ttk.Button(top, text="更新を確認", command=self.check_update)
@@ -13796,9 +13893,7 @@ class App:
         mrow.grid(row=1, column=0, columnspan=3, sticky="ew", padx=8)
         self.mixed_label = ttk.Label(mrow, text="", foreground=ui_color("bad"))
         self.mixed_label.pack(side="left")
-        # 「カット編集」の区間の「揺れをならす」に ☑ を入れると押せる（v1.52.0）
-        self.b_flick = ttk.Button(mrow, text="この範囲の明るさの揺れをならす…", command=self.open_flick, state="disabled")
-        self.b_flick.pack(side="right", pady=(2, 0))
+        # v1.63.4 までここにあった「この範囲の明るさの揺れをならす…」は、右の列の「明るさの揺れ」のタブへ移した（v1.64.0）
 
         # コピー・貼り付け・全部に適用
         crow = ttk.Frame(f2)
@@ -14060,6 +14155,7 @@ class App:
         self.tabs.pack(fill="both", expand=True, pady=(8, 0))
         self.build_marks_panel()
         self.build_cut_panel()
+        self.build_flick_panel()
         self.build_scope_panel()
 
     def build_bottom(self, bottom):
@@ -14301,17 +14397,7 @@ class App:
         self.b_e.pack(side="left", padx=4)
         self.b_add = ttk.Button(row, text="この区間を残す ＋", command=self.add_segment)
         self.b_add.pack(side="right")
-        # 区間を分けなくても、開始点〜終了点を決めて、その範囲の明るさの揺れをならせる（v1.52.1）
-        frow = ttk.Frame(f); frow.pack(fill="x", padx=8, pady=(0, 2))
-        self.b_flick_pend = ttk.Button(frow, text="開始点〜終了点の、明るさの揺れをならす…", command=self.flick_from_pend)
-        self.b_flick_pend.pack(side="left")
-        self.b_flick_scan = ttk.Button(frow, text="動画全体から探す…", command=self.open_flick_scan)
-        self.b_flick_scan.pack(side="left", padx=6)
-        self.b_head = ttk.Button(frow, text="場面の頭の明るさを直す…", command=self.open_head)
-        self.b_head.pack(side="left")
-        frow2 = ttk.Frame(f); frow2.pack(fill="x", padx=8, pady=(0, 2))
-        self.b_flick_redo = ttk.Button(frow2, text="ならした所を、今の版でまとめてやり直す…", command=self.open_flick_redo)
-        self.b_flick_redo.pack(side="left")
+        # 明るさの揺れのボタン（ならす・探す・場面の頭・まとめてやり直す）は、「明るさの揺れ」のタブへ移した（v1.64.0）
 
         # 削除ボタンは、画面が低くても隠れないよう、リストの上に置く
         row2 = ttk.Frame(f); row2.pack(fill="x", padx=8, pady=(2, 0))
@@ -14327,10 +14413,8 @@ class App:
                             command=self.on_cut_disp).pack(side="left", padx=(0, 8))
 
         lrow = ttk.Frame(f); lrow.pack(fill="x", padx=8, pady=4)
-        self.seglist = ttk.Treeview(lrow, columns=("flick", "seg"), height=4, selectmode="extended")
+        self.seglist = ttk.Treeview(lrow, columns=("seg",), height=4, selectmode="extended")
         self.seglist.heading("#0", text="24p化")
-        self.seglist.heading("flick", text="揺れをならす")
-        self.seglist.column("flick", width=110, minwidth=110, stretch=False, anchor="center")
         self.seglist.heading("seg", text="残す区間", anchor="w")
         self.seglist.column("#0", width=76, minwidth=76, stretch=False, anchor="center")
         self.seglist.column("seg", width=380, anchor="w")
@@ -14343,18 +14427,155 @@ class App:
         self.seglist.bind("<Delete>", lambda e: self.delete_segment())
         self.seglist.bind("<BackSpace>", lambda e: self.delete_segment())
         self.seglist.bind("<Button-3>", self.on_seg_rightclick)
-        self.seglist.bind("<<TreeviewSelect>>", lambda e: self.update_flick_button(), add="+")
 
-        ttk.Label(f, text="左端の □ でその区間だけ 24p化 ☑／□。「揺れをならす」の □ は、その区間の明るさの揺れをならす印\n"
-                          "（区間の一部だけなら、開始点・終了点を決めて、上の「開始点〜終了点の、明るさの揺れをならす…」）。\n"
-                          "区間名をダブルクリックで移動、右クリックで直す・分ける。\n"
+        ttk.Label(f, text="左端の □ でその区間だけ 24p化 ☑／□。区間名をダブルクリックで移動、右クリックで直す・分ける。\n"
+                          "明るさの揺れをならす機能は、となりの「明るさの揺れ」のタブにまとめました。\n"
                           "（くわしい説明は、リストにマウスを置くと出ます）",
                   foreground=ui_color("muted"), justify="left").pack(anchor="w", padx=8, pady=(2, 8))
 
         if not HAS_PREVIEW:
-            for b in (self.b_s, self.b_e, self.b_add, self.b_flick_pend, self.b_flick_scan, self.b_head, self.b_flick_redo):
+            for b in (self.b_s, self.b_e, self.b_add):
                 b.config(state="disabled")
         self.update_pos_labels()
+
+    def build_flick_panel(self):
+        """右の列の「明るさの揺れ」のタブ（v1.64.0）。揺れを探す・ならす・場面の頭・ならした範囲の一覧を、ここに集めた。
+        v1.63.4 までは、「② 設定」の下と「カット編集」の中に分かれていた（機能は同じ。置き場所だけを変えた）"""
+        f = ttk.Frame(self.tabs)
+        self.flick_tab = f
+        self.tabs.add(f, text="明るさの揺れ")
+        # 上から、使う順に 1行ずつ（高さを取らないように、枠は付けない）
+        def step(num, text, tip):
+            r = ttk.Frame(f); r.pack(fill="x", padx=8, pady=(4 if num == "1" else 1, 1))
+            lb = ttk.Label(r, text=f"{num}  {text}", font=self.font_bold, width=13)
+            lb.pack(side="left")
+            ToolTip(lb, tip)
+            return r
+        r1 = step("1", "探す", "画面全体が一瞬暗く・明るくなる「揺れ」を、エンコードの前にならす機能です。上から順に使います。\n"
+                               "どれも、元の動画は変えません（直したコマを、動画の横の別のファイルに作って、エンコードのときに差しかえます）。")
+        self.b_flick_scan = ttk.Button(r1, text="動画全体から探す…", command=self.open_flick_scan)
+        self.b_flick_scan.pack(side="left")
+        self.fl_scan_note = ttk.Label(r1, text="", foreground=ui_color("muted"))
+        self.fl_scan_note.pack(side="left", padx=8)
+        ToolTip(self.b_flick_scan, "動画を最初から最後まで読んで、明るさの揺れの候補を一覧にします（数分かかります。見るだけ）。\n"
+                                   "候補を選んで「この候補をならす…」を押すと、そのままならせます。\n"
+                                   "揺れている場所がもう分かっているなら、ここは飛ばして、2 へ進めます。")
+        r2 = step("2", "範囲をならす", "揺れている所の前後を、開始点・終了点で囲んで、ならします。\n"
+                                        "開始点・終了点は、「カット編集」のものと同じです（残す区間は変わりません）。")
+        b1 = ttk.Button(r2, text="ここを開始点に", command=self.set_start)
+        b1.pack(side="left")
+        b2 = ttk.Button(r2, text="ここを終了点に", command=self.set_end)
+        b2.pack(side="left", padx=4)
+        self.b_flick_pend = ttk.Button(r2, text="この範囲をならす…", command=self.flick_from_pend)
+        self.b_flick_pend.pack(side="left")
+        self.pend_label2 = ttk.Label(r2, text="", foreground=ui_color("muted"))
+        self.pend_label2.pack(side="left", padx=8)
+        ToolTip(b1, "プレビューで今出しているコマを、ならす範囲の始まりにします（「カット編集」の開始点と同じものです）。\n"
+                    "揺れが始まる少し前の、落ちついた所にします。")
+        ToolTip(b2, "プレビューで今出しているコマを、ならす範囲の終わりにします（「カット編集」の終了点と同じものです）。\n"
+                    "揺れが終わった少しあとの、落ちついた所にします。")
+        ToolTip(self.b_flick_pend, "開始点〜終了点の範囲で、ならす窓を開きます（1回に 60 秒まで）。\n"
+                                   "窓で、前と後を見比べて、「この直しを使う」を押したときだけ、使われます。\n"
+                                   "残す区間（カット）は変わりません。もうある範囲と重なるときは、1つにまとめるかを聞きます。")
+        r3 = step("3", "場面の頭", "場面が変わった直後の 1〜2 コマだけ、明るすぎる・暗すぎる所を直します（1・2 の「揺れ」とは別の直しです）。")
+        self.b_head = ttk.Button(r3, text="場面の頭の明るさを直す…", command=self.open_head)
+        self.b_head.pack(side="left")
+        self.fl_head_note = ttk.Label(r3, text="", foreground=ui_color("muted"))
+        self.fl_head_note.pack(side="left", padx=8)
+        ToolTip(self.b_head, "場面が切りかわった最初の 1〜2 コマだけ明るい・暗い、という所を、動画全体から探してまとめて直します。\n"
+                             "1・2 の「揺れ」とは別の直しです（両方使えます。重なる所は、ならした範囲のほうが使われます）。\n"
+                             "窓で確かめて、「この直しを使う」を押したときだけ、使われます。")
+
+        g4 = ttk.LabelFrame(f, text="ならした範囲（この動画）")
+        g4.pack(fill="x", padx=8, pady=(4, 6))
+        r4 = ttk.Frame(g4); r4.pack(fill="x", padx=8, pady=(4, 2))      # ボタンは、画面が低くても隠れないよう、一覧の上に置く
+        self.b_flick = ttk.Button(r4, text="開く・作り直す…", command=self.open_flick, state="disabled")
+        self.b_flick.pack(side="left")
+        self.b_flick_goto = ttk.Button(r4, text="その場所へ移動", command=self.flick_goto, state="disabled")
+        self.b_flick_goto.pack(side="left", padx=6)
+        self.b_flick_drop = ttk.Button(r4, text="やめる", command=self.flick_drop_selected, state="disabled")
+        self.b_flick_drop.pack(side="left")
+        self.b_flick_redo = ttk.Button(r4, text="まとめてやり直す…", command=self.open_flick_redo)
+        self.b_flick_redo.pack(side="right")
+        lrow = ttk.Frame(g4); lrow.pack(fill="x", padx=8, pady=(2, 6))
+        self.flicklist = ttk.Treeview(lrow, columns=("st", "at", "len", "how"), show="headings", height=3, selectmode="browse")
+        for col, text, wid, anc in (("st", "様子", 120, "w"), ("at", "場所", 210, "w"), ("len", "長さ", 70, "w"), ("how", "直し方", 200, "w")):
+            self.flicklist.heading(col, text=text, anchor=anc)
+            self.flicklist.column(col, width=wid, minwidth=60, anchor=anc, stretch=(col == "how"))
+        sb = ttk.Scrollbar(lrow, orient="vertical", command=self.flicklist.yview)
+        self.flicklist.configure(yscrollcommand=sb.set)
+        self.flicklist.pack(side="left", fill="x", expand=True)
+        sb.pack(side="left", fill="y")
+        self.flicklist.bind("<Double-Button-1>", lambda e: self.flick_goto())
+        self.flicklist.bind("<<TreeviewSelect>>", lambda e: self.update_flick_button(), add="+")
+        ToolTip(self.flicklist, "この動画で、揺れをならすことにした範囲です。ダブルクリックで、その場所へ移ります。\n"
+                                "「☑ 使う」＝ ならした動画が出来ていて、エンコードで使われます。\n"
+                                "「まだ作っていない」＝ 範囲の印だけがあります（「開く・作り直す…」で作れます）。\n"
+                                "「直し方」に「前の版の計算」とあるものは、「まとめてやり直す…」で、今の版の計算に作り直せます。")
+        ToolTip(self.b_flick, "選んだ範囲の、ならす窓を開きます。直し方を変える・範囲を動かす・作り直す、ができます。\n"
+                              "「この直しを使う」を押すまでは、今のものがそのまま残ります。")
+        ToolTip(self.b_flick_goto, "選んだ範囲の頭へ、プレビューを移します。")
+        ToolTip(self.b_flick_drop, "選んだ範囲の、揺れをならすのをやめます（エンコードで、元の絵がそのまま使われます）。\n"
+                                   "ならした動画が残っていれば、消すかを聞きます。")
+        ToolTip(self.b_flick_redo, "ソフトを更新して直し方の計算が変わったときに、一覧（①）の全部の動画のならした所を、\n"
+                                   "同じ範囲・同じ直し方で作り直す窓を開きます。前のものと見比べて、戻すこともできます。")
+        if not HAS_PREVIEW:
+            for b in (b1, b2, self.b_flick_pend, self.b_flick_scan, self.b_head, self.b_flick_redo):
+                b.config(state="disabled")
+        self.update_pos_labels()
+        self.refresh_flick_list()
+
+    def flick_how(self, path):
+        """ならした動画の「直し方」の欄の文（動画の中の印を読む。同じ動画は 1回だけ読む）"""
+        key = (path, file_mtime(path))
+        memo = self.__dict__.setdefault("_flick_how", {})
+        if key not in memo:
+            made = flick_made(path)
+            if made is None:
+                memo[key] = "前の版の計算（直し方の記録なし）"
+            else:
+                name = {"flat": "地が 1色の場面", "picture": "絵のある場面"}.get(made[0], made[0])
+                memo[key] = name + ("" if made[1] == FLICK_ALGO[made[0]] else "・前の版の計算")
+        return memo[key]
+
+    def refresh_flick_list(self):
+        """「明るさの揺れ」のタブの、ならした範囲の一覧を描き直す"""
+        lst = getattr(self, "flicklist", None)
+        if lst is None:
+            return
+        sel = lst.selection()
+        lst.delete(*lst.get_children())
+        info = self.cur_info()
+        if info and self.cur_path:
+            fps = info["fps"]
+            for s, e in sorted(tuple(x) for x in self.flicks.get(self.cur_path, [])):
+                ready = flick_ready(self.cur_path, s, e)
+                lst.insert("", "end", iid=f"{s}-{e}",
+                           values=("☑ 使う" if ready else "まだ作っていない", f"{fmt_tc(s, fps)} 〜 {fmt_tc(e, fps)}",
+                                   fmt_dur((e - s + 1) / fps), self.flick_how(flick_path(self.cur_path, s, e)) if ready else "―"))
+        keep = [i for i in sel if lst.exists(i)]
+        if keep:
+            lst.selection_set(keep)
+        self.update_flick_button()
+
+    def flick_selected(self):
+        """「明るさの揺れ」のタブの一覧で選んでいる範囲 (開始, 終了)。選んでいなければ None"""
+        lst = getattr(self, "flicklist", None)
+        for iid in (lst.selection() if lst is not None else ()):
+            a, _, b = iid.partition("-")
+            if a.isdigit() and b.isdigit():
+                return int(a), int(b)
+        return None
+
+    def flick_goto(self):
+        t = self.flick_selected()
+        if t:
+            self.goto_frame(t[0])
+
+    def flick_drop_selected(self):
+        t = self.flick_selected()
+        if t:
+            self.flick_drop(*t)
 
     # ---------- ファイル操作
     def update_hint(self):
@@ -14782,7 +15003,7 @@ class App:
         f = flick_path(path, s, e)
         if ask and os.path.exists(f) and messagebox.askyesno(
                 APP_TITLE, "この範囲の、ならした動画が残っています。消しますか？\n\n"
-                           f"{os.path.basename(f)}\n\n「いいえ」なら残します（同じ範囲にもう一度印を付けると、そのまま使えます）。"):
+                           f"{os.path.basename(f)}\n\n「いいえ」なら残します（同じ範囲をもう一度ならすときに、そのまま使えます）。"):
             try:
                 os.remove(f)
             except OSError:
@@ -14836,15 +15057,11 @@ class App:
             self.save_settings()
 
     def flick_target(self):
-        """ボタンで開く区間：選んでいる区間に印があればそれ、無ければ、印が 1つだけのときその区間"""
+        """ボタンで開く範囲：一覧で選んでいる範囲。選んでいなければ、範囲が 1つだけのときその範囲"""
         fl = [tuple(x) for x in self.flicks.get(self.cur_path, [])] if self.cur_path else []
-        lst = self.cuts.get(self.cur_path, []) if self.cur_path else []
-        t = self.flick_loose_selected()
-        if t:
+        t = self.flick_selected()              # v1.64.0：「明るさの揺れ」のタブの一覧で選んでいる範囲
+        if t in fl:
             return t
-        for iid in self.seglist.selection():
-            if iid.isdigit() and int(iid) < len(lst) and self.flick_of_segment(int(iid)):
-                return self.flick_of_segment(int(iid))
         return fl[0] if len(fl) == 1 else None
 
     def open_head(self):
@@ -14877,15 +15094,25 @@ class App:
             self.refresh_preview()
 
     def update_flick_button(self):
-        self.b_head.config(text=("☑ " if head_fix(self.cur_path) else "") + "場面の頭の明るさを直す…")
-        on = bool(self.cur_path and self.flicks.get(self.cur_path))
-        self.b_flick.config(state="normal" if on else "disabled")
+        """「明るさの揺れ」のタブの、ボタンと横の文を、今の様子に合わせる"""
+        if getattr(self, "flicklist", None) is None:
+            return
+        path = self.cur_path
+        used = bool(path and head_fix(path))
+        self.b_head.config(text=("☑ " if used else "") + "場面の頭の明るさを直す…")
+        self.fl_head_note.config(text="" if not path else ("☑ エンコードで使います" if used else "使っていません"),
+                                 foreground=ui_color("good" if used else "muted"))
+        self.fl_scan_note.config(text="" if not path else ("調べ済み（押すと、候補の一覧が出ます）" if path in self.flick_scans
+                                                            else "まだ調べていません"))
+        state = "normal" if self.flick_target() else "disabled"
+        for b in (self.b_flick, self.b_flick_goto, self.b_flick_drop):
+            b.config(state=state if HAS_PREVIEW or b is not self.b_flick else "disabled")
 
     def open_flick(self):
         t = self.flick_target()
         if not t or not self.cur_info():
             if not self.flick_win:
-                messagebox.showinfo(APP_TITLE, "「カット編集」のリストで、「揺れをならす」に ☑ がある行を選んでから押してください。")
+                messagebox.showinfo(APP_TITLE, "「明るさの揺れ」のタブの一覧で、範囲を選んでから押してください。")
             return
         self.flick_open(*t)
 
@@ -14905,8 +15132,8 @@ class App:
             messagebox.showinfo(
                 APP_TITLE, f"この範囲は {fmt_dur((e - s + 1) / info['fps'])} あります。1回にならせるのは {FLICK_MAX_SEC:.0f} 秒までです。\n\n"
                            "揺れている所の前後だけの短い範囲にしてください。\n"
-                           "「カット編集」で「ここを開始点に」「ここを終了点に」を決めて、"
-                           "「開始点〜終了点の、明るさの揺れをならす…」を押すと、残す区間を分けずに、その範囲だけをならせます。")
+                           "「明るさの揺れ」のタブで「ここを開始点に」「ここを終了点に」を決めて、"
+                           "「この範囲をならす…」を押すと、その範囲だけをならせます。")
             return False
         if flick_ready(self.cur_path, s, e) and not messagebox.askyesno(
                 APP_TITLE, "この範囲は、もう ならした動画が出来ています。作り直しますか？\n\n"
@@ -15400,6 +15627,8 @@ class App:
         else:
             self.time_label.config(text="")
             self.pend_label.config(text="（動画を選ぶと、ここに開始点・終了点が出ます）")
+        if getattr(self, "pend_label2", None) is not None:
+            self.pend_label2.config(text=self.pend_label.cget("text"))
         self.draw_seg_bar()
 
     def goto_edge(self, last):
@@ -15951,16 +16180,6 @@ class App:
         iid = self.seglist.identify_row(event.y)
         if self.seglist.identify_region(event.x, event.y) not in ("tree", "cell"):
             return
-        if iid.startswith("f"):          # 区間と合わない「揺れをならす範囲」の行：印を押すと、その範囲をやめる
-            if self.seglist.identify_column(event.x) == "#1":
-                loose = self.flick_loose()
-                k = int(iid[1:])
-                if k < len(loose):
-                    self.flick_drop(*loose[k])
-                return "break"
-            return
-        if iid and self.seglist.identify_column(event.x) == "#1":
-            return self.toggle_flick(int(iid))
         if not iid or self.seglist.identify_column(event.x) != "#0":
             return
         lst = list(self.cuts.get(self.cur_path, []))
@@ -16173,7 +16392,7 @@ class App:
             menu.grab_release()
 
     def on_seg_double(self, event):
-        if self.seglist.identify_column(event.x) in ("#0", "#1"):
+        if self.seglist.identify_column(event.x) == "#0":
             return "break"
         t = self.flick_loose_selected()
         if t:
@@ -16207,6 +16426,7 @@ class App:
         lst = self.cuts.get(self.cur_path, []) if self.cur_path else []
         if not info:
             self.cut_total.config(text="")
+            self.refresh_flick_list()
             return
         fps = info["fps"]
         mode = self.vars["cut_disp"].get()
@@ -16222,22 +16442,16 @@ class App:
         # 区間と合わないもの（開始点〜終了点で決めた範囲・あとで区間を直したもの）は、下に別の行として出す（v1.52.1）
         for i, (s, e, f) in enumerate(lst):
             length = f"{e - s + 1} コマ" if mode == "frame" else fmt_dur((e - s + 1) / fps)
-            own = self.flick_of_segment(i)      # 分けた・つなげた区間でも、範囲がちょうど埋まれば、その行に印（v1.54.3）
-            mark = "☐" if not own else ("☑ 済" if flick_ready(self.cur_path, *own) else "☑ まだ")
             self.seglist.insert(
                 "", "end", iid=str(i), text="☑" if f else "☐", image=self.seg_chip(i),
-                values=(mark, f"{i + 1}: {pos_text(s)} 〜 {pos_text(e)}   （{length}）"))
-        for k, (s, e) in enumerate(self.flick_loose()):
-            length = f"{e - s + 1} コマ" if mode == "frame" else fmt_dur((e - s + 1) / fps)
-            self.seglist.insert(
-                "", "end", iid=f"f{k}", text="",
-                values=("☑ 済" if flick_ready(self.cur_path, s, e) else "☑ まだ",
-                        f"揺れをならす範囲: {pos_text(s)} 〜 {pos_text(e)}   （{length}）"))
+                values=(f"{i + 1}: {pos_text(s)} 〜 {pos_text(e)}   （{length}）",))
+        # 揺れをならす範囲は、「明るさの揺れ」のタブの一覧に出す（v1.64.0。v1.63.4 までは、この一覧の列と、下の行に出していた）
         n = kept_frames(lst, info["nframes"])
         self.cut_total.config(
             text=f"残す合計 {fmt_dur(n / fps)} ／ 全体 {fmt_dur(info['nframes'] / fps)}" if lst
             else f"カットなし（全体 {fmt_dur(info['nframes'] / fps)}）")
         self.update_states()
+        self.refresh_flick_list()
         self.scan_marks()
 
     # ---------- 設定の保存
@@ -16272,6 +16486,7 @@ class App:
         # 動画の一覧（v1.56.0）。一覧が空の間は、まだ戻していない「前の一覧」をそのまま残す
         data["last_list"] = list(self.files) or list(self.prev_list)
         data["last_list_restore"] = bool(self.prev_auto)
+        data[MCP_SETTING] = self.mcp is not None          # AI とつなぐ（ベータ）のオン・オフ
         if self.flick_keep:                   # 「まとめてやり直す」で、前の直しに戻した所（v1.62.1）
             data["flick_keep"] = self.flick_keep
         try:      # 書いている途中で止まっても壊れないよう、別名で書いてから入れ替える
@@ -16357,7 +16572,240 @@ class App:
             rec.stop_player()
             rec.save_settings()
         self.save_settings()
+        if self.mcp is not None:
+            self.mcp.close()
         self.root.destroy()
+
+    # ---------- AI とつなぐ（ベータ。v1.64.0 から。読むだけ）
+    def open_mcp(self):
+        if self.mcp_win is not None:
+            try:
+                self.mcp_win.win.lift()
+                return
+            except tk.TclError:
+                self.mcp_win = None
+        self.mcp_win = McpWindow(self)
+
+    def set_mcp(self, on, save=True):
+        """窓口を開ける・閉める。設定ファイルには、オン・オフだけを残す"""
+        self.mcp_error = ""
+        if on and self.mcp is None:
+            try:
+                self.mcp = McpServer(self)
+            except Exception as e:
+                self.mcp, self.mcp_error = None, f"窓口を開けませんでした（{e}）"
+        elif not on and self.mcp is not None:
+            self.mcp.close()
+            self.mcp = None
+        self.b_mcp.config(text="AI連携 ●" if self.mcp is not None else "AI連携…")
+        if save:
+            self.schedule_save()
+
+    def mcp_pump(self):
+        """AI からの頼みのうち、画面の側で読むものを、ここ（画面のスレッド）で片づける"""
+        try:
+            while True:
+                fn, box, ev = self.mcp_q.get_nowait()
+                try:
+                    box["r"] = fn()
+                except Exception as e:
+                    box["e"] = e
+                ev.set()
+        except queue.Empty:
+            pass
+        self.root.after(100, self.mcp_pump)
+
+    def mcp_main(self, fn):
+        box, ev = {}, threading.Event()
+        self.mcp_q.put((fn, box, ev))
+        if not ev.wait(15):
+            raise TimeoutError("busy")
+        if "e" in box:
+            raise box["e"]
+        return box["r"]
+
+    def mcp_snapshot(self, name, video):
+        """画面の側で、今の状態を写し取る（このあとの重い仕事は、別のスレッドで行う）"""
+        self.mcp_count += 1
+        self.mcp_last = f"{name}（{time.strftime('%H:%M:%S')}）"
+        rec = self.recorder
+        s = {"files": list(self.files), "sel": self.selected_path(), "cur": self.cur_path,
+             "frame": self.cur_frame() if self.cur_path else None,
+             "finfo": {p: dict(i) for p, i in self.finfo.items()},
+             "cuts": {p: list(c) for p, c in self.cuts.items()}, "flicks": {p: list(c) for p, c in self.flicks.items()},
+             "running": bool(self.running), "recording": bool(rec is not None and rec.job),
+             "ffmpeg": self.tool("ffmpeg"), "ffprobe": self.tool("ffprobe"),
+             "tab": "録画" if self.pages.index("current") == self.pages.index(self.tab_rec) else "エンコード"}
+        p, err = None, ""
+        v = "" if video is None else str(video).strip()
+        if not self.files:
+            err = "エンコードの一覧に、動画が 1本もありません。"
+        elif not v:
+            p = s["sel"]
+        elif re.fullmatch(r"\d+", v) and 1 <= int(v) <= len(self.files):
+            p = self.files[int(v) - 1]
+        else:
+            hit = [f for f in self.files if v.lower() in os.path.basename(f).lower()]
+            if len(hit) == 1:
+                p = hit[0]
+            else:
+                err = (f"「{v}」に合う動画が{'ありません' if not hit else ' 2本以上あります'}。"
+                       "get_status の番号で指定してください。")
+        s["path"], s["err"] = p, err
+        if p:
+            s["o"] = self.opts_for(p)
+            s["fixes"] = self.flick_fixes(p)
+            s["scan"] = self.flick_scans.get(p)
+        return s
+
+    def mcp_call(self, name, args):
+        """AI から届いた操作 1つ（窓口のスレッドで動く）。どれも読むだけ"""
+        s = self.mcp_main(lambda: self.mcp_snapshot(name, args.get("video")))
+        base = os.path.basename
+
+        def info(p):
+            i = s["finfo"].get(p) or probe_video(s["ffprobe"], p)
+            return i
+
+        if name == "get_status":
+            lines = [f"テープ工房 v{APP_VERSION}", f"今のタブ：{s['tab']}",
+                     "エンコード：" + ("実行中" if s["running"] else "していない"),
+                     "録画：" + ("録画中" if s["recording"] else "していない"), f"一覧の動画：{len(s['files'])} 本"]
+            for k, p in enumerate(s["files"], 1):
+                i = s["finfo"].get(p)
+                size = f"{i['nframes']} コマ・{fmt_tc(i['nframes'] - 1, i['fps'])}・{i['fps']:.3f}fps" if i else "長さは未確認"
+                mark = "（今選んでいる）" if p == s["sel"] else ""
+                lines.append(f"  {k}. {base(p)}{mark}：{size}・残す区間 {len(s['cuts'].get(p, []))}・"
+                             f"揺れをならす範囲 {len(s['flicks'].get(p, []))}")
+            if s["cur"] and s["frame"] is not None:
+                i = s["finfo"].get(s["cur"])
+                lines.append(f"今出している位置：{base(s['cur'])} の コマ {s['frame']}" + (f"（{fmt_tc(s['frame'], i['fps'])}）" if i else ""))
+            return mcp_text("\n".join(lines))
+        if s["err"] or not s["path"]:
+            return mcp_text(s["err"] or "動画を選べませんでした。", True)
+        p, o = s["path"], s["o"]
+        i = info(p)
+
+        if name == "get_settings":
+            cuts, fps = s["cuts"].get(p, []), (i["fps"] if i else 30000 / 1001)
+            lines = [f"動画：{base(p)}" + (f"（{i['nframes']} コマ・{fps:.3f}fps）" if i else ""),
+                     "設定の要約：" + settings_summary(o, cuts), "", "設定（欄の値）："]
+            lines += [f"  {k} = {v}" for k, v in o.items() if not str(k).startswith("_")]
+            lines.append("")
+            lines.append("残す区間：" + ("なし（全部を残す）" if not cuts else ""))
+            lines += [f"  {n}. #{c[0]} 〜 #{c[1]}（{fmt_tc(c[0], fps)} 〜 {fmt_tc(c[1], fps)}）" + ("・24p化" if len(c) > 2 and c[2] else "")
+                      for n, c in enumerate(cuts, 1)]
+            ready = {(a, b) for a, b, _ in s["fixes"]}
+            lines.append("揺れをならす範囲：" + ("なし" if not s["flicks"].get(p) else ""))
+            lines += [f"  #{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）" + ("・ならした動画あり" if (a, b) in ready else "・まだ作っていない")
+                      for a, b in sorted(s["flicks"].get(p, []))]
+            try:
+                parts = build_part_scripts(p, dict(o, _flick=s["fixes"], _head=head_fix(p)), cuts, i["nframes"] if i else 0)
+                lines += ["", "作られる avs" + (f"（{len(parts)} 本のうち 1本目）" if len(parts) > 1 else "") + "：", parts[0][2]]
+            except ValueError as e:
+                lines += ["", f"avs は作れません（設定にまちがいがあります）：{e}"]
+            return mcp_text("\n".join(lines))
+
+        if name == "get_record_log":
+            try:
+                with open(os.path.splitext(p)[0] + SYNC_SUFFIX, encoding="utf-8") as f:
+                    d = json.load(f)
+            except (OSError, ValueError):
+                return mcp_text(f"{base(p)} の横に、録画の記録（{SYNC_SUFFIX}）がありません。", True)
+            if isinstance(d, dict):
+                for k, v in list(d.items()):
+                    if isinstance(v, list) and len(v) > 40:
+                        d[k] = v[:40] + [f"…（全部で {len(v)} 件。頭の 40 件だけ）"]
+            rows = d.items() if isinstance(d, dict) else [("記録", d)]
+            return mcp_text(f"動画：{base(p)}\n" + "\n".join(f"{k} = {json.dumps(v, ensure_ascii=False)}" for k, v in rows))
+
+        if not HAS_PREVIEW:
+            return mcp_text("このパソコンの Python に Pillow・numpy が無いので、絵と数字は出せません。", True)
+        if name == "list_flicker_candidates":
+            if s["scan"] is None:
+                return mcp_text(f"{base(p)} は、まだ調べていません。テープ工房の「明るさの揺れ」のタブの「動画全体から探す…」を、"
+                                "人に押してもらってください（ソフトを起動している間だけ、結果を覚えています）。")
+            cands = flick_candidates(s["scan"])
+            kinds = flick_kinds(s["scan"], cands)
+            fps = i["fps"] if i else 30000 / 1001
+            word = {"flick": "揺れらしい", "head": "場面の頭だけ", "other": "切りかわり・動き・演出らしい"}
+            ready = [(a, b) for a, b, _ in s["fixes"]]
+            lines = [f"動画：{base(p)}・候補 {len(cands)} か所（目安。絵の側のものも混ざります）"]
+            for c, k in zip(cands, kinds):
+                fixed = "・ならした範囲と重なる" if any(a <= c[1] and c[0] <= b for a, b in ready) else ""
+                lines.append(f"  #{c[0]} 〜 #{c[1]}（{fmt_tc(c[0], fps)} 〜 {fmt_tc(c[1], fps)}）：飛び {c[2]} 回・最大 {c[3] * 100:.0f}%・"
+                             f"{'地が 1色・' if c[4] else ''}見立て：{word.get(k[0], k[0])}（ずれ 最大 {k[1]:.0f}%）{fixed}")
+            return mcp_text("\n".join(lines))
+
+        if not s["ffmpeg"]:
+            return mcp_text("ffmpeg が見つかりません（テープ工房の「④ エンコード」の「通常用ffmpeg」）。", True)
+        if not i:
+            return mcp_text(f"{base(p)} の長さを調べられませんでした。", True)
+        fps, last = i["fps"], i["nframes"] - 1
+        pos = args.get("position")
+        try:
+            if pos is None or not str(pos).strip():
+                if name != "get_frame" or p != s["cur"] or s["frame"] is None:
+                    return mcp_text("position（コマ番号か時間）を指定してください。", True)
+                n = s["frame"]
+            else:
+                n = parse_position(str(pos), fps, i["nframes"])
+        except ValueError as e:
+            return mcp_text(f"位置が読めません：{e}", True)
+        n = max(0, min(last, int(n)))
+
+        if name == "get_frame":
+            raw = grab_frame(s["ffmpeg"], p, max(0.0, (n - 0.3) / fps), o["deint"], o["field"])
+            asp = display_aspect(raw.width, raw.height, o)
+            size = (max(2, int(round(480 * asp))), 480)
+            before = raw.resize(size, Image.BILINEAR)
+            imgs, names, note = [before], ["補正前"], ""
+            try:
+                imgs.append(Image.fromarray(simulate(np.asarray(before), o)))
+                names.append("補正後の見本")
+            except ValueError as e:
+                note = f"（補正後の見本は作れません：{e}）"
+            for a, b, fp in s["fixes"]:
+                if a <= n <= b:
+                    try:
+                        fix = grab_frame(s["ffmpeg"], fp, max(0.0, (n - a - 0.3) / fps), o["deint"], o["field"])
+                        imgs.append(fix.resize(size, Image.BILINEAR))
+                        names.append("ならした動画の同じコマ（補正前）")
+                    except Exception:
+                        note += "（ならした動画のコマは取り出せませんでした）"
+            text = (f"{base(p)} の コマ {n}（{fmt_tc(n, fps)}）。左から：{'・'.join(names)}。{note}\n"
+                    f"設定の要約：{settings_summary(o, s['cuts'].get(p, []), n)}\n"
+                    "見本には、インターレース解除（簡易）だけが入り、リサイズ・色空間変換・CCD は入りません。")
+            return {"content": [{"type": "text", "text": text},
+                                {"type": "image", "data": mcp_jpeg(imgs), "mimeType": "image/jpeg"}], "isError": False}
+
+        if name == "get_brightness":
+            try:
+                sec = float(args.get("seconds") or 4)
+            except (TypeError, ValueError):
+                sec = 4.0
+            count = max(1, min(last - n + 1, int(round(min(max(sec, 0.2), MCP_BRIGHT_MAX) * fps))))
+            tff = o["field"] != "BFF"
+            m = mcp_field_means(s["ffmpeg"], p, n / fps, count, tff)
+            fixed = {}
+            for a, b, fp in s["fixes"]:
+                lo, hi = max(a, n), min(b, n + len(m) - 1)
+                if lo <= hi:
+                    try:
+                        fm = mcp_field_means(s["ffmpeg"], fp, (lo - a) / fps, hi - lo + 1, tff)
+                        fixed.update({lo + k: fm[k] for k in range(len(fm))})
+                    except Exception:
+                        pass
+            lines = [f"{base(p)} の コマ {n}（{fmt_tc(n, fps)}）から {len(m)} コマ。フィールドごとの画面全体の明るさ（Y の平均・値のまま）。",
+                     "位置は 1コマほどずれることがあります（目安）。" + ("「後」＝ ならした動画の同じコマ。" if fixed else ""),
+                     "コマ: 先のフィールド 後のフィールド" + (" | 後: 先 後" if fixed else "")]
+            for k in range(len(m)):
+                line = f"{n + k}: {m[k][0]:.1f} {m[k][1]:.1f}"
+                if n + k in fixed:
+                    line += f" | {fixed[n + k][0]:.1f} {fixed[n + k][1]:.1f}"
+                lines.append(line)
+            return mcp_text("\n".join(lines))
+        return mcp_text(f"その操作はありません：{name}", True)
 
     # ---------- 使い方・更新
     def open_help(self):
@@ -16670,10 +17118,10 @@ class App:
         # 「揺れをならす」に ☑ があるのに、ならした動画がまだ無い区間（v1.52.0）：そのまま進めるかを聞く
         miss = [(src, s_, e_) for src in srcs for s_, e_ in self.flick_missing(src)]
         if miss and not messagebox.askyesno(
-                APP_TITLE, "「揺れをならす」に ☑ があるのに、ならした動画がまだ出来ていない区間があります。\n\n"
+                APP_TITLE, "揺れをならす範囲なのに、ならした動画がまだ出来ていない所があります。\n\n"
                 + "\n".join(f"・{os.path.basename(src)}  #{s_} 〜 #{e_}" for src, s_, e_ in miss[:8])
                 + "\n\nこのまま進めると、この区間は、ならさずに（今までどおり）作ります。進めますか？\n"
-                  "（ならすには、「いいえ」で戻って、「この範囲の明るさの揺れをならす…」を押してください）"):
+                  "（ならすには、「いいえ」で戻って、「明るさの揺れ」のタブの一覧で選んで「開く・作り直す…」を押してください）"):
             return
 
         # 「場面の頭の明るさを直す」の一覧はあるのに、使えない（動画が録り直された・直したコマの動画が無い など）
@@ -17078,12 +17526,320 @@ def set_app_icon(root):
         pass
 
 
+# ---- AI とつなぐ（ベータ。v1.64.0 から）
+# Claude などの AI のアプリから、このソフトの状態を「読む」ための窓口（MCP ＝ AI に外の道具を使わせる共通の決まり）。
+# ・このソフトの中に AI は入っていない。AI のアプリが「python avs_maker.pyw --mcp」（橋渡し）を動かし、
+#   橋渡しが、起動中のこのソフト（このパソコンの中だけの通信 127.0.0.1）に聞きに来る。
+# ・できるのは、下の MCP_TOOLS にある操作だけ。どれも読むだけで、設定・動画・avs・録画には触らない。
+# ・初期はオフ。オンにしている間だけ窓口を開ける（場所と合言葉は MCP_FILE に書き、終わるときに消す）。
+MCP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "avs_maker_mcp.json")
+MCP_SETTING = "mcp"
+MCP_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")    # 答えられる MCP の版（新しい順）
+MCP_BODY_MAX = 65536
+MCP_BRIGHT_MAX = 20.0              # get_brightness で 1回に読む長さ（秒）の上限
+_MCP_VIDEO = {"type": "string", "description": "動画。一覧の番号（1 から）か、ファイル名の一部。省くと、今選んでいる動画"}
+_MCP_POS = {"type": "string", "description": "位置。コマ番号（例 70029）か時間（例 38:56.6、1:02:03）"}
+
+
+def _mcp_tool(name, text, props=None, need=()):
+    return {"name": name, "description": text,
+            "inputSchema": {"type": "object", "properties": props or {}, "required": list(need)},
+            "annotations": {"readOnlyHint": True, "openWorldHint": False}}
+
+
+MCP_TOOLS = [
+    _mcp_tool("get_status", "テープ工房の今の状態を読む：版、エンコードの一覧にある動画（番号・名前・長さ・残す区間の数・"
+                            "揺れをならす範囲の数）、今選んでいる動画と位置、エンコード中か、録画中か。まずこれを呼ぶ。"),
+    _mcp_tool("get_settings", "動画 1本の設定を読む：補正の設定、残す区間、揺れをならす範囲、設定の要約、作られる avs の中身。",
+              {"video": _MCP_VIDEO}),
+    _mcp_tool("get_frame", "動画の 1コマを絵で受け取る。左が補正前、右が補正後の見本（Levels・Tweak・色かぶり補正だけ。"
+                           "インターレース解除・リサイズ・色空間変換・CCD は入らない）。その位置が「揺れをならす範囲」の中なら、"
+                           "3枚目に ならした動画の同じコマ（補正前）が付く。薄い線や 2〜3% の明るさの差は、絵だけで決めず、"
+                           "get_brightness の数字も見ること。",
+              {"video": _MCP_VIDEO, "position": dict(_MCP_POS, description=_MCP_POS["description"] + "。省くと、今出している位置")}),
+    _mcp_tool("get_brightness", "動画のある位置から数秒ぶんの、フィールドごとの画面全体の明るさ（Y の平均。動画に入っている値のまま）を"
+                                "数字で受け取る。明るさの揺れを調べる用。範囲が「揺れをならす範囲」と重なるときは、ならした後の値も並ぶ。"
+                                "位置は 1コマほどずれることがある（目安）。",
+              {"video": _MCP_VIDEO, "position": _MCP_POS,
+               "seconds": {"type": "number", "description": f"読む長さ（秒）。省くと 4。上限 {MCP_BRIGHT_MAX:g}"}},
+              ("position",)),
+    _mcp_tool("list_flicker_candidates", "「動画全体から、明るさの揺れを探す」の結果（候補の位置・飛びの数・大きさ・見立て）を読む。"
+                                         "まだ調べていない動画では、その旨が返る（調べるのは、人がソフトの画面で行う）。",
+              {"video": _MCP_VIDEO}),
+    _mcp_tool("get_record_log", "動画の横にある録画の記録（.録画の記録.json）を読む：コマ数、足したコマ・落としたコマ、"
+                                "音声とのずれ、書き込みの遅れ、テープの終わりの候補など。長い一覧は頭だけ。",
+              {"video": _MCP_VIDEO}),
+]
+MCP_GUIDE = ("テープ工房（VHS の録画・補正・エンコードのソフト）の状態を読むための道具です。どれも読むだけで、設定や動画は変えません。"
+             "設定を変えたいときは、値を提案して、人にソフトの画面で入れてもらってください。"
+             "ソフトが起動していて、右上の「AI連携…」がオンの間だけ使えます。")
+
+
+def read_mcp_setting():
+    """設定ファイルに入っている「AI とつなぐ」のオン・オフ（無ければオフ）"""
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            return bool(json.load(f).get(MCP_SETTING))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def mcp_text(text, error=False):
+    return {"content": [{"type": "text", "text": str(text)}], "isError": bool(error)}
+
+
+def mcp_config_text():
+    """AI のアプリ（Claude のデスクトップ版など）の設定に足す文"""
+    cmd = {"command": direct_python(), "args": ["-X", "utf8", os.path.abspath(__file__), "--mcp"]}
+    return json.dumps({"mcpServers": {"tape-kobo": cmd}}, ensure_ascii=False, indent=2)
+
+
+def mcp_forward(name, args):
+    """橋渡し：起動中のソフトに、操作を 1つ頼む"""
+    import urllib.request
+    try:
+        with open(MCP_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        port, token = int(d["port"]), str(d["token"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return mcp_text("テープ工房が起動していないか、「AI連携」がオフです。テープ工房を起動して、右上の「AI連携…」でオンにしてから、"
+                        "もう一度頼んでください。", True)
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/call",
+                                 data=json.dumps({"name": name, "args": args}).encode("utf-8"),
+                                 headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))      # プロキシは通さない（このパソコンの中だけ）
+        with opener.open(req, timeout=180) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        return mcp_text(f"テープ工房につながりませんでした（起動しているか、「AI連携」がオンかを確かめてください）。{type(e).__name__}", True)
+
+
+def mcp_answer(msg):
+    """橋渡し：AI のアプリから届いた 1つの頼み（JSON-RPC）への返事。返事が要らないものは None"""
+    if not isinstance(msg, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+    mid, method, params = msg.get("id"), msg.get("method"), msg.get("params")
+    params = params if isinstance(params, dict) else {}
+    if "id" not in msg or not isinstance(method, str):
+        return None                                   # 知らせ（notifications/…）と、こちらへの返事には答えない
+    if method == "initialize":
+        ver = params.get("protocolVersion")
+        res = {"protocolVersion": ver if ver in MCP_PROTOCOLS else MCP_PROTOCOLS[0],
+               "capabilities": {"tools": {}},
+               "serverInfo": {"name": "tape-kobo", "title": APP_TITLE, "version": APP_VERSION},
+               "instructions": MCP_GUIDE}
+    elif method == "ping":
+        res = {}
+    elif method == "tools/list":
+        res = {"tools": MCP_TOOLS}
+    elif method == "tools/call":
+        name, args = params.get("name"), params.get("arguments")
+        if name not in [t["name"] for t in MCP_TOOLS]:
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"Unknown tool: {name}"}}
+        res = mcp_forward(name, args if isinstance(args, dict) else {})
+    else:
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+    return {"jsonrpc": "2.0", "id": mid, "result": res}
+
+
+def mcp_bridge():
+    """「--mcp」で起動したとき：窓は開かず、AI のアプリと標準入出力（1行に 1つの JSON）で話す"""
+    fin, fout = sys.stdin.buffer, sys.stdout.buffer
+    while True:
+        line = fin.readline()
+        if not line:
+            return 0
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ans = mcp_answer(json.loads(line.decode("utf-8")))
+        except ValueError:
+            ans = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+        if ans is not None:
+            fout.write(json.dumps(ans, ensure_ascii=False).encode("utf-8") + b"\n")
+            fout.flush()
+
+
+def mcp_field_means(ffmpeg, path, t, nframes, tff=True):
+    """t 秒から nframes コマぶんの、フィールドごとの明るさ（Y の平均。値のまま）。[[先のフィールド, 後のフィールド], …]"""
+    vf = f"extractplanes=y,setfield={'tff' if tff else 'bff'},separatefields,scale=16:12:flags=area"
+    cmd = [ffmpeg, "-v", "error", "-nostdin", "-ss", f"{max(0.0, t):.3f}", "-i", path, "-frames:v", str(2 * nframes),
+           "-vf", vf, "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    r = subprocess.run(cmd, capture_output=True, timeout=150, creationflags=NOCONSOLE)
+    a = np.frombuffer(r.stdout, np.uint8)
+    n = len(a) // (192 * 2)
+    if r.returncode != 0 and n == 0:
+        msg = r.stderr.decode(errors="replace").strip().splitlines()
+        raise RuntimeError(msg[-1] if msg else "ffmpeg が絵を返しませんでした")
+    return a[:n * 384].reshape(n, 2, 192).mean(2)
+
+
+def mcp_jpeg(imgs, h=480):
+    """絵を横に並べて、JPEG（base64）にする"""
+    w = sum(i.width for i in imgs) + 8 * (len(imgs) - 1)
+    out = Image.new("RGB", (w, h), (40, 40, 40))
+    x = 0
+    for i in imgs:
+        out.paste(i, (x, 0))
+        x += i.width + 8
+    buf = io.BytesIO()
+    out.save(buf, "JPEG", quality=92)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+class McpServer:
+    """起動中のソフトの側の窓口（このパソコンの中からだけ・合言葉つき）。頼みは app.mcp_call に渡す"""
+    def __init__(self, app):
+        import http.server
+        import secrets
+        self.app, self.token = app, secrets.token_hex(24)
+        server = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, code, obj):
+                data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                try:
+                    port = self.server.server_address[1]
+                    ok = (self.path == "/call" and self.client_address[0] == "127.0.0.1"
+                          and self.headers.get("Host", "") in (f"127.0.0.1:{port}", f"localhost:{port}")
+                          and self.headers.get("Origin") is None                    # ブラウザのページからの頼みは受けない
+                          and self.headers.get("Authorization", "") == "Bearer " + server.token)
+                    size = int(self.headers.get("Content-Length") or 0)
+                    if not ok or not 0 < size <= MCP_BODY_MAX:
+                        return self.reply(403, {"error": "forbidden"})
+                    d = json.loads(self.rfile.read(size).decode("utf-8"))
+                    args = d.get("args")
+                    res = server.app.mcp_call(str(d.get("name")), args if isinstance(args, dict) else {})
+                except Exception as e:      # 中の様子（フォルダの場所など）は返さない
+                    res = mcp_text(f"テープ工房の中で失敗しました（{type(e).__name__}）。", True)
+                try:
+                    self.reply(200, res)
+                except OSError:
+                    pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        tmp = MCP_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"port": self.port, "token": self.token, "pid": os.getpid(), "version": APP_VERSION}, f)
+        os.replace(tmp, MCP_FILE)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        try:
+            with open(MCP_FILE, encoding="utf-8") as f:
+                mine = json.load(f).get("pid") == os.getpid()
+            if mine:
+                os.remove(MCP_FILE)
+        except (OSError, ValueError, AttributeError):
+            pass
+        threading.Thread(target=self._shut, daemon=True).start()
+
+    def _shut(self):
+        try:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        except Exception:
+            pass
+
+
+class McpWindow:
+    """「AI連携（ベータ）」の窓：オン・オフ、AI のアプリに足す設定、届いた操作の数"""
+    def __init__(self, app):
+        self.app = app
+        self.win = w = tk.Toplevel(app.root)
+        w.title("AI連携（ベータ）")
+        w.transient(app.root)
+        w.resizable(False, False)
+        f = ttk.Frame(w, padding=14)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, wraplength=560, justify="left", text=(
+            "ClaudeなどのAIのアプリから、このソフトの状態を読めるようにします（ベータ版）。\n"
+            "AIに「今の設定を見て」「この位置の絵と明るさを見て」と頼めるようになります。")).pack(anchor="w")
+        self.v_on = tk.BooleanVar(value=app.mcp is not None)
+        ttk.Checkbutton(f, text="AIから、このソフトの状態を読めるようにする", variable=self.v_on,
+                        command=self.toggle).pack(anchor="w", pady=(10, 2))
+        self.state = ttk.Label(f, text="", wraplength=560, justify="left")
+        self.state.pack(anchor="w")
+        ttk.Label(f, wraplength=560, justify="left", foreground=ui_color("muted"), text=(
+            "・AIができるのは、読むことだけです（状態・設定・1コマの絵・明るさの数字・揺れの候補・録画の記録）。\n"
+            "　設定・動画・録画を、AIが変えることはできません。\n"
+            "・AIに渡した内容（動画の名前・絵・設定）は、そのAIのサービスに送られます。\n"
+            "・使えるのは、このソフトを起動していて、上がオンの間だけです。ほかのパソコンからは、つながりません。"
+            )).pack(anchor="w", pady=(8, 8))
+        ttk.Label(f, wraplength=560, justify="left", text=(
+            "つなぎ方（Claudeのデスクトップ版）：設定→開発者→「構成を編集」で開くファイル（claude_desktop_config.json）に、"
+            "下の内容を入れて保存し、Claudeをいったん完全に終了して、開き直します。\n"
+            "（もうmcpServersがある場合は、その中に\"tape-kobo\"の所だけを足します）")).pack(anchor="w")
+        self.text = tk.Text(f, height=13, width=78, wrap="none")
+        self.text.insert("1.0", mcp_config_text())
+        self.text.config(state="disabled")
+        self.text.pack(anchor="w", pady=(6, 6))
+        row = ttk.Frame(f)
+        row.pack(fill="x")
+        ttk.Button(row, text="この内容をコピー", command=self.copy).pack(side="left")
+        ttk.Button(row, text="閉じる", command=self.close).pack(side="right")
+        w.protocol("WM_DELETE_WINDOW", self.close)
+        add_tips(w, {
+            "AIから、このソフトの状態を読めるようにする":
+                "☑ の間だけ、このパソコンの中の AI のアプリから、このソフトの状態を読めます。\n外すと、すぐに読めなくなります。はじめは外れています。",
+            "この内容をコピー": "下の枠の内容を、クリップボードに入れます。AI のアプリの設定ファイルに貼ります。",
+            "閉じる": "この窓を閉じます（オン・オフは、そのままです）。"})
+        self.tick()
+
+    def toggle(self):
+        self.app.set_mcp(self.v_on.get())
+        self.v_on.set(self.app.mcp is not None)
+        self.show()
+
+    def show(self):
+        app = self.app
+        if app.mcp is not None:
+            last = f"・いちばん新しい操作：{app.mcp_last}" if app.mcp_last else ""
+            self.state.config(text=f"オンです。AIから届いた操作：{app.mcp_count} 回{last}", foreground=ui_color("good"))
+        else:
+            self.state.config(text="オフです。" + (app.mcp_error or ""), foreground=ui_color("bad" if app.mcp_error else "muted"))
+
+    def tick(self):
+        try:
+            self.show()
+            self.win.after(1000, self.tick)
+        except tk.TclError:
+            pass
+
+    def copy(self):
+        self.win.clipboard_clear()
+        self.win.clipboard_append(mcp_config_text())
+
+    def close(self):
+        self.app.mcp_win = None
+        self.win.destroy()
+
+
 def main():
+    if "--mcp" in sys.argv[1:]:      # AI のアプリから呼ばれる橋渡し（窓は開かない）
+        return mcp_bridge()
     set_app_id()          # ウインドウを作る前に設定する
     root = TkinterDnD.Tk() if HAS_DND else tk.Tk()
     set_app_icon(root)
     app = App(root)
     set_window_app_id(root)
+    app.mcp_pump()
+    if read_mcp_setting():
+        app.set_mcp(True, save=False)
     root.after(3000, app.startup_update_check)      # 起動して少ししたら、新しい版があるかを裏で調べる（知らせるだけ）
     if APP_ID_STATUS:
         ToolTip(app.ver_label, "タスクバー用のID（" + APP_ID + "）\n" + "\n".join(APP_ID_STATUS))
