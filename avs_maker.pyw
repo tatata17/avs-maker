@@ -54,7 +54,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.65.0"
+APP_VERSION = "1.65.1"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -11968,9 +11968,10 @@ def flick_check(ffmpeg, path, s, e, fix, w, h, fps, stop=None):
               & (np.abs(dd.mean(1)) > FLICK_C_MORE))
         step[sl] = np.where(ok, np.abs(gf), 0.0)
     before, after = mo.mean(1), mf.mean(1)
-    frames = []
+    frames, detail = [], {}
     for i in range(m // 2):
         ev, bv, sv = edge[2 * i:2 * i + 2].max(), band[2 * i:2 * i + 2].max(), step[2 * i:2 * i + 2].max()
+        detail[s + i] = (float(ev), float(bv), float(sv))
         score = max(ev / FLICK_C_EDGE, bv / FLICK_C_BAND, sv / FLICK_C_STEP)
         why = []
         if ev >= FLICK_C_EDGE:
@@ -11981,7 +11982,7 @@ def flick_check(ffmpeg, path, s, e, fix, w, h, fps, stop=None):
             why.append(f"後だけの段差（{sv:.1f}）")
         frames.append((s + i, float(score), "・".join(why), float(before[2 * i:2 * i + 2].mean()), float(after[2 * i:2 * i + 2].mean())))
     frames.sort(key=lambda t: (-t[1], t[0]))
-    return {"frames": frames, "bad": sum(1 for t in frames if t[1] >= 1.0), "n": m // 2,
+    return {"frames": frames, "detail": detail, "bad": sum(1 for t in frames if t[1] >= 1.0), "n": m // 2,
             "edge": float(edge.max()), "band": float(band.max()), "step": float(step.max())}
 
 
@@ -11997,6 +11998,19 @@ def flick_check_text(res, fps, limit=12):
     if res["bad"] > limit:
         lines.append(f"  …ほか {res['bad'] - limit} コマ")
     return "\n".join(lines)
+
+
+def flick_check_frame(res, n, fps):
+    """検査の結果から、コマ n の 1行（要確認でなくても、数字を出す）"""
+    t = next((x for x in res["frames"] if x[0] == n), None)
+    if t is None:
+        return f"コマ #{n}：この範囲の検査に入っていません。"
+    d = (res.get("detail") or {}).get(n)
+    num = f"縁 {d[0]:.1f}・帯 {d[1]:.1f}・段 {d[2]:.1f}・" if d else ""
+    rank = 1 + sum(1 for x in res["frames"] if x[1] > t[1])
+    verdict = f"要確認（{t[2]}。悪い順で {rank} 番目）" if t[1] >= 1.0 else "問題なし"
+    return (f"指定のコマ #{n}（{fmt_tc(n, fps)}）：{verdict}・{num}点数 {t[1]:.2f}（1 以上で要確認。"
+            f"しきい：縁 {FLICK_C_EDGE:.0f}・帯 {FLICK_C_BAND:.0f}・段 {FLICK_C_STEP:.0f}）・明るさ {t[3]:.1f} → {t[4]:.1f}")
 
 
 def _sheet_rgb(buf, w, h):
@@ -17223,7 +17237,9 @@ class App:
             for a, b, fp in fixes:
                 try:
                     res = self.flick_check_one(p, a, b, fp, s["ffmpeg"], s["ffprobe"], st)
-                    lines.append(f"#{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）：" + flick_check_text(res, fps))
+                    if n is not None:
+                        lines.append(flick_check_frame(res, n, fps))
+                    lines.append(f"#{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）：" + flick_check_text(res, fps, 12 if n is None else 400))
                 except Exception as ex:
                     lines.append(f"#{a} 〜 #{b}：検査できませんでした（{type(ex).__name__}）")
             self.mcp_q.put((self.refresh_flick_marks, {}, threading.Event()))
@@ -18056,7 +18072,8 @@ MCP_TOOLS = [
               {"video": _MCP_VIDEO}),
     _mcp_tool("check_flicker_fix", "「揺れをならす範囲」の、ならす前と後を全部のコマで比べた検査の結果を読む：直しが作ってしまったもの"
                                    "（黒い縁の明るさの変化・横の帯・元は平らなのに後だけの段差）を、点数の悪い順にコマ番号と理由で返す。"
-                                   "position を省くと、その動画の ならした範囲の全部。目安で、絵が大きく動く所・切りかわりの近くは調べていない。"
+                                   "position を省くと、その動画の ならした範囲の全部（範囲ごとに悪い順で 12 コマまで）。position を付けると、そのコマの判定と数字（要確認でなくても）を"
+                                   "先頭に出し、その範囲の要確認のコマを全部出す。目安で、絵が大きく動く所・切りかわりの近くは調べていない。"
                                    "見るだけで、ならし直したり範囲を変えたりはしない。",
               {"video": _MCP_VIDEO, "position": dict(_MCP_POS, description="ならした範囲の中の位置（コマ番号か時間）。省くと、全部の範囲")}),
     _mcp_tool("get_fix_sheet", "ならした範囲 1つの確認シートを絵で受け取る：検査の点数の悪い順に 8 コマまで、1コマにつき"
