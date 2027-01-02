@@ -56,6 +56,7 @@ HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
 APP_VERSION = "1.77.0"
+APP_TRIAL = ""                   # 公開前の試し用のファイルだけ「試し2」などを入れる（版の横に出る）。公開する本体では空のまま
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -534,28 +535,40 @@ def spare_path(path):
     return os.path.splitext(path)[0] + ".控え.json"
 
 
+def set_aside(path):
+    """壊れたファイルを、消さずに「….こわれた_日時.json」へ改名する。戻り値：新しい名前（改名できなければ空）"""
+    root = f"{os.path.splitext(path)[0]}.こわれた_{time.strftime('%Y%m%d-%H%M%S')}"
+    kept, n = root + ".json", 2
+    while os.path.exists(kept):
+        kept, n = f"{root}_{n}.json", n + 1
+    try:
+        os.replace(path, kept)
+    except OSError:
+        return ""
+    return os.path.basename(kept)
+
+
 def load_kept(path, what, ok, empty):
-    """記録のファイルを読む。戻り値：中身か None（無い・戻せない）。ok(中身) ＝ 形が正しいか・empty(中身) ＝ 空の記録か（控えにしない）。
-    読めたら控えを作る。壊れていたら、消さずに「….こわれた_日時.json」にして、控えから戻す"""
+    """記録のファイルを読む。戻り値：中身か None（空で始める）。ok(中身) ＝ 形が正しいか・empty(中身) ＝ 空の記録か（控えにしない）。
+    読めたら控えを作る。無い・壊れている・開けないときは、控えから戻して知らせる（壊れたファイルは、消さずに改名して残す）。
+    元も控えも無いときだけ、はじめての起動と見て、知らせずに空で始める"""
     def read(p):
-        with open(p, encoding="utf-8") as f:
-            d = json.load(f)
-        if not ok(d):
-            raise ValueError("形がちがう")
-        return d
-    name, spare, locked = os.path.basename(path), spare_path(path), False
-    for t in range(5):                            # ほかのソフトが一瞬つかんでいるだけのことがあるので、少し待つ
-        try:
-            d = read(path)
-        except FileNotFoundError:
-            return None
-        except OSError:
-            locked = True
-            time.sleep(0.2)
-            continue
-        except (ValueError, RecursionError):
-            locked = False
-            break
+        """(様子, 中身)。様子は ok・none（無い）・bad（壊れている）・lock（開けない）"""
+        for t in range(5):                        # ほかのソフトが一瞬つかんでいるだけのことがあるので、少し待つ
+            try:
+                with open(p, encoding="utf-8") as f:
+                    d = json.load(f)
+                return ("ok", d) if ok(d) else ("bad", None)
+            except FileNotFoundError:
+                return "none", None
+            except OSError:
+                time.sleep(0.2)
+            except (ValueError, RecursionError):
+                return "bad", None
+        return "lock", None
+    spare = spare_path(path)
+    st, d = read(path)
+    if st == "ok":
         try:
             if not empty(d):
                 shutil.copyfile(path, spare + ".tmp")
@@ -563,34 +576,33 @@ def load_kept(path, what, ok, empty):
         except OSError:
             pass
         return d
-    kept = ""
-    if not locked:
-        root = f"{os.path.splitext(path)[0]}.こわれた_{time.strftime('%Y%m%d-%H%M%S')}"
-        kept, n = root + ".json", 2
-        while os.path.exists(kept):
-            kept, n = f"{root}_{n}.json", n + 1
-        try:
-            os.replace(path, kept)
-        except OSError:
-            kept = ""
-    try:
-        d = read(spare)
-        at = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(spare)))
-    except (OSError, ValueError, RecursionError):
-        d, at = None, ""
-    text = f"{what}のファイルが{'読めませんでした' if locked else '壊れていました'}。\n{name}\n\n"
-    text += f"控え（{at} の写し）から戻しました。そのあとの変更は、入っていません。" if d is not None else "控えが無いので、空の状態で始めます。"
-    if kept:
-        if d is not None:                         # 戻したものを、すぐ元の名前で置く（何も変えずに閉じても、次に残るように）
+    st2, d = read(spare)
+    if st == st2 == "none":
+        return None
+    text = f"{what}のファイルが{ {'none': 'ありませんでした', 'bad': '壊れていました', 'lock': '読めませんでした'}[st]}。\n{os.path.basename(path)}\n\n"
+    kept = [set_aside(path)] if st == "bad" else []
+    hold = st == "lock" or kept == [""]           # 元のファイルを守るため、この起動の間は保存しない
+    if st2 == "ok":
+        at = time.strftime("%Y-%m-%d %H:%M", time.localtime(file_mtime(spare) or 0))
+        text += f"控え（{at} の写し）から戻しました。そのあとの変更は、入っていません。"
+        if not hold:                              # 戻したものを、すぐ元の名前で置く（何も変えずに閉じても、次に残るように）
             try:
                 shutil.copyfile(spare, path + ".tmp")
                 os.replace(path + ".tmp", path)
             except OSError:
                 pass
-        text += f"\n\n壊れたファイルは、消さずに残しました：\n{os.path.basename(kept)}"
-    else:
+    elif st2 == "none":
+        text += "控えが無いので、空の状態で始めます。"
+    else:                                         # 控えはあるのに使えない：次の起動で、新しい中身の控えに上書きされないようにする
+        text += f"控えも{'壊れていた' if st2 == 'bad' else '読めなかった'}ので、空の状態で始めます。"
+        if st2 == "bad":
+            kept.append(set_aside(spare))
+        hold = hold or st2 == "lock" or kept[-1] == ""
+    if any(kept):
+        text += "\n\n壊れたファイルは、消さずに残しました：\n" + "\n".join(k for k in kept if k)
+    if hold:
         NO_SAVE.add(path)
-        text += ("\n\n元のファイルを上書きしないように、次に開き直すまで、ここには保存しません。\n"
+        text += ("\n\n残っているファイルを上書きしないように、次に開き直すまで、ここには保存しません。\n"
                  "ほかのソフトがファイルを開いていないかを見て、テープ工房を開き直してください。")
     LOAD_NOTES.append(text)
     return d
@@ -15968,7 +15980,7 @@ class App:
     def __init__(self, root):
         apply_ui_theme(root, read_ui_theme())      # 部品を作る前に、見た目（色）を決める
         self.root = root
-        root.title(APP_TITLE)
+        root.title(APP_TITLE + (f"（公開前の{APP_TRIAL}）" if APP_TRIAL else ""))
         # 画面に収まる大きさにする（ノートPCなど、画面が低くても下のボタンが隠れないように）
         global PREVIEW_MAX_W, PREVIEW_MAX_H
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
@@ -16288,7 +16300,8 @@ class App:
         self.b_mcp.pack(side="left", padx=(0, 8))
         ToolTip(self.b_mcp, "Claude などの AI のアプリから、このソフトの状態を読めるようにします（ベータ版）。\n"
                             "AI ができるのは読むことだけで、設定・動画・録画は変えられません。はじめはオフです。")
-        self.ver_label = ttk.Label(top, text=f"v{APP_VERSION}", foreground=ui_color("faint"))
+        self.ver_label = ttk.Label(top, text=f"v{APP_VERSION}" + (f"（{APP_TRIAL}）" if APP_TRIAL else ""),
+                                   foreground=ui_color("note" if APP_TRIAL else "faint"))
         self.ver_label.pack(side="left", padx=(0, 6))
         self.b_update = ttk.Button(top, text="更新を確認", command=self.check_update)
         self.b_update.pack(side="left", padx=(0, 4))
@@ -19668,7 +19681,7 @@ class App:
             return i
 
         if name == "get_status":
-            lines = [f"テープ工房 v{APP_VERSION}", f"今のタブ：{s['tab']}",
+            lines = [f"テープ工房 v{APP_VERSION}" + (f"（公開前の{APP_TRIAL}）" if APP_TRIAL else ""), f"今のタブ：{s['tab']}",
                      "エンコード：" + ("実行中" if s["running"] else "していない"),
                      "録画：" + ("録画中" if s["recording"] else "していない"), f"一覧の動画：{len(s['files'])} 本"]
             for k, p in enumerate(s["files"], 1):
