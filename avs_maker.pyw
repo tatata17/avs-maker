@@ -2849,7 +2849,7 @@ def _band_gain(f, m):
 # 手本へ寄せる・小さい差でも触る・行の倍率は 9 行のまん中の値でならす・手本と合う画素が 6 割に満たないフィールド（大きく動く絵）は触らない。
 # 本物の閃光・点滅・光る絵も弱めるので、選んだ範囲だけに掛ける。4 コマより長い、ゆっくりした揺れは消えない
 FLICK_F_ON = True                # False にすると、この仕上げをまるごと切れる
-FLICK_F_VER = "3"                # 仕上げの計算の版（印の fin= に書く。計算を変えたら上げる）
+FLICK_F_VER = "4"                # 仕上げの計算の版（印の fin= に書く。計算を変えたら上げる）
 FLICK_F_MATCH = 0.6              # 手本と合う画素の割合がこれ未満のフィールドは、触らない
 FLICK_F_GAIN = (0.9, 1.1)        # 行ごとの倍率の幅（全体のずれも、この中）
 FLICK_F_KEEP = 6                 # いちばん下のこの行数（フィールドの行）は、行ごとには測らない（下の端の乱れ）。すぐ上の行と同じ倍率を使う
@@ -2864,6 +2864,12 @@ FLICK_F_DARK_NEAR = 0.95         # すぐ前・すぐ後のコマの同じ側が
 FLICK_F_PARTS = 5                # 横に分ける数。1 にすると、分けない（版 1 と同じ）
 FLICK_F_PARTPIX = 40             # 1つの区画の 1行を測るのに要る画素の数
 FLICK_F_FINE = 20                # 「細かい筋」の境目：前後この行数（フィールドの行）の平均を「広いずれ」とする。0 にすると、全部を区画のまん中の値にする（版 2 と同じ）
+# 色が手本と違う所は、測るのに使わない（計算の版 4）：明るさが近くて色だけ違うもの（黄色い人物と青い空など）が動くと、明るさだけでは「動き」と
+# 分からず、行の倍率がずれて、薄い横の帯が出来ていた。ざらつきに引かれないように、4x2 の升目の平均で比べる
+FLICK_F_CHROMA = 6.0             # 色（U か V）の、手本との差がこれ以上の升目は使わない。0 にすると、色を見ない（版 3 と同じ）
+FLICK_F_CHROMA_CELL = (2, 4)     # 升目の大きさ（フィールドの行, 色の画素）
+FLICK_F_CHROMA_NOISE = 5.0       # 色のざらつきが強い録画では、しきいを「ざらつきの大きさ」のこの倍まで上げる（全部の画素が外れて、仕上げが効かなくなるのを防ぐ）
+FLICK_F_CHROMA_NUM = 2           # 手本にする前後のコマ（8 まで）のうち、このコマ数以上と色が違う所を外す（手本の半分に満たないコマに人物が入るだけでも、まん中の値は引かれるため）
 
 
 def _finish_level(f, m):
@@ -2874,11 +2880,13 @@ def _finish_level(f, m):
     return float(np.median(a[u] / b[u])) if u.sum() >= 2000 else None
 
 
-def _finish_gain(f, m, alone=None):
+def _finish_gain(f, m, alone=None, moved=None):
     """1フィールド f を、手本 m と比べて、行ごとの倍率（黒 16 が軸。全体のずれも入ったまま）を出す。測れない・大きく動く絵なら None。
-    alone ＝ 大きく暗いときに呼ぶ関数（1フィールドだけ暗いなら True を返す）"""
+    alone ＝ 大きく暗いときに呼ぶ関数（1フィールドだけ暗いなら True を返す）。moved ＝ 色が手本と違う画素（測るのに使わない）"""
     a, b = f - 16.0, m - 16.0
     u = (b > 24) & (a > 8)
+    if moved is not None:
+        u &= ~moved
     u[:, :FLICK_B_EDGE] = u[:, -FLICK_B_EDGE:] = False
     n = u.sum()
     if n < 2000:
@@ -2938,6 +2946,7 @@ class FlickBands:
         self.w, self.h, self.first = w, h, first
         self.items, self.pos, self.hit = [], 0, set()
         self.prev, self.scene, self.n = None, 0, 0
+        self.cells = {}                                # (コマ, 側) → 色の升目（仕上げだけで使う）
 
     def _scenes(self, arr):
         y = arr[:self.w * self.h].reshape(self.h, self.w)
@@ -2967,6 +2976,34 @@ class FlickBands:
             drop = self.pos - R
             if drop > 0:                               # もう手本に使わないコマは、手放す
                 self.items, self.pos = self.items[drop:], self.pos - drop
+                for key in [key for key in self.cells if key[0] < self.items[0][3]]:
+                    del self.cells[key]
+        return out
+
+    def _cells(self, i, k):
+        """i 番目のコマの k 側のフィールドの色（U・V）を、升目の平均にしたもの。1度だけ計算して、とっておく"""
+        n = self.items[i][3]
+        if (n, k) not in self.cells:
+            (r, c), size, cw = FLICK_F_CHROMA_CELL, self.w * self.h, self.w // 2
+            uv = self.items[i][0][size:size + 2 * cw * self.h].reshape(2, self.h, cw)[:, k::2]
+            gh, gw = uv.shape[1] // r, cw // c
+            self.cells[(n, k)] = uv[:, :gh * r, :gw * c].reshape(2, gh, r, gw, c).mean((2, 4), dtype=np.float32)
+        return self.cells[(n, k)]
+
+    def _moved(self, i, k, ks):
+        """手本にするコマ（ks）のうち FLICK_F_CHROMA_NUM コマ以上と、色が違う画素。無い・見ないときは None"""
+        if not FLICK_F_CHROMA or len(self.items[i][0]) < 2 * self.w * self.h:
+            return None
+        d = np.stack([self._cells(j, k) for j in ks]) - self._cells(i, k)
+        d -= np.median(d.reshape(len(ks), 2, -1), axis=2)[:, :, None, None]      # 画面全体の色のずれは、動きと数えない
+        d = np.abs(d)
+        noise = np.median(d.reshape(len(ks), 2, -1), axis=2)[:, :, None, None]   # ざらつきの大きさ（差のまん中の値）
+        hit = (d >= np.maximum(FLICK_F_CHROMA, FLICK_F_CHROMA_NOISE * noise)).any(1).sum(0) >= FLICK_F_CHROMA_NUM
+        if not hit.any():
+            return None
+        (r, c), out = FLICK_F_CHROMA_CELL, np.zeros((self.h // 2, self.w), bool)
+        big = hit.repeat(r, 0).repeat(2 * c, 1)
+        out[:big.shape[0], :big.shape[1]] = big
         return out
 
     def _alone(self, i, k, m):
@@ -3005,7 +3042,7 @@ class FlickBands:
             f = arr[:w * h].reshape(h, w)[k::2].astype(np.float64)
             m = np.median(np.stack([self.items[j][0][:w * h].reshape(h, w)[k::2] for j in ks]).astype(np.float64), 0)
             if self.kind == "finish":
-                g = _finish_gain(f, m, lambda: self._alone(i, k, m))
+                g = _finish_gain(f, m, lambda: self._alone(i, k, m), self._moved(i, k, ks))
                 if g is None:
                     continue
                 if FLICK_F_KEEP:
@@ -5353,6 +5390,14 @@ def parse_position(text, fps, nframes):
     if nframes:
         n = min(max(n, 0), nframes - 1)
     return max(n, 0)
+
+
+def position_over(text, fps, nframes):
+    """parse_position に渡した位置が、動画の長さを超えているか（超えた分は、最後のコマになっている）"""
+    try:
+        return bool(nframes) and parse_position(text, fps, 0) > nframes - 1
+    except ValueError:
+        return False
 
 
 def copy_image_to_clipboard(img):
@@ -21027,11 +21072,12 @@ MCP_NOW = (
     "check_flicker_fix の position ＝ そのコマの判定と数字を先頭に出す",
 )
 MCP_NEWS = (
+    ("1.78.1", "仕上げ（finish）の計算：色だけが違うものの動きも見て、薄い横の帯を作りにくくした／add_review_items・recheck_review_items は、位置が動画の長さを超えたら、最後のコマまでにしたことを返す"),
     ("1.78.0", "確認リストの「再確認」：recheck_review_items（直し直した行を、同じ番号のまま再確認にする。add_review_items の items に id と fix でも同じ）・list_review_items に status=recheck と履歴"),
     ("1.78.0", "make_fix の mode=finish（finish_fix と同じ）／仕上げの計算：1フィールドだけ大きく暗い所も戻す・動く絵に薄い横のむらを作りにくくした"),
     ("1.77.0", "残った点滅を消す仕上げ：make_fix の finish=true（どの mode でも）・finish_fix（採用してある直しに、あとから掛けた試しを作る）"),
     ("1.76.0", "確認リスト：add_review_items（確認してほしい所を人に送る）・list_review_items（人の結果とメモを読む。見るだけ）・remove_review_items（取り下げる）"),
-    ("1.73.0", "make_fix の mode=manual（手で明るさを決める）・bands=true（picture の仕上げに横の帯も消す）／ get_head_fix・make_head_fix・use_head_fix（場面の頭の明るさを直す）／道具の一覧は、テープ工房を更新すると、橋渡しを開き直さなくても新しくなる"),
+    ("1.73.0", "make_fix の mode=manual（手で明るさを決める）・bands=true（picture の仕上げに横の帯も消す）／ get_head_fix・make_head_fix・use_head_fix（場面の頭の明るさを直す）／道具の一覧は、テープ工房を更新すると橋渡しの側は新しくなる（AI のアプリの一覧が古いままのときは、開き直すと出る）"),
     ("1.72.0", "list_fix_files（直しの動画の、片づける候補の一覧。見るだけ）／直しの動画は、録画の横の「明るさ直し」フォルダへ／flat は、範囲の前後の場面の切りかわりより先を計算に入れない"),
     ("1.71.0", "redo_fixes（作品 1本の ならした所を、まとめてやり直す）・stop_job（仕事を止める）"),
     ("1.69.0", "直し方 lift（動く場面の頭の浮き）／make_fix と get_brightness に rect"),
@@ -21524,7 +21570,7 @@ class McpActs:
             if len(ids) != len(raw) or not all(ids):
                 return mcp_text("id を付けたもの（「再確認」にする行）と、付けないもの（新しく足す所）は、分けて送ってください。どれも変えていません。", True)
             return self.do_recheck_review_items(args, s)
-        fps, rows = i["fps"], []
+        fps, rows, over = i["fps"], [], []
         for k, it in enumerate(raw, 1):
             if not isinstance(it, dict):
                 return mcp_text(f"{k} つめが読めません（start・note などの組にしてください）。", True)
@@ -21541,6 +21587,8 @@ class McpActs:
             prio = review_prio(it.get("priority"))
             if prio is None:
                 return mcp_text(f"{k} つめの priority は、high・mid・low のどれかにしてください。", True)
+            if any(position_over(str(it.get(x) or ""), fps, i["nframes"]) for x in ("start", "end")):
+                over.append(f"{k} つめ")
             rows.append((a, b, note, prio))
 
         def go():
@@ -21561,6 +21609,7 @@ class McpActs:
             self.log(f"確認リストに送った  {base}  {len(ids)} か所（{ids[0]}" + (f" 〜 {ids[-1]}" if len(ids) > 1 else "") + "）")
         return mcp_text((f"確認リストに {len(ids)} か所送りました：{base}（番号 {'・'.join(ids)}）。" if ids else f"新しく送った所はありません：{base}。")
                         + (f"同じ場所・同じ文の {dup} か所は、もうあるので足していません。" if dup else "")
+                        + (f"\n※{'・'.join(over)}は、動画の長さを超えたので、最後のコマ（#{i['nframes'] - 1}）までにしました。" if over else "")
                         + "\n人が、テープ工房の「明るさの揺れ」のタブの「確認リスト…」で見ます。結果は list_review_items で読めます。")
 
     def do_recheck_review_items(self, args, s):
@@ -21573,7 +21622,7 @@ class McpActs:
         if len(raw) > REVIEW_ADD_MAX:
             return mcp_text(f"1回に変えられるのは {REVIEW_ADD_MAX} 行までです（{len(raw)} 行ありました）。分けて送ってください。", True)
         have = {it["id"].upper(): (v["path"], it) for v in s["review"].values() for it in v["items"]}
-        rows, infos, none = [], {}, "どれも変えていません。"
+        rows, infos, over, none = [], {}, {}, "どれも変えていません。"
         for k, r in enumerate(raw, 1):
             rid = str(r.get("id") if r.get("id") is not None else "").strip().upper() if isinstance(r, dict) else ""
             if not rid:
@@ -21596,6 +21645,8 @@ class McpActs:
                     b = int(parse_position(pos["end"], i["fps"], i["nframes"])) if "end" in pos else b
                 except ValueError as e:
                     return mcp_text(f"{rid} の位置が読めません：{e}　{none}".replace("\n", " "), True)
+                if any(position_over(x, i["fps"], i["nframes"]) for x in pos.values()):
+                    over[rid] = i["nframes"] - 1
                 if b < a:
                     return mcp_text(f"{rid} は、終わり（#{b}）が始まり（#{a}）より前になります。start と end の両方を入れてください。{none}", True)
             rows.append((rid, review_clean(r.get("fix"), REVIEW_FIX), a, b, len(pos) == 2))
@@ -21606,7 +21657,8 @@ class McpActs:
             moved = (h["s"], h["e"]) != (it["s"], it["e"])
             self.log(f"確認リストを「再確認」にした  {os.path.basename(p)}  {it['id']}  #{it['s']} 〜 #{it['e']}  {it['fix']}")
             lines.append(f"  {it['id']}（{os.path.basename(p)}）：{len(it['hist']) + 1}回目　前の結果 {dict(REVIEW_VERDICTS).get(h['verdict'], 'なし')}　場所 {review_where(it, fps)}"
-                         + (f"　← 前は {review_where(h, fps)}" if moved else "") + ("" if it["fix"] else "　※fix（何を直したか）が書かれていません"))
+                         + (f"　← 前は {review_where(h, fps)}" if moved else "") + ("" if it["fix"] else "　※fix（何を直したか）が書かれていません")
+                         + (f"　※動画の長さを超えたので、最後のコマ（#{over[it['id'].upper()]}）までにしました" if it["id"].upper() in over else ""))
         miss = [x[0] for x in rows if x[0] not in {it["id"].upper() for _, it in done}]
         return mcp_text(f"{len(done)} 行を「再確認」にしました（番号は同じ。前の結果とメモは、履歴に残っています）：\n" + "\n".join(lines)
                         + (f"\n見つからなかった番号（途中で消された）：{'・'.join(miss)}" if miss else "")
