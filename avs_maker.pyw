@@ -13987,12 +13987,12 @@ def view_sweep():
 TIPS_REVIEW = {
     "済んだ行（OK・気になる）を隠す": "「OK」か「気になる」を付けた行を、一覧から隠します（消しません。AI は、隠した行の結果も読めます）。\n「あとで」「再確認」の行と、まだ見ていない行は残ります。",
     "見る必要がある行だけ（再確認・まだ）": "AI が直し直した「再確認」の行と、まだ一度も見ていない行だけを出します（消しません。印を外すと戻ります）。\n「OK」「気になる」「あとで」を付けた行は、隠れます。",
-    "▶ 少し手前から再生": "選んだ行の範囲を、約 1 秒手前から、くり返し再生します（1回に約 20 秒まで）。\n絵の下の帯の、明るい所が、見てほしい範囲です。",
+    "▶ 少し手前から再生": "選んだ行の範囲を、約 1 秒手前から、くり返し再生します（1回に約 20 秒まで。それより長い行では、メインの画面で今見ている位置の前後。行を選んだ直後は、頭から）。\n絵の下の帯の、明るい所が、見てほしい範囲です。",
     "直す前": "元の動画のままの絵を出します（再生中でも切りかえられます。キーボードの 1 でも）。",
     "直した後": "エンコードで使われる絵を出します：ならした範囲・場面の頭の直しを入れたあと（再生中でも切りかえられます。キーボードの 2 でも）。\n"
               "補正（明るさ・色）・インターレース解除は入りません。直しが何も無い所では、前と同じ絵です。",
     "仕上がりで見る": "選んだ行の前後だけを、本番のエンコードと同じ処理（補正・インターレース解除・ノイズ取り・同じ画質）で短くエンコードして、その絵を再生します。\n"
-                     "時間が少しかかります。一時フォルダに作り、窓を閉じると消えます。本番の avs・mp4・設定には触りません。\n録画中・エンコード中は使えません。",
+                     "長い行では、メインの画面で今見ている位置の前後、約 20 秒ぶんです。\n時間が少しかかります。一時フォルダに作り、窓を閉じると消えます。本番の avs・mp4・設定には触りません。\n録画中・エンコード中は使えません。",
     "仕上がり": "「仕上がりで見る」で作った、本番と同じ処理の絵を出します（キーボードの 3 でも）。",
     "再生ソフトで開く": "「仕上がりで見る」で作った短い動画を、いつもの再生ソフトで、元の大きさのまま開きます。細い線は、こちらのほうがよく見えます。\n見る範囲の前後に、約 1 秒ずつ余分が付いています（動画の端では短くなります）。",
     "OK": "この所は問題なし、と記録して、次のまだ見ていない行へ進みます（メモの欄の文も一緒に残ります）。",
@@ -14248,7 +14248,24 @@ class ReviewWindow:
         self.canvas.delete("all")
         self.b_play.config(text="▶ 少し手前から再生")
 
+    def span_at(self, it, i):
+        """再生する範囲 (始まり, コマ数, 全部は入らないか)。1回で読める長さより長い行では、メインの画面で今見ている位置の前後にする
+        （行を選んだ直後は、行の頭。位置が行の外なら、頭から）"""
+        lo, hi = max(0, it["s"] - REVIEW_PRE), min(i["nframes"] - 1, it["e"] + REVIEW_POST)
+        count = min(REVIEW_PLAY_MAX, hi - lo + 1)
+        long = hi - lo + 1 > count
+        a = lo
+        if long and self.app.cur_path == self.path:
+            n = int(self.app.pos.get())
+            if lo <= n <= hi:
+                a = min(max(lo, n - count // 2), hi + 1 - count)
+        return a, count, long
+
     def toggle_play(self):
+        if (self.shots or self.real) and not self.playing:
+            it, i = self.picked(), self.app.info_for(self.path)
+            if it and i and self.span_at(it, i)[2] and self.span_at(it, i)[0] != (self.real["a"] if self.real else self.shots[2]):
+                self.unview()                          # 長い行で、メインの画面の位置を動かしてあった：その前後を読み直す
         if self.shots or self.real:
             self.playing = not self.playing
             self.b_play.config(text="■ 止める" if self.playing else "▶ 少し手前から再生")
@@ -14257,14 +14274,12 @@ class ReviewWindow:
         i = self.app.info_for(self.path) if it else None
         if not it or not i:
             return
-        a = max(0, it["s"] - REVIEW_PRE)
-        b = min(i["nframes"] - 1, it["e"] + REVIEW_POST)
-        count = min(REVIEW_PLAY_MAX, b - a + 1)
+        a, count, long = self.span_at(it, i)
         self.b_play.config(state="disabled")
         self.pos_label.config(text="絵を取り出しています…")
         threading.Thread(target=self.load, daemon=True, args=(
             self.view, self.path, a, count, self.app.tool("ffmpeg"), self.app.tool("ffprobe"),
-            self.app.flick_fixes(self.path), head_fix(self.path), (it["s"], it["e"], b - a + 1 > count))).start()
+            self.app.flick_fixes(self.path), head_fix(self.path), (it["s"], it["e"], long))).start()
 
     def load(self, view, path, a, count, ff, probe, fixes, head, span):
         """別スレッド：直す前・直した後の小さな絵の列を作る（読むだけ）"""
@@ -14338,7 +14353,7 @@ class ReviewWindow:
         self.pos_label.config(text=(f"{fmt_tc(n, fps)}（#{n}）" if fps else f"#{n}") + ("　見てほしい範囲の中" if inside else "　（範囲の外）")
                               + ("\n本番のエンコードと同じ処理の絵です。" if on_real else
                                  "\nこの再生の中に、直しの入ったコマはありません（前と後は、同じ絵です）。" if not changed else f"\n直しの入ったコマ：{changed}")
-                              + ("\n長いので、頭から約 20 秒ぶんだけ読みました。" if span[2] else ""))
+                              + (f"\n長い行なので、約 20 秒ぶん（#{a} 〜 #{a + len(before) - 1}）だけです。\nメインの画面で位置を動かしてから再生し直すと、その前後になります。" if span[2] else ""))
 
     # ---- 仕上がりで見る（v1.79.0）
     def real_note(self, text):
@@ -14373,9 +14388,7 @@ class ReviewWindow:
         if why:
             self.real_note(why)
             return
-        a = max(0, it["s"] - REVIEW_PRE)
-        b = min(i["nframes"] - 1, it["e"] + REVIEW_POST)
-        count = min(REVIEW_PLAY_MAX, b - a + 1)
+        a, count, long = self.span_at(it, i)
         if count < 1:
             self.real_note("この行の場所は、動画の長さを超えています。")
             return
@@ -14390,6 +14403,8 @@ class ReviewWindow:
         if side and not (o.get("ffmpeg24") and os.path.isfile(o["ffmpeg24"])) or not ff:
             self.real_note(("「24p用ffmpeg」" if side else "「通常用ffmpeg」") + "が見つかりません。「④ エンコード」の欄から選んでください。")
             return
+        if self.shots and self.shots[2] != a:
+            self.unview()                              # 長い行で、位置が変わった：直す前・後も、同じ所を読み直す
         self.drop_real()
         job = self.real_job = {"stop": False, "proc": None, "dir": None}
         note = "（ならした動画がまだ無い範囲は、本番と同じく、ならさずに出ます）" if any(
@@ -14400,7 +14415,7 @@ class ReviewWindow:
         if not self.shots and str(self.b_play["state"]) == "normal":
             self.toggle_play()                         # 待つ間に、直す前・後も読んでおく
         threading.Thread(target=self.real_work, daemon=True, args=(
-            job, ff, text, o, (s, e, a, count), plan, (e - s + 1) / i["fps"], (it["s"], it["e"], b - a + 1 > count), note)).start()
+            job, ff, text, o, (s, e, a, count), plan, (e - s + 1) / i["fps"], (it["s"], it["e"], long), note)).start()
 
     def real_work(self, job, ff, text, o, where, plan, total, span, note):
         """別スレッド：一時フォルダで、本番と同じ命令でエンコードして、見るための小さな絵の列を作る"""
@@ -15845,7 +15860,7 @@ class FlickWindow:
         self.c_fin = ttk.Checkbutton(mf, text="残った点滅も消す（仕上げ。1 コマだけの小さな明るさのずれを、前後のコマに合わせて戻す。本物の光・点滅も弱めます）", variable=self.v_fin, command=self.restart)
         self.c_fin.pack(anchor="w", padx=28)
         self.v_tone = tk.BooleanVar(value=self.v_fin.get() and (flick_tone(self.final) or bool(nt and nt.get("tone")) or bool(getattr(app, "flick_tone_on", False))))
-        self.c_tone = ttk.Checkbutton(mf, text="明るい所の帯・黒いふちも直す（「残った点滅も消す」に足す。同じ高さの白い雲などだけが明るい・暗い所と、ふちが一瞬浮く所）",
+        self.c_tone = ttk.Checkbutton(mf, text="明るい所の帯・黒いふちも直す（上に足す。白い雲などだけが明るい・暗い所と、ふちが一瞬浮く所）",
                                       variable=self.v_tone, command=self.tone_changed)
         self.c_tone.pack(anchor="w", padx=48)
         # 手で決める（v1.73.0）：値の欄。前に手で決めて作ったもの（か、片づけた記録）があれば、その値から始める
