@@ -4335,6 +4335,359 @@ def head_lines(fix):
     return L + [f"    return c.HasAudio() ? AudioDub({parts[0]}, c) : {parts[0]}", "}", ""]
 
 
+# ---------- 絵の上下・左右の揺れを止める（v1.80.0。選んだ範囲だけ・はじめは切）
+# カメラが動かない場面なのに、絵全体が上下・左右に揺れる所（テープの走行の揺れ）。フィールドごとに、止まった背景のずれを 1行より細かく測り、
+# エンコードの avs で、インターレース解除のあと・拡大と同じ計算の中で戻す（絵をなめらかにする回数が増えないので、ぼけが増えない）。
+# 範囲全体で 1つの位置にそろえる（前後の平均に寄せるだけでは、0.5〜1 秒の波が残るため）。なので、カメラが動く場面には使わない（測るときに見分けて、断る）
+STEADY_ON = True                 # False にすると、まるごと切れる（avs に何も足さない）
+STEADY_VER = "1"                 # 測り方の版（計算を変えたら上げる）
+STEADY_NAME = "絵の揺れ止め.json"
+STEADY_SEC = 60.0                # 1回に測れる長さ（秒）
+STEADY_MIN = 8                   # これより短い範囲は、測らない（コマ）
+STEADY_BLOCK = (22, 72)          # 測る升目（フィールドの行 × 画素）
+STEADY_REF = 61                  # 手本（まん中の値の絵）に使うコマの数（範囲の中から等間隔に）
+STEADY_LIM = 40.0                # 手本との差がこれ以上の画素（人物など）は使わない
+STEADY_ERR = 0.35                # 升目のずれの誤差（見込み。絵の行・画素）がこれ以上なら、その升目は使わない（平らな空など）
+STEADY_AGREE = 0.6               # 升目のずれが、みんなのずれからこれ以上はなれていれば、合わない升目とする（行・画素。コマごとの差のまん中の値）
+STEADY_SHARE = 0.7               # 合う升目がこの割合に満たなければ、断る（場所ごとにずれ方が違う ＝ 奥行きのある動き・動くものばかり）
+STEADY_MAX = 5.0                 # ずれがこれを超えたら、断る（この測り方では、正しく出ない）
+STEADY_DRIFT = (1.5, 0.85)       # 一方へまっすぐ動いた量（範囲全体で）と、ずれのうち、まっすぐな動きで説明できる割合。両方がこれ以上なら、カメラの動きとして断る
+STEADY_TAPER = 10                # 範囲の端が場面の途中のとき、このコマ数で、戻す量を 0 に近づける（絵が跳ばないように）
+
+
+def _steady_smooth(y):
+    """上下のとなりと 1:2:1 でならす（フィールドは 1行おきなので、細かい横線のぎざぎざが、ずれの測り方を狂わせるため）"""
+    p = np.pad(y.astype(np.float32), ((1, 1), (0, 0)), "edge")
+    return (p[:-2] + 2 * p[1:-1] + p[2:]) / 4
+
+
+def _steady_move(y, dy, dx):
+    """絵 y（フィールド）を、上へ dy 行・左へ dx 画素ずらす（下・右へずれた絵を、手本の位置へ戻す。4 点の補間）"""
+    for axis, d in ((0, dy), (1, dx)):
+        k = int(np.floor(d))
+        f = d - k
+        if abs(d) < 1e-3:
+            continue
+        w = (((-0.5 * f + 1) * f - 0.5) * f, (1.5 * f - 2.5) * f * f + 1, ((-1.5 * f + 2) * f + 0.5) * f, (0.5 * f - 0.5) * f * f)
+        n = y.shape[axis]
+        y = sum(np.float32(v) * np.take(y, np.clip(np.arange(n) + k + j - 1, 0, n - 1), axis=axis) for j, v in enumerate(w))
+    return y
+
+
+def _steady_mid(s, e):
+    """升目のずれ s と誤差 e から、絵全体のずれ（フィールドの行, 画素）の見当をつける"""
+    v = []
+    for c in (0, 1):
+        g = e[:, c] < STEADY_ERR / (2 if c == 0 else 1)
+        v.append(float(np.median(s[g, c])) if g.any() else 0.0)
+    return v
+
+
+class _SteadyRef:
+    """1つの側のフィールドの手本と、その傾き。solve で、フィールド 1枚の、升目ごとのずれを出す"""
+
+    def __init__(self, ref, box):
+        (bh, bw), (x0, y0, x1, y1) = STEADY_BLOCK, box
+        self.nr, self.nc = (y1 - y0) // bh, (x1 - x0) // bw
+        self.cut = (slice(y0, y0 + self.nr * bh), slice(x0, x0 + self.nc * bw))
+        gy, gx = np.gradient(ref)
+        m = ref[self.cut]
+        self.m = m
+        self.g = (gy[self.cut], gx[self.cut], np.ones_like(m), (m - m.mean()) / 50)       # 上下・左右・明るさの足し引き・明るさの倍率
+
+    def cells(self, x):
+        bh, bw = STEADY_BLOCK
+        return x.reshape(self.nr, bh, self.nc, bw).sum((1, 3), dtype=np.float64).ravel()
+
+    def solve(self, f):
+        """(ずれ[升目, 2]（フィールドの行・画素。＋ ＝ 下・右へ）, 誤差の見込み[升目, 2])"""
+        d = f[self.cut] - self.m
+        k = (np.abs(d) < STEADY_LIM).astype(np.float32)
+        n = len(self.g)
+        A, b = np.zeros((self.nr * self.nc, n, n)), np.zeros((self.nr * self.nc, n))
+        for i in range(n):
+            gk = self.g[i] * k
+            b[:, i] = self.cells(gk * d)
+            for j in range(i, n):
+                A[:, i, j] = A[:, j, i] = self.cells(gk * self.g[j])
+        A += np.eye(n) * 1e-2
+        v = np.linalg.solve(A, b[:, :, None])[:, :, 0]
+        cnt = np.maximum(self.cells(k), 1)
+        res = np.maximum(self.cells(d * d * k) - (v * b).sum(1), 0) / cnt                 # 直線で説明できなかった分
+        err = np.sqrt(np.maximum(np.linalg.inv(A)[:, (0, 1), (0, 1)], 0) * res[:, None])
+        err[cnt < 0.5 * STEADY_BLOCK[0] * STEADY_BLOCK[1]] = 9.0
+        return -v[:, :2], err
+
+    def solve2(self, f):
+        """solve を、絵を戻しながら 2回（1回だけでは、1行より大きいずれが小さめに出る）"""
+        a = _steady_mid(*self.solve(f))
+        a = [max(-STEADY_MAX, min(STEADY_MAX, v)) for v in a]
+        s, e = self.solve(_steady_move(f, *a))
+        return s + np.array(a), e
+
+
+def steady_measure(read, count, h, w, rect=None, progress=None, stop=None, tff=True):
+    """count コマの、絵全体のずれを測る。read() ＝ (コマの番号, 明るさの絵[h, w]) を頭から順に返すもの（2回呼ぶ）。
+    rect ＝ (左, 上, 右, 下)：止まった背景の四角（省くと、画面全体から、同じ動きの所を選ぶ）。
+    戻り値：{"dy", "dx"（コマ × 先・後の 2つ。絵の行・画素。＋ ＝ 下・右へずれている。上の行のフィールド・下の行のフィールドの順）, "used", "of", "why"（断る理由。使えるなら空）}"""
+    fh = h // 2
+    box = (32, 12, w - 32, fh - 10) if not rect else (max(8, int(rect[0])), max(4, int(rect[1]) // 2), min(w - 8, int(rect[2])), min(fh - 8, int(rect[3]) // 2))
+    bh, bw = STEADY_BLOCK
+    if (box[2] - box[0]) < bw or (box[3] - box[1]) < bh:
+        return {"why": f"四角が小さすぎます（横 {bw}・縦 {bh * 2} 以上にしてください）"}
+    pick = sorted({int(round(v)) for v in np.linspace(0, count - 1, min(STEADY_REF, count))})
+    keep = {}
+    for i, y in read():
+        if stop and stop():
+            raise InterruptedError
+        if i in pick:
+            keep[i] = [_steady_smooth(y[k::2]) for k in (0, 1)]
+        if progress and i % 10 == 0:
+            progress(0.4 * i / count, "止まった絵の手本を作っています…")
+    refs = []
+    for k in (0, 1):
+        X = np.stack([keep[i][k] for i in pick])
+        M = np.median(X, axis=0)
+        for _ in range(3):                                # 測って戻した絵で、手本を作り直す（揺れでぼけた手本を、はっきりさせる）
+            R = _SteadyRef(M, box)
+            Z = []
+            for x in X:
+                Z.append(_steady_move(x, *_steady_mid(*R.solve2(x))))
+            M = np.median(np.stack(Z), axis=0)
+        refs.append(_SteadyRef(M, box))
+    del keep
+    sh, er = np.zeros((2 * count, refs[0].nr * refs[0].nc, 2)), np.zeros((2 * count, refs[0].nr * refs[0].nc, 2))
+    for i, y in read():
+        if stop and stop():
+            raise InterruptedError
+        for k in (0, 1):
+            sh[2 * i + k], er[2 * i + k] = refs[k].solve2(_steady_smooth(y[k::2]))
+        if progress and i % 10 == 0:
+            progress(0.4 + 0.6 * i / count, "ずれを測っています…")
+    sh[:, :, 0] *= 2                                      # フィールドの行 → 絵の行
+    er[:, :, 0] *= 2
+    out, used, of = [], [], []
+    for c in (0, 1):
+        good = np.median(er[:, :, c], axis=0) < STEADY_ERR
+        of.append(int(good.sum()))
+        if good.sum() < 3:
+            return {"why": ("上下" if c == 0 else "左右") + "のずれを測れる模様が足りません（平らな絵・暗い絵では測れません）"}
+        x, wt = sh[:, good, c], 1 / np.maximum(er[:, good, c], 0.02) ** 2
+        mid = np.median(x, axis=1)
+        for _ in range(3):
+            off = x - mid[:, None]
+            off -= np.median(off, axis=0)                 # 升目ごとの、いつも同じだけのずれ（手本のくせ）は、数えない
+            ok = np.median(np.abs(off), axis=0) < STEADY_AGREE
+            if ok.sum() < 3:
+                break
+            mid = np.median(x[:, ok] - np.median(x[:, ok] - mid[:, None], axis=0), axis=1)
+        used.append(int(ok.sum()))
+        if ok.sum() < 3 or ok.mean() < STEADY_SHARE:
+            return {"why": f"場所ごとに、ずれ方が合いません（同じ動きの所 {int(ok.sum())} ／ {int(good.sum())}）。カメラが動く場面か、動くものが多い場面のようです",
+                    "used": used, "of": of}
+        x = x[:, ok] - np.median(x[:, ok] - mid[:, None], axis=0)
+        u = wt[:, ok] * (np.abs(x - mid[:, None]) < 3 * STEADY_AGREE)
+        v = np.where(u.sum(1) > 0, (x * u).sum(1) / np.maximum(u.sum(1), 1e-9), mid)
+        t, b = v[0::2], v[1::2]                           # 上の行・下の行の手本は別々なので、位置の差をそろえる（揺れはなめらかにつながる）
+        if count > 2:
+            b = b - (np.median(b[:-1] - (t[:-1] + t[1:]) / 2) if tff else np.median(b[1:] - (t[:-1] + t[1:]) / 2))
+        v = np.stack([t, b] if tff else [b, t], 1).ravel()               # 時間の順
+        out.append(v - np.median(v))
+    dy, dx = out
+    k = 1 if tff else -1
+    r = {"dy": dy.reshape(-1, 2)[:, ::k], "dx": dx.reshape(-1, 2)[:, ::k], "used": used, "of": of, "why": ""}
+    for nm, v in (("上下", dy), ("左右", dx)):
+        x = np.linspace(-0.5, 0.5, len(v))
+        move = float((x * v).sum() / (x * x).sum())       # まっすぐな動きとして見たときの、範囲全体での動き
+        part = 1 - float(np.var(v - v.mean() - move * x) / max(np.var(v), 1e-9))
+        if np.abs(v).max() > STEADY_MAX:
+            r["why"] = f"{nm}のずれが大きすぎます（最大 {np.abs(v).max():.1f}）。この測り方で測れるのは {STEADY_MAX:.0f} までです。カメラが動く場面かもしれません"
+        elif abs(move) >= STEADY_DRIFT[0] and part >= STEADY_DRIFT[1]:
+            r["why"] = f"{nm}に、一方へ動き続けています（始めから終わりまで {move:+.1f}）。カメラが動く場面のようです（短い範囲では、揺れの途中だけを見ていることもあります。範囲を長くして測り直してください）"
+    return r
+
+
+def _steady_cells(y):
+    """場面の切りかわりを見るための、小さな絵（先の行のフィールドを、11 行 × 24 画素ずつ平均）"""
+    f = y[0::2].astype(np.float32)
+    h, w = f.shape[0] // 11, f.shape[1] // 24
+    return f[:h * 11, :w * 24].reshape(h, 11, w, 24).mean((1, 3))
+
+
+def _steady_cut(a, b):
+    """2つの小さな絵が、別の場面か（画面全体の明るさの上げ下げは数えない）"""
+    d = b - a
+    return float((np.abs(d - np.median(d)) > 8).mean()) > 0.5
+
+
+def steady_make(ffmpeg, path, s, e, nframes, w, h, fps, tff=True, rect=None, progress=None, stop=None):
+    """範囲 s 〜 e の揺れを測る。動画は読むだけ。戻り値は、steady_measure の結果に、範囲と端の様子を足したもの"""
+    num, den = (fps.split("/") + ["1"])[:2]
+    count = e - s + 1
+    if count < STEADY_MIN:
+        return {"why": f"範囲が短すぎます（{STEADY_MIN} コマ以上にしてください）"}
+    if count * float(den) / float(num) > STEADY_SEC + 0.1:
+        return {"why": f"1回に測れるのは {STEADY_SEC:.0f} 秒までです。短い範囲に分けてください"}
+    seen, cuts = {}, []
+
+    def read():
+        first = max(0, s - 1)
+        last = min(nframes - 1, e + 1)
+        got, old = 0, None
+        for k, buf in enumerate(_flick_frames(ffmpeg, path, first, last - first + 1, w, h, fps)):
+            y = np.frombuffer(buf, np.uint8, w * h).reshape(h, w)
+            n = first + k
+            if "done" not in seen:
+                c = _steady_cells(y)
+                if old is not None and _steady_cut(old, c):
+                    cuts.append(n)
+                old = c
+            if s <= n <= e:
+                got += 1
+                yield n - s, y
+        if got != count:
+            raise RuntimeError("動画を最後まで読めませんでした")
+        if "done" not in seen:
+            seen["done"] = True
+            inside = [n for n in cuts if s < n <= e]
+            if inside:
+                raise ValueError(f"範囲の中で、場面が変わっています（#{inside[0]}）。1つの場面だけの範囲にしてください")
+
+    try:
+        r = steady_measure(read, count, h, w, rect, progress, stop, tff)
+    except ValueError as ex:
+        return {"why": str(ex)}
+    r.update(s=s, e=e, tff=bool(tff), rect=list(rect) if rect else None,
+             open=[bool(s > 0 and s not in cuts), bool(e < nframes - 1 and e + 1 not in cuts)])
+    return r
+
+
+def steady_path(path):
+    """揺れ止めの記録（元の動画の横）"""
+    return os.path.splitext(path)[0] + "." + STEADY_NAME
+
+
+def steady_load(path):
+    """測ってある範囲の一覧（無い・動画が別の中身・読めないときは []）"""
+    try:
+        with open(steady_path(path), encoding="utf-8") as f:
+            d = json.load(f)
+        if d.get("format") != 1 or d["source_size"] != os.path.getsize(path):
+            return []
+        out = []
+        for r in d["ranges"]:
+            s, e = int(r["s"]), int(r["e"])
+            dy, dx = ([[float(v) for v in p] for p in r[k]] for k in ("dy", "dx"))
+            if s < 0 or e < s or any(len(v) != e - s + 1 or any(len(p) != 2 or not all(math.isfinite(x) for x in p) for p in v) for v in (dy, dx)):
+                continue
+            out.append(dict(r, s=s, e=e, dy=dy, dx=dx, on=bool(r.get("on")), open=[bool(v) for v in (list(r.get("open") or []) + [True, True])[:2]]))
+        return sorted(out, key=lambda r: r["s"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
+def steady_save(path, ranges):
+    """一覧を書く（空なら、記録のファイルを消す）"""
+    js = steady_path(path)
+    if not ranges:
+        if os.path.exists(js):
+            os.remove(js)
+        return
+    with open(js + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({"format": 1, "source_size": os.path.getsize(path), "ranges": ranges}, f, ensure_ascii=False)
+    os.replace(js + ".tmp", js)
+
+
+def steady_row(r):
+    """steady_make の結果 → 記録する形（はじめは、使わない）"""
+    return {"s": r["s"], "e": r["e"], "on": False, "ver": STEADY_VER, "made": time.strftime("%Y-%m-%d %H:%M"), "tff": r["tff"], "rect": r["rect"], "open": r["open"],
+            "used": r["used"], "of": r["of"], "dy": [[round(float(v), 3) for v in p] for p in r["dy"]], "dx": [[round(float(v), 3) for v in p] for p in r["dx"]]}
+
+
+def steady_put(path, r):
+    """測った範囲を、一覧に足す（同じ範囲は入れかえ）。別の範囲と重なるときは ValueError"""
+    rows = [x for x in steady_load(path) if (x["s"], x["e"]) != (r["s"], r["e"])]
+    hit = [x for x in rows if x["s"] <= r["e"] and r["s"] <= x["e"]]
+    if hit:
+        raise ValueError("もうある範囲（" + "・".join(f"#{x['s']} 〜 #{x['e']}" for x in hit) + "）と重なっています。先に、そちらを消してください")
+    steady_save(path, sorted(rows + [steady_row(r)], key=lambda x: x["s"]))
+
+
+def steady_width(r):
+    """揺れの幅（上下の行, 左右の画素）"""
+    return tuple(max(max(p) for p in r[k]) - min(min(p) for p in r[k]) for k in ("dy", "dx"))
+
+
+def steady_text(r):
+    """測った結果を、人が読める 1行にする"""
+    a, b = steady_width(r)
+    u, o = r.get("used") or [0, 0], r.get("of") or [0, 0]
+    return f"揺れの幅 上下 {a:.1f} 行・左右 {b:.1f} 画素（同じ動きの所 上下 {u[0]}／{o[0]}・左右 {u[1]}／{o[1]}）"
+
+
+def steady_fix(path):
+    """エンコードで止める範囲（無ければ None）"""
+    if not STEADY_ON or not path or not os.path.exists(steady_path(path)):
+        return None
+    return [r for r in steady_load(path) if r["on"]] or None
+
+
+def steady_plan(ranges, o, segs, nframes, sync):
+    """揺れ止めを掛ける、インターレース解除のあとのコマの一覧 [(番号, 上下, 左右)]（番号の小さい順）。
+    コマ番号は、カット編集と、映像を音声に合わせて抜いた・足した分を読みかえる。24p化する区間・インターレース解除をしない動画には掛けない"""
+    if not o["deint"] and not any(f for _, _, f in segs) and not cpu_deint(o):
+        return []
+    last = o["field"] != "TFF"                            # 下の行のフィールドが先の録画では、先のコマ ＝ 下の行
+    out, base = {}, 0
+    twice = {f for f, d in sync if d > 0}
+    for s_, e_, f24 in segs or [(0, max(nframes - 1, max(r["e"] for r in ranges)), bool(o.get("anime24")))]:
+        for r in () if f24 else ranges:
+            n = r["e"] - r["s"] + 1
+            t = min(STEADY_TAPER, n // 2)
+            for f in range(max(s_, r["s"]), min(e_, r["e"]) + 1):
+                i = f - r["s"]
+                k = min(1.0, (i + 0.5) / t) if r["open"][0] else 1.0
+                k = min(k, (n - i - 0.5) / t) if r["open"][1] else k
+                at = 2 * (base + sync_map(f, sync) - sync_map(s_, sync))
+                for c in (0, 1):
+                    v = (r["dy"][i][c ^ last] * k, r["dx"][i][c ^ last] * k)
+                    out[at + c] = v
+                    if f in twice:
+                        out[at + 2 + c] = v
+        base += sync_map(e_, sync) - sync_map(s_, sync) + 1 + (e_ in twice)
+    return [(n, *out[n]) for n in sorted(out)]
+
+
+def steady_idle(r, o, cuts, nframes):
+    """この範囲の揺れ止めが、今の設定では掛からないとき、その説明（掛かるなら空）"""
+    if steady_plan([r], o, normalize_cuts(cuts or []), nframes, []):
+        return ""
+    return "ただし、今の設定では掛かりません（24p化する区間か、残す区間の外か、インターレース解除が切になっています）。"
+
+
+def steady_lines(plan):
+    """avs に入れる、揺れ止めの関数。拡大と同じ 1回の計算の中で、絵の位置を戻す（コマ数は同じ・音声は元のまま）"""
+    parts, pos = [], 0
+    for n, y, x in plan:
+        if n > pos:
+            parts.append(f"r.Trim({pos}, -{n - pos})")
+        parts.append(f"SteadyOne(k, {n}, {x:.3f}, {y:.3f}, w, h)")
+        pos = n + 1
+    L = [f"# 絵の上下・左右の揺れを止める（{len(plan)} コマ。拡大と同じ計算の中で、位置を戻す。コマ数は同じ・音声は元のまま）",
+         "function SteadyOne(clip k, int n, float x, float y, int w, int h) {",
+         "    return k.Trim(n, -1).Spline36Resize(w, h, x, y, k.Width(), k.Height())", "}",
+         "function Steady(clip c, int w, int h) {", "    k = c.KillAudio()", "    r = (w == k.Width() && h == k.Height()) ? k : k.Spline36Resize(w, h)"]
+    tail = f"(k.FrameCount() > {pos}) ? z + r.Trim({pos}, 0) : z"
+    lv = 0
+    while len(parts) > 1:
+        names = []
+        for i in range(0, len(parts), 16):
+            names.append(f"p{lv}_{i // 16}")
+            L.append(f"    {names[-1]} = " + " + ".join(parts[i:i + 16]))
+        parts, lv = names, lv + 1
+    return L + [f"    z = {parts[0]}", f"    z = {tail}", "    return c.HasAudio() ? AudioDub(z, c) : z", "}", ""]
+
+
 # ---------- 動画全体から、明るさの揺れを探す（v1.53.0。見るだけ・目安。設定・avs・動画には触らない）
 FSCAN_W, FSCAN_H = 32, 24        # 1フィールドを、この大きさに縮めて見る（面で平均する）
 FSCAN_JUMP = 0.02                # となりのフィールドとの明るさの比が、これ以上変わったら「飛び」
@@ -4971,6 +5324,10 @@ def build_script(path, o, cuts=None, nframes=0):
                 rate = 0.0
         else:
             sync, sync_fps, _ = load_sync_plan(path, nframes)
+    # 絵の揺れ止め（v1.80.0。使うと決めた範囲だけ。無ければ avs は今までと 1文字も変わらない）
+    steady = steady_plan(o["_steady"], o, segs, nframes, sync) if o.get("_steady") and src == "AviSource" else []
+    if steady:
+        L += [""] + steady_lines(steady)
     rate_note = "# 映像を音声に合わせる（速さの表示だけを、録画の記録で測った値にする。コマも音声も変えない）"
 
     # SRestoreのあとに AssumeFPS で正確に 24000/1001 にそろえる（長い動画での音ズレ防止）
@@ -5078,10 +5435,14 @@ def build_script(path, o, cuts=None, nframes=0):
     if o["resize"]:
         w = _num(o["width"], "横幅", True)
         h = _num(o["height"], "縦幅", True)
-        if rows:
+        if steady:
+            L += ["", f"Steady({w}, {full_height(float(h), rows) if rows else h})      # 拡大と、絵の揺れ止め"]
+        elif rows:
             L += ["", f"Spline36Resize({w}, {full_height(float(h), rows)})      # フルで録った動画（720x{rows}）：全部の行を出す。画素の形は同じなので、縦幅を {h} から行の分だけ大きくする"]
         else:
             L += ["", f"Spline36Resize({w}, {h})"]
+    elif steady:
+        L += ["", "Steady(Width(), Height())      # 絵の揺れ止め"]
 
     # 色かぶり補正：16bit の RGB にした所で、赤・緑・青に倍率を掛ける（Levels・Tweak・リサイズのあと）
     cast = color.get("cast")
@@ -12206,7 +12567,7 @@ class AssistWindow:
         if not (path and info):
             return "動画の長さがまだ分かりません。"
         o = self.options()
-        plan = plan_real(path, dict(o, _flick=self.app.flick_fixes(path), _head=head_fix(path)), self.app.cuts.get(path), info["nframes"], n)
+        plan = plan_real(path, dict(o, _flick=self.app.flick_fixes(path), _head=head_fix(path), _steady=steady_fix(path)), self.app.cuts.get(path), info["nframes"], n)
         return plan if isinstance(plan, str) else plan + (o,)
 
     def update_real_ui(self):
@@ -14392,7 +14753,7 @@ class ReviewWindow:
         if count < 1:
             self.real_note("この行の場所は、動画の長さを超えています。")
             return
-        o = dict(app.opts_for(self.path), _flick=app.flick_fixes(self.path), _head=head_fix(self.path))
+        o = dict(app.opts_for(self.path), _flick=app.flick_fixes(self.path), _head=head_fix(self.path), _steady=steady_fix(self.path))
         try:
             side, text, s, e = view_plan(self.path, o, app.cuts.get(self.path), i["nframes"], a, a + count - 1)
             build_ffmpeg_cmd("ffmpeg", "x.avs", "x.mp4", o)
@@ -14747,6 +15108,22 @@ TIPS_HEAD = {
 TIPS_HEAD_NAMED = {
     "tree": "見つかった所の一覧です。行を選ぶと、下に前と後が出ます。\n左の ☑ を外すと、その所は直しません（演出の光を直してしまった所など）。",
     "canvas": "左 ＝ 今のまま・右 ＝ 直したあと。切りかわりの前後を、ゆっくりくり返します。",
+}
+TIPS_STEADY = {
+    "開始点〜終了点を測る": "メインの画面の「ここを開始点に」「ここを終了点に」で囲んだ範囲の、絵の揺れを測ります（1回に 60 秒まで）。\n"
+                            "1つの場面を、最初のコマから最後のコマまで囲むのがいちばんきれいです。測っただけでは、使われません。",
+    "この範囲で使う": "選んだ範囲の揺れを、エンコードで止めるようにします。元の動画は変えません。\nもう一度押すと、やめられます。",
+    "使うのをやめる": "この範囲の揺れ止めを、エンコードで使わないようにします（測った結果は残ります）。",
+    "この範囲を消す…": "選んだ範囲を、一覧から消します。動画には触りません。",
+    "その場所へ移動": "選んだ範囲の始まりを、メインの画面で出します。",
+    "画面全体に戻す": "囲んだ四角をやめて、画面全体から自動で測るように戻します。",
+    "まん中を大きくして見る": "絵のまん中を 3 倍に大きくします。小さな揺れが、止まったかを見やすくなります。",
+    "閉じる": "この窓を閉じます。測った結果と「使う」は残ります。",
+}
+TIPS_STEADY_NAMED = {
+    "tree": "測った範囲の一覧です。☑ の範囲だけ、エンコードで揺れを止めます。行を選ぶと、下に前と後が出ます（頭から約 5 秒。ふつうの約半分の速さ）。",
+    "canvas": "左 ＝ 今のまま・右 ＝ 止めたあと（だいたいの見本。本番と同じ絵は、確認リストの「仕上がりで見る」で見られます）。\n"
+              "左の絵の上をなぞると、測る場所の四角を決められます。",
 }
 TIPS_REDO = {
     "☑ の所をやり直す": "☑ の付いた所を、同じ範囲・同じ直し方で、今の版の計算で作り直します。\n"
@@ -15369,6 +15746,334 @@ class FlickScanWindow:
         self.app.flick_scan_win = None
         if self.job:
             self.app.flick_scan_job = False
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+
+class SteadyWindow:
+    """「絵の揺れを止める」の窓（v1.80.0）。範囲を測り、前と後を見比べてから、使うかを決める。元の動画は変えない"""
+    SHOW = 150                                    # 見比べに出す長さ（コマ）
+    SLOW = 33                                     # 再生の間隔（ミリ秒。1フィールドずつ。ふつうの約半分の速さ）
+
+    def __init__(self, app, path):
+        self.app, self.path = app, path
+        info = app.finfo.get(path) or {}
+        self.fps, self.nframes = info.get("fps") or 29.97, info.get("nframes") or 0
+        self.ff, self.probe = app.tool("ffmpeg"), app.tool("ffprobe")
+        self.q = queue.Queue()
+        self.stop, self.job, self.rows = False, False, []
+        self.shots, self.pos, self.want, self.size = [], 0, None, (720, 480)
+        self.rect, self.drag = None, None
+        w = self.win = tk.Toplevel(app.root)
+        w.title("絵の揺れを止める")
+        w.transient(app.root)
+        w.resizable(False, False)
+        w.protocol("WM_DELETE_WINDOW", self.close)
+        low = w.winfo_screenheight() < 1000
+        self.pw = 320 if low else FLICK_PV_W
+        self.ph = int(self.pw * 3 / 4)
+        W = max(700, 2 * self.pw)
+        pad = dict(padx=10, pady=3)
+        foot = ttk.Frame(w); foot.pack(side="bottom", fill="x", padx=10, pady=(4, 10))
+        self.b_use = ttk.Button(foot, text="この範囲で使う", command=self.use, state="disabled")
+        self.b_use.pack(side="right")
+        ttk.Button(foot, text="閉じる", command=self.close).pack(side="right", padx=6)
+        self.b_run = ttk.Button(foot, text="開始点〜終了点を測る", command=self.start)
+        self.b_run.pack(side="left")
+        ttk.Button(foot, text="その場所へ移動", command=self.goto).pack(side="left", padx=6)
+        ttk.Button(foot, text="この範囲を消す…", command=self.drop).pack(side="left")
+        ttk.Label(w, text=os.path.basename(path), font=app.font_bold).pack(anchor="w", **pad)
+        ttk.Label(w, text="カメラが動かない場面なのに、絵全体が上下・左右に揺れる所を止めます。1つの場面だけを、開始点・終了点で囲んで測ります。\n"
+                          "カメラが動く場面には使えません。元の動画は変えません（エンコードのとき、拡大と一緒に位置を戻します）。",
+                  foreground=ui_color("muted"), justify="left", wraplength=W + 150).pack(anchor="w", **pad)
+        self.bar = ttk.Progressbar(w, maximum=1.0, length=W + 150)
+        self.bar.pack(**pad)
+        self.note = ttk.Label(w, text="", justify="left", wraplength=W + 150)
+        self.note.pack(anchor="w", **pad)
+        lrow = ttk.Frame(w); lrow.pack(fill="x", **pad)
+        self.tree = ttk.Treeview(lrow, columns=("on", "at", "how"), show="headings", height=3 if low else 5, selectmode="browse")
+        for c, t, wd in (("on", "使う", 50), ("at", "場所", 230), ("how", "揺れの幅", 400)):
+            self.tree.heading(c, text=t, anchor="w")
+            self.tree.column(c, width=wd, anchor="w")
+        sb = ttk.Scrollbar(lrow, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="x", expand=True)
+        sb.pack(side="left", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.pick())
+        self.tree.bind("<Double-Button-1>", lambda e: self.goto())
+        cap = ttk.Frame(w); cap.pack(fill="x", padx=10)
+        ttk.Label(cap, text="今のまま", font=app.font_bold).pack(side="left")
+        self.v_big = tk.BooleanVar(value=False)
+        self.c_big = ttk.Checkbutton(cap, text="まん中を大きくして見る", variable=self.v_big, command=self.draw)
+        self.c_big.pack(side="left", padx=16)
+        ttk.Label(cap, text="止めたあと", font=app.font_bold).pack(side="right")
+        self.canvas = tk.Canvas(w, width=2 * self.pw, height=self.ph, bg="black", highlightthickness=0)
+        self.canvas.pack(padx=10)
+        for ev, fn in (("<Button-1>", self.drag_start), ("<B1-Motion>", self.drag_move), ("<ButtonRelease-1>", self.drag_end)):
+            self.canvas.bind(ev, fn)
+        rrow = ttk.Frame(w); rrow.pack(fill="x", padx=10, pady=(3, 0))
+        self.l_rect = ttk.Label(rrow, text="", foreground=ui_color("muted"))
+        self.l_rect.pack(side="left")
+        self.b_rect = ttk.Button(rrow, text="画面全体に戻す", command=self.whole, state="disabled")
+        self.b_rect.pack(side="right")
+        w.after(1, lambda: add_tips(w, TIPS_STEADY, self, TIPS_STEADY_NAMED))
+        self.photo = None
+        self.show_rect()
+        self.fill()
+        if not self.rows:
+            self.first_shot()
+        self.tick()
+        self.play()
+
+    # ---- 測る場所の四角（左の絵の上をなぞって決める。決めなければ画面全体から自動で選ぶ）
+    def show_rect(self):
+        self.l_rect.config(text="測る場所：" + (f"四角の中だけ（{self.rect[0]},{self.rect[1]} 〜 {self.rect[2]},{self.rect[3]}）" if self.rect
+                                               else "画面全体（同じ動きの所を自動で選ぶ。うまく測れないときは、左の絵で、止まった背景をなぞって囲む）"))
+        self.b_rect.config(state="normal" if self.rect else "disabled")
+
+    def whole(self):
+        self.rect = None
+        self.show_rect()
+        self.draw()
+
+    def drag_start(self, ev):
+        self.drag = (ev.x, ev.y) if ev.x < self.pw and not self.v_big.get() and not self.job else None
+
+    def drag_move(self, ev):
+        if self.drag:
+            self.canvas.delete("drag")
+            self.canvas.create_rectangle(*self.drag, max(0, min(self.pw - 1, ev.x)), max(0, min(self.ph - 1, ev.y)), outline="#ffcc00", tags="drag")
+
+    def drag_end(self, ev):
+        if not self.drag:
+            return
+        (x, y), self.drag = self.drag, None
+        self.canvas.delete("drag")
+        x1, y1 = max(0, min(self.pw - 1, ev.x)), max(0, min(self.ph - 1, ev.y))
+        kx, ky = self.size[0] / self.pw, self.size[1] / self.ph
+        r = (int(min(x, x1) * kx), int(min(y, y1) * ky), int(max(x, x1) * kx), int(max(y, y1) * ky))
+        if r[2] - r[0] < 2 * STEADY_BLOCK[1] or r[3] - r[1] < 4 * STEADY_BLOCK[0]:
+            if r[2] - r[0] > 8 or r[3] - r[1] > 8:
+                self.note.config(text="四角が小さすぎます。もう少し大きく囲んでください。", foreground=ui_color("bad"))
+            return
+        self.rect = r
+        self.show_rect()
+        self.draw()
+
+    # ---- 測る
+    def start(self):
+        if self.job:
+            self.stop = True
+            return
+        app = self.app
+        if not self.ff:
+            self.note.config(text="「通常用ffmpeg」が見つかりません。「④ エンコード」で選んでください。", foreground=ui_color("bad"))
+            return
+        s, e = app.pend["s"], app.pend["e"]
+        if app.cur_path != self.path or s is None or e is None:
+            messagebox.showinfo(APP_TITLE, "先に、メインの画面でこの動画を選び、揺れる場面を「ここを開始点に」「ここを終了点に」で囲んでください。\n\n"
+                                           "1つの場面だけを、場面の最初のコマから最後のコマまで囲むのがいちばんきれいです。", parent=self.win)
+            return
+        s, e = int(s), int(e)
+        hit = [r for r in self.rows if r["s"] <= e and s <= r["e"]]
+        if [r for r in hit if (r["s"], r["e"]) != (s, e)]:
+            messagebox.showinfo(APP_TITLE, "もうある範囲と重なっています。先に、そちらを消してください。", parent=self.win)
+            return
+        if hit and not messagebox.askyesno(APP_TITLE, "この範囲は、もう測ってあります。測り直しますか？\n\n（「使う」は、切に戻ります）", parent=self.win):
+            return
+        self.job, self.stop, self.t0 = True, False, time.time()
+        self.b_run.config(text="中止")
+        self.shots, self.want = [], None
+        self.canvas.delete("all")
+        self.note.config(text="測っています…", foreground="")
+        self.update_buttons()
+        threading.Thread(target=self.work, args=(s, e, self.rect, app.opts_for(self.path)["field"] == "TFF"), daemon=True).start()
+
+    def work(self, s, e, rect, tff):
+        try:
+            st = flick_stream(self.probe or "ffprobe", self.path)
+            if isinstance(st, str):
+                raise RuntimeError(st)
+            self.q.put(("done", steady_make(self.ff, self.path, s, e, self.nframes, *st, tff, rect, lambda f, t: self.q.put(("prog", f, t)), lambda: self.stop)))
+        except InterruptedError:
+            self.q.put(("stopped",))
+        except Exception as ex:
+            self.q.put(("error", str(ex)))
+
+    def tick(self):
+        try:
+            while True:
+                m = self.q.get_nowait()
+                if m[0] == "prog":
+                    self.bar.config(value=m[1])
+                    self.note.config(text=f"{m[2]} {m[1] * 100:.0f}%　閉じると中止します。")
+                elif m[0] == "shots":
+                    if m[1] == self.want:
+                        self.shots, self.size, self.pos = m[2], m[3], 0
+                else:
+                    self.job = False
+                    self.bar.config(value=0)
+                    self.b_run.config(text="開始点〜終了点を測る")
+                    self.finish(m)
+        except queue.Empty:
+            pass
+        try:
+            self.win.after(80, self.tick)
+        except tk.TclError:
+            pass
+
+    def finish(self, m):
+        text, color, sel = "", "", None
+        if m[0] == "done":
+            r = m[1]
+            if r["why"] and not ("dy" in r and messagebox.askyesno(
+                    APP_TITLE, "この範囲には、揺れ止めは向いていないようです。\n\n" + r["why"] + "。\n\nそれでも、一覧に入れて、見比べてみますか？", parent=self.win)):
+                text, color = "測れませんでした：" + r["why"] + "。", ui_color("bad")
+            else:
+                try:
+                    steady_put(self.path, r)
+                    sel = r["s"]
+                    text = "測りました。下の左右を見比べて、よければ「この範囲で使う」を押してください。" + (
+                        "\n範囲の端が場面の途中なので、そこでは少しずつ元の位置へ戻します（場面の端から端までを囲むと、全部止まります）。" if any(r["open"]) else "")
+                except (OSError, ValueError) as ex:
+                    text, color = f"記録できませんでした：{ex}", ui_color("bad")
+        elif m[0] == "stopped":
+            text = "中止しました。"
+        else:
+            text, color = "できませんでした：" + m[1], ui_color("bad")
+        self.fill(sel)
+        self.app.steady_changed(self.path)
+        self.note.config(text=text, foreground=color)
+
+    # ---- 一覧
+    def fill(self, sel=None):
+        cur = self.tree.selection()
+        sel = str(sel) if sel is not None else (cur[0] if cur else "")
+        self.rows = steady_load(self.path)
+        self.tree.delete(*self.tree.get_children())
+        for r in self.rows:
+            self.tree.insert("", "end", iid=str(r["s"]), values=("☑" if r["on"] else "☐", f"{fmt_tc(r['s'], self.fps)}（#{r['s']} 〜 #{r['e']}）", steady_text(r)[5:]))
+        if self.rows:
+            i = sel if self.tree.exists(sel) else str(self.rows[0]["s"])
+            self.tree.selection_set(i)
+            self.tree.see(i)
+        elif not self.job:
+            self.note.config(text="まだ測っていません。揺れる場面を、メインの画面の「ここを開始点に」「ここを終了点に」で囲んで、「開始点〜終了点を測る」を押します。", foreground="")
+        self.update_buttons()
+
+    def current(self):
+        sel = self.tree.selection()
+        return next((r for r in self.rows if sel and str(r["s"]) == sel[0]), None)
+
+    def update_buttons(self):
+        r = self.current()
+        self.b_use.config(state="normal" if r and not self.job else "disabled", text="使うのをやめる" if r and r["on"] else "この範囲で使う")
+
+    def save(self, rows):
+        try:
+            steady_save(self.path, rows)
+        except OSError as ex:
+            messagebox.showerror(APP_TITLE, f"記録できませんでした：\n{ex}", parent=self.win)
+        self.fill()
+        self.app.steady_changed(self.path)
+
+    def use(self):
+        r = self.current()
+        if not r or self.job:
+            return
+        on = r["on"] = not r["on"]
+        self.save(self.rows)
+        idle = steady_idle(r, self.app.opts_for(self.path), self.app.cuts.get(self.path), self.nframes) if on else ""
+        self.note.config(text="エンコードのとき、この範囲の揺れを止めます。" + (idle or "確認リストの「仕上がりで見る」でも見られます。") if on else "使わないようにしました（測った結果は残っています）。",
+                         foreground=ui_color("bad" if idle else "good") if on else "")
+
+    def drop(self):
+        r = self.current()
+        if r and not self.job and messagebox.askyesno(APP_TITLE, f"#{r['s']} 〜 #{r['e']} の揺れ止めを、一覧から消しますか？\n\n（測った結果だけを消します。動画には触りません）", parent=self.win):
+            self.shots, self.want = [], None
+            self.canvas.delete("all")
+            self.save([x for x in self.rows if x is not r])
+
+    def goto(self):
+        r = self.current()
+        if not r:
+            return
+        if self.app.cur_path != self.path:
+            messagebox.showinfo(APP_TITLE, "メインの画面で、この動画を選び直してから押してください。", parent=self.win)
+            return
+        self.app.goto_frame(r["s"])
+
+    # ---- 前と後の絵
+    def pick(self):
+        r = self.current()
+        self.update_buttons()
+        if self.job or not r:
+            return
+        key = (r["s"], r["e"], r.get("made"))
+        if key != self.want:
+            self.want, self.shots = key, []
+            threading.Thread(target=self.load_shots, args=(key, r["s"], r), daemon=True).start()
+
+    def first_shot(self):
+        """まだ何も測っていないとき：今見ているコマを出す（四角を決められるように）"""
+        if self.app.cur_path == self.path:
+            n = min(max(0, int(self.app.pos.get())), max(0, self.nframes - 1))
+            self.want = ("今", n)
+            threading.Thread(target=self.load_shots, args=(self.want, n, None), daemon=True).start()
+
+    def load_shots(self, key, s, r):
+        try:
+            st = flick_stream(self.probe or "ffprobe", self.path)
+            if isinstance(st, str) or not self.ff:
+                return
+            w, h, fps = st
+            n, shots = (min(self.SHOW, r["e"] - s + 1) if r else 1), []
+            for i, buf in enumerate(_flick_frames(self.ff, self.path, s, n, w, h, fps)):
+                if self.want != key:
+                    return
+                y = np.frombuffer(buf, np.uint8, w * h).reshape(h, w)
+                for c in ((0, 1) if not r or r["tff"] else (1, 0)):
+                    f = y[c::2].astype(np.float32)
+                    pair = [_steady_move(f, -0.5 * c, 0)]                # 下の行のフィールドを、上の行の位置にそろえて見せる
+                    pair.append(_steady_move(f, r["dy"][i][c] / 2 - 0.5 * c, r["dx"][i][c]) if r else pair[0])
+                    shots.append((2 * (s + i) + c, np.clip(np.concatenate(pair, axis=1) + 0.5, 0, 255).astype(np.uint8)))
+            self.q.put(("shots", key, shots, (w, h)))
+        except Exception:
+            pass                                 # 絵が出ないだけ（直しの中身には関係しない）
+
+    def draw(self):
+        if not self.shots:
+            return
+        a = self.shots[self.pos % len(self.shots)][1]
+        h, w = a.shape[0], a.shape[1] // 2
+        im = Image.new("L", (2 * self.pw, self.ph))
+        box = (w // 3, h // 3, w - w // 3, h - h // 3) if self.v_big.get() else (0, 0, w, h)
+        for k in (0, 1):
+            im.paste(Image.fromarray(a[:, k * w:(k + 1) * w]).resize((self.pw, self.ph), Image.BICUBIC, box=box), (k * self.pw, 0))
+        self.photo = ImageTk.PhotoImage(im)
+        self.canvas.delete("pic")
+        self.canvas.create_image(0, 0, image=self.photo, anchor="nw", tags="pic")
+        self.canvas.create_line(self.pw, 0, self.pw, self.ph, fill="#ffffff", tags="pic")
+        if self.rect and not self.v_big.get():
+            kx, ky = self.pw / self.size[0], self.ph / self.size[1]
+            self.canvas.create_rectangle(self.rect[0] * kx, self.rect[1] * ky, self.rect[2] * kx, self.rect[3] * ky, outline="#ffcc00", tags="pic")
+        self.canvas.tag_raise("drag")
+
+    def play(self):
+        t0 = time.time()
+        if self.shots and not self.job and not self.drag:
+            self.draw()
+            self.pos = (self.pos + 1) % len(self.shots)
+        try:
+            self.win.after(max(5, self.SLOW - int((time.time() - t0) * 1000)), self.play)
+        except tk.TclError:
+            pass
+
+    def close(self):
+        self.stop, self.want = True, None
+        self.app.steady_win = None
         try:
             self.win.destroy()
         except tk.TclError:
@@ -16777,6 +17482,7 @@ class App:
         self.flick_scans = {}      # 動画のパス → 「動画全体から、明るさの揺れを探す」の結果（起動している間だけ覚える。v1.53.0）
         self.flick_scan_win = None
         self.flick_scan_job = False
+        self.steady_win = None                         # 「絵の揺れを止める」の窓（v1.80.0）
         self.head_win, self.head_job = None, False     # 「場面の頭の明るさを直す」の窓・調べている間（v1.58.0）
         self.covers = {}           # 動画のパス → mp4 に付けるサムネの画像（無ければ付けない）
         self.fsets = {}            # 動画のパス → その動画の設定（FILE_KEYS の分）
@@ -17782,7 +18488,15 @@ class App:
                              "1・2 の「揺れ」とは別の直しです（両方使えます。重なる所は、ならした範囲のほうが使われます）。\n"
                              "窓で確かめて、「この直しを使う」を押したときだけ、使われます。")
 
-        r5 = step("4", "確認", "AI連携で、AI が「確認してほしい所」を送ってきたときの一覧です（AI連携を使わないなら、ここは使いません）。")
+        r4 = step("4", "絵の揺れ", "カメラが動かない場面なのに、絵全体が上下・左右に揺れる所を止めます（明るさとは別の直しです）。")
+        self.b_steady = ttk.Button(r4, text="絵の揺れを止める…", command=self.open_steady)
+        self.b_steady.pack(side="left")
+        self.fl_steady_note = ttk.Label(r4, text="", foreground=ui_color("muted"))
+        self.fl_steady_note.pack(side="left", padx=8)
+        ToolTip(self.b_steady, "揺れる場面を、2 の「ここを開始点に」「ここを終了点に」で囲んでから開きます。\n"
+                               "窓で測って、前と後を見比べて、「この範囲で使う」を押したときだけ、使われます。\n"
+                               "カメラが動く場面・24p化する区間・インターレース解除をしない動画には、掛かりません。")
+        r5 = step("5", "確認", "AI連携で、AI が「確認してほしい所」を送ってきたときの一覧です（AI連携を使わないなら、ここは使いません）。")
         self.b_review = ttk.Button(r5, text="確認リスト…", command=self.open_review)
         self.b_review.pack(side="left")
         self.fl_review_note = ttk.Label(r5, text="", width=1, foreground=ui_color("muted"))      # width=1 ＝ 文が長くても、タブの要る幅を広げない（左右の境目が動かなくなるため）
@@ -18443,6 +19157,27 @@ class App:
             return
         self.head_win = HeadWindow(self, self.cur_path)
 
+    def open_steady(self):
+        """絵の上下・左右の揺れを止める窓（v1.80.0）"""
+        if not HAS_PREVIEW:
+            messagebox.showinfo(APP_TITLE, "この機能には、Pillow と numpy が要ります。")
+            return
+        if self.steady_win:
+            if self.steady_win.path == self.cur_path:
+                self.steady_win.win.lift()
+                return
+            if self.steady_win.job and not messagebox.askyesno(APP_TITLE, "別の動画の「絵の揺れを止める」が、まだ途中です。中止して、この動画で開きますか？"):
+                return
+            self.steady_win.close()
+        if not (self.cur_path and self.cur_info()):
+            messagebox.showinfo(APP_TITLE, "先に、動画を選んでください。")
+            return
+        self.steady_win = SteadyWindow(self, self.cur_path)
+
+    def steady_changed(self, path):
+        if path == self.cur_path:
+            self.update_flick_button()
+
     def scan_marks(self):
         """「動画全体から探す」の窓が開いていたら、「直し」の列を今の様子に直す（v1.58.2）"""
         if self.flick_scan_win:
@@ -18463,6 +19198,11 @@ class App:
         self.b_head.config(text=("☑ " if used else "") + "場面の頭の明るさを直す…")
         self.fl_head_note.config(text="" if not path else ("☑ エンコードで使います" if used else "使っていません"),
                                  foreground=ui_color("good" if used else "muted"))
+        steady = steady_load(path) if path and os.path.exists(steady_path(path)) else []
+        on = sum(1 for r in steady if r["on"])
+        self.b_steady.config(text=("☑ " if on else "") + "絵の揺れを止める…")
+        self.fl_steady_note.config(text="" if not path else (f"☑ {on} か所をエンコードで止めます" if on else f"測ってある {len(steady)} か所・使っていません" if steady else "使っていません"),
+                                   foreground=ui_color("good" if on else "muted"))
         self.fl_scan_note.config(text="" if not path else ("調べ済み（押すと、候補の一覧が出ます）" if path in self.flick_scans
                                                             else "まだ調べていません"))
         self.update_review_button()
@@ -18793,6 +19533,7 @@ class App:
                 (self._covering, "サムネを付ける"), (asst is not None and asst.scan_job, "動画全体を調べる"),
                 (self.flick_scan_job, "動画全体から、明るさの揺れを探す"),
                 (self.head_win and self.head_win.job, "場面の頭の明るさを直す"),
+                (self.steady_win and self.steady_win.job, "絵の揺れを測る"),
                 (self.flick_redo_win and self.flick_redo_win.job, "ならした所を、まとめてやり直す"),
                 (self.flick_fin_job, "残った点滅を消す仕上げ"),
                 (self.review_win and self.review_win.real_job, "仕上がりで見る（確認リスト）"),
@@ -19175,7 +19916,7 @@ class App:
         path = self.selected_path() or r"C:\動画\sample.avi"
         info = self.finfo.get(path)
         try:
-            parts = build_part_scripts(path, dict(self.options(), _flick=self.flick_fixes(path), _head=head_fix(path)), self.cuts.get(path),
+            parts = build_part_scripts(path, dict(self.options(), _flick=self.flick_fixes(path), _head=head_fix(path), _steady=steady_fix(path)), self.cuts.get(path),
                                        info["nframes"] if info else 0)
             text = parts[0][2]
         except ValueError as e:
@@ -19627,7 +20368,7 @@ class App:
                                   if (with_real and o.get("deint") and not cpu_deint(o)) else "［ふつうの区間］")
                     real = None
                     if with_real:
-                        plan = plan_real(path, dict(o, _flick=self.flick_fixes(path), _head=head_fix(path)), cuts, info["nframes"], n)
+                        plan = plan_real(path, dict(o, _flick=self.flick_fixes(path), _head=head_fix(path), _steady=steady_fix(path)), cuts, info["nframes"], n)
                         if isinstance(plan, str):
                             real = plan
                         else:
@@ -20562,7 +21303,7 @@ class App:
             lines += [f"  #{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）" + ("・ならした動画あり・" + flick_info_text(flick_path(p, a, b)) if (a, b) in ready else "・まだ作っていない")
                       for a, b in sorted(s["flicks"].get(p, []))]
             try:
-                parts = build_part_scripts(p, dict(o, _flick=s["fixes"], _head=head_fix(p)), cuts, i["nframes"] if i else 0)
+                parts = build_part_scripts(p, dict(o, _flick=s["fixes"], _head=head_fix(p), _steady=steady_fix(p)), cuts, i["nframes"] if i else 0)
                 lines += ["", "作られる avs" + (f"（{len(parts)} 本のうち 1本目）" if len(parts) > 1 else "") + "：", parts[0][2]]
             except ValueError as e:
                 lines += ["", f"avs は作れません（設定にまちがいがあります）：{e}"]
@@ -20583,6 +21324,14 @@ class App:
             for r in sorted(runs, key=lambda r: -abs(r["amount"]))[:40]:
                 lines.append(f"  {'☑' if r.get('on', True) else '☐'} #{r['frame']}（{fmt_tc(r['frame'], fps)}）{r['count']} コマ　{r['amount']:+.0f}" + ("　ならした範囲の中" if inside(r) else ""))
             return mcp_text("\n".join(lines))
+        if name == "get_steady_fix":
+            rows = steady_load(p)
+            if not rows:
+                return mcp_text(f"動画：{base(p)}\n絵の揺れ止めは、まだ測っていません（か、動画が別の中身になっています）。測るのは make_steady_fix。")
+            fps = i["fps"] if i else 29.97
+            return mcp_text("\n".join([f"動画：{base(p)}", f"絵の揺れ止め：{len(rows)} か所（エンコードで使う ☑ {sum(r['on'] for r in rows)}）"]
+                                      + [f"  {'☑' if r['on'] else '☐'} #{r['s']} 〜 #{r['e']}（{fmt_tc(r['s'], fps)} 〜 {fmt_tc(r['e'], fps)}）{steady_text(r)}"
+                                         + ("・四角 " + ",".join(map(str, r["rect"])) if r.get("rect") else "") + ("・端が場面の途中" if any(r["open"]) else "") for r in rows]))
         if name == "list_fix_files":
             ps = [p] if str(args.get("video") or "").strip() else list(s["files"])
             got = [(q, flick_files(q, s["flicks"].get(q, [])), flick_note_read(q)) for q in ps]
@@ -21084,6 +21833,14 @@ class App:
                 + "\n\nこのまま進めると、場面の頭は直さずに（元のまま）作ります。進めますか？"):
             return
 
+        # 「絵の揺れを止める」の記録はあるのに、使えない（動画が録り直された など）
+        lost = [src for src in srcs if os.path.exists(steady_path(src)) and not steady_load(src)]
+        if lost and not messagebox.askyesno(
+                APP_TITLE, "「絵の揺れを止める」で測った記録が、今の動画と合いません（録り直した など）。\n\n"
+                + "\n".join(f"・{os.path.basename(src)}" for src in lost[:8])
+                + "\n\nこのまま進めると、揺れは止めずに（元のまま）作ります。進めますか？"):
+            return
+
         # 動画ごとに、24pと通常のパートに分ける
         splits = {src: split_parts(self.cuts.get(src), self.opts_for(src)["anime24"], cpu_deint(self.opts_for(src)))
                   for src in srcs}
@@ -21193,7 +21950,7 @@ class App:
                 info = self.info_for(src)
                 nframes = info["nframes"] if info else 0
                 o_src = self.opts_for(src)          # その動画の設定
-                scripts = build_part_scripts(src, dict(o_src, _flick=self.flick_fixes(src), _head=head_fix(src)), self.cuts.get(src), nframes)
+                scripts = build_part_scripts(src, dict(o_src, _flick=self.flick_fixes(src), _head=head_fix(src), _steady=steady_fix(src)), self.cuts.get(src), nframes)
                 parts = []
                 for (flag, cuts_, text), (avs, pmp4) in zip(scripts, files):
                     write_avs(avs, text)
@@ -21545,6 +22302,8 @@ MCP_TOOLS = [
     _mcp_tool("get_head_fix", "「場面の頭の明るさを直す…」の様子を読む（見るだけ）：もう調べてあるか・エンコードで使うか・直す所の数・変え方の大きい所の一覧"
                               "（時刻・コマ番号・明るすぎ／暗すぎの量・☑ か）。まだ調べていなければ、そう返す（調べるのは make_head_fix）。",
               {"video": _MCP_VIDEO}),
+    _mcp_tool("get_steady_fix", "「絵の揺れを止める…」の様子を読む（見るだけ）：測ってある範囲・揺れの幅（上下の行・左右の画素）・エンコードで使うか。測るのは make_steady_fix。",
+              {"video": _MCP_VIDEO}),
     _mcp_tool("list_review_items", "確認リスト（AI が送った「確認してほしい所」）と、人が付けた結果を読む（見るだけ）：番号・優先度・場所（再生時間とコマ番号）・"
                                    "見てほしい点・結果（OK／気になる／あとで／まだ／再確認）・人のひとことメモ・前の回の結果とメモ（履歴）。「気になる」とメモを、次の直しに使う。"
                                    "直し直したら、recheck_review_items で、同じ行を「再確認」にする。"
@@ -21581,6 +22340,7 @@ MCP_NOW = (
     "make_fix の mode ＝ flat（地が 1色の場面）／ picture（絵のある場面）／ lift（動く場面の頭の浮き。v1.69.0 から）／ manual（手で決める。v1.73.0 から）",
     "make_fix の bands ＝ true で、picture の仕上げに横の帯も消す（省くと切。v1.73.0 から）",
     "make_fix の gain_start・gain_end（倍率。黒が軸）か add_start・add_end（足し引き）＝ manual のときの値。1 コマの範囲でも使える",
+    "get_steady_fix（見るだけ）・make_steady_fix（start・end・rect）・use_steady_fix（start・use・remove）＝ カメラが動かない場面の、絵の上下・左右の揺れを止める（v1.80.0 から）",
     "get_head_fix（見るだけ）・make_head_fix・use_head_fix ＝ 「場面の頭の明るさを直す…」を AI連携から（v1.73.0 から）",
     "make_fix の rect ＝ 左,上,右,下（lift のときだけ。明るさを測る平らな所と、場面の切りかわりを、この四角の中で見る）",
     "make_fix の fade_end ＝ コマ数 0〜30（lift のときだけ。範囲の終わりで、引く量を少しずつ 0 に近づける。v1.69.1 から）",
@@ -21593,6 +22353,7 @@ MCP_NOW = (
     "check_flicker_fix の position ＝ そのコマの判定と数字を先頭に出す",
 )
 MCP_NEWS = (
+    ("1.80.0", "絵の揺れ止め：make_steady_fix（測る）・use_steady_fix（使う・使わない・消す）・get_steady_fix（見るだけ）。カメラが動かない場面だけ"),
     ("1.79.0", "make_fix・finish_fix の tone=true：仕上げのあとに残る、明るい所だけの帯と、黒いふちの浮きも直す（はじめは切）"),
     ("1.78.1", "仕上げ（finish）の計算：色だけが違うものの動きも見て、薄い横の帯を作りにくくした／add_review_items・recheck_review_items は、位置が動画の長さを超えたら、最後のコマまでにしたことを返す"),
     ("1.78.0", "確認リストの「再確認」：recheck_review_items（直し直した行を、同じ番号のまま再確認にする。add_review_items の items に id と fix でも同じ）・list_review_items に status=recheck と履歴"),
@@ -21926,7 +22687,16 @@ MCP_ACT_TOOLS = [
                              "frames を付けると、その所だけ ☑・☐ を切りかえる。",
              {"video": _MCP_VIDEO, "use": {"type": "boolean", "description": "true ＝ 使う・false ＝ 使わない。frames を付けたときは、その所の ☑（true）・☐（false）"},
               "frames": {"type": "array", "items": {"type": "integer"}, "description": "省くと全体の「使う・使わない」。付けると、そのコマ番号（get_head_fix の # の数字）の所だけの ☑・☐"}}, ("use",)),
-    _mcp_act("stop_job", "動いている仕事（scan_flicker・make_fix・redo_fixes・make_head_fix）を止める。redo_fixes は、もう入れかわった所はそのまま残る。",
+    _mcp_act("make_steady_fix", "カメラが動かない場面なのに、絵全体が上下・左右に揺れる所を測る（画面の「絵の揺れを止める…」の「開始点〜終了点を測る」と同じ）。すぐ仕事の番号を返す。"
+                                "1つの場面を、最初のコマから最後のコマまでにするのがよい（60 秒まで）。カメラが動く場面などは、理由を返して断る。"
+                                "測っただけでは、エンコードには影響しない（使うのは use_steady_fix）。結果は、確認リストの「仕上がりで見る」で人が見られる。",
+             {"video": _MCP_VIDEO, "start": {"type": "string", "description": "始まり（コマ番号か時刻）"}, "end": {"type": "string", "description": "終わり（コマ番号か時刻）"},
+              "rect": {"type": "string", "description": "測る場所の四角（左,上,右,下。元の動画の画素）。止まった背景だけを囲む。省くと、画面全体から、同じ動きの所を自動で選ぶ"},
+              "again": {"type": "boolean", "description": "同じ範囲を測り直すとき true（「使う」は切に戻る）"}}, ("start", "end")),
+    _mcp_act("use_steady_fix", "測ってある揺れ止めの範囲を、エンコードで使う・使わないを切りかえる（画面の「この範囲で使う」と同じ）。remove=true で、一覧から消す。動画には触らない。",
+             {"video": _MCP_VIDEO, "start": {"type": "string", "description": "範囲の始まりのコマ番号（get_steady_fix の # の数字）"},
+              "use": {"type": "boolean", "description": "true ＝ 使う・false ＝ 使わない"}, "remove": {"type": "boolean", "description": "一覧から消すとき true"}}, ("start",)),
+    _mcp_act("stop_job", "動いている仕事（scan_flicker・make_fix・redo_fixes・make_head_fix・make_steady_fix）を止める。redo_fixes は、もう入れかわった所はそのまま残る。",
              {"job": {"type": "string", "description": "仕事の番号（例 J1）。省くと、動いている仕事"}}),
     _mcp_act("get_job", "scan_flicker・make_fix・redo_fixes の仕事の、進み具合と結果を読む。", {"job": {"type": "string", "description": "仕事の番号（例 J1）。省くと、いちばん新しい仕事"}}),
 ]
@@ -22285,6 +23055,92 @@ class McpActs:
         self.log(f"場面の頭  {base}  {what}")
         on = sum(1 for r in d["runs"] if r.get("on", True))
         return mcp_text(f"{base}：場面の頭の明るさの直しを、{what}。今：{'使う' if d.get('use') else '使わない'}・☑ {on:,} ／ {len(d['runs']):,} か所。")
+
+    # ----- 絵の揺れ止め（v1.80.0）
+    def steady_open(self):
+        w = self.app.steady_win
+        return bool(w and w.win.winfo_exists())
+
+    def do_make_steady_fix(self, args, s):
+        v = self.video(s)
+        if isinstance(v, str):
+            return mcp_text(v, True)
+        p, i = v
+        app, base, fps = self.app, os.path.basename(p), i["fps"]
+        st = app.mcp_main(lambda: dict(self.state(p), steady=self.steady_open(), field=app.opts_for(p)["field"]))
+        use = self.in_use(st, ())
+        if use:
+            return mcp_text(use, True)
+        if st["steady"]:
+            return mcp_text("使用中：画面で「絵の揺れを止める」の窓が開いています。閉じてから頼んでください。", True)
+        try:
+            a, b = (int(parse_position(str(args.get(k, "")), fps, i["nframes"])) for k in ("start", "end"))
+        except ValueError as e:
+            return mcp_text(f"位置が読めません：{e}".replace("\n", " "), True)
+        if b < a:
+            return mcp_text("end が start より前です。", True)
+        rect = mcp_rect(args)
+        if isinstance(rect, str):
+            return mcp_text(rect, True)
+        hit = [r for r in steady_load(p) if r["s"] <= b and a <= r["e"]]
+        if hit and not ((hit[0]["s"], hit[0]["e"]) == (a, b) and args.get("again")):
+            return mcp_text("もう測ってある範囲（" + "・".join(f"#{r['s']} 〜 #{r['e']}" for r in hit) + "）と重なっています。同じ範囲を測り直すなら again=true（「使う」は切に戻ります）、"
+                            "違う範囲にするなら、先に use_steady_fix の remove=true で消してください。", True)
+        job = self.new_job("steady", p, f"絵の揺れを測る：{base} #{a} 〜 #{b}")
+        threading.Thread(target=self.steady_work, args=(job, s["ffmpeg"], s["ffprobe"], p, a, b, i["nframes"], st["field"] == "TFF", rect), daemon=True).start()
+        return mcp_text(f"仕事 {job['id']} を始めました：{job['label']}（{b - a + 1} コマ）。get_job で進み具合と結果を読めます。")
+
+    def steady_work(self, job, ff, probe, p, a, b, nframes, tff, rect):
+        try:
+            st = flick_stream(probe or "ffprobe", p)
+            if isinstance(st, str):
+                raise RuntimeError(st)
+            r = steady_make(ff, p, a, b, nframes, *st, tff, rect, lambda f, note: job.update(frac=float(f), note=str(note)), lambda: job["stop"])
+            if r["why"]:
+                self.end_job(job, "error", "止められません（何も記録していません）：" + r["why"] + "。")
+                return
+            steady_put(p, r)
+            self.later(lambda: self.app.steady_changed(p))
+            self.end_job(job, "done", steady_text(r) + "。" + ("範囲の端が場面の途中なので、そこでは少しずつ元の位置へ戻します。" if any(r["open"]) else "")
+                         + "まだ使っていません（エンコードには影響しません）。使うなら use_steady_fix（use=true）。")
+            self.log(f"揺れを測った  {os.path.basename(p)}  #{a} 〜 #{b}")
+        except InterruptedError:
+            self.end_job(job, "stopped", "途中で止めました。")
+        except Exception as ex:
+            self.end_job(job, "error", "できませんでした：" + (str(ex) if isinstance(ex, (RuntimeError, ValueError)) else type(ex).__name__))
+
+    def do_use_steady_fix(self, args, s):
+        if s["err"] or not s["path"]:
+            return mcp_text(s["err"] or "動画を選べませんでした。", True)
+        p, app = s["path"], self.app
+        base, remove = os.path.basename(p), args.get("remove") is True
+        if not remove and not isinstance(args.get("use"), bool):
+            return mcp_text("use は true（使う）か false（使わない）で付けてください（消すなら remove=true）。", True)
+        st = app.mcp_main(lambda: dict(self.state(p), steady=self.steady_open(), o=app.opts_for(p), cuts=app.cuts.get(p)))
+        use = self.in_use(st, ("enc",))
+        if use:
+            return mcp_text(use, True)
+        if st["steady"]:
+            return mcp_text("使用中：画面で「絵の揺れを止める」の窓が開いています。閉じてから頼んでください。", True)
+        rows = steady_load(p)
+        hit = [r for r in rows if str(r["s"]) == str(args.get("start", "")).strip().lstrip("#")]
+        if not hit:
+            return mcp_text("start に、範囲の始まりのコマ番号（get_steady_fix の # の数字）を付けてください。" + (
+                "今ある範囲：" + "・".join(f"#{r['s']} 〜 #{r['e']}" for r in rows) if rows else f"{base} には、測ってある範囲がありません。先に make_steady_fix。"), True)
+        r = hit[0]
+        if remove:
+            rows.remove(r)
+        else:
+            r["on"] = args["use"]
+        try:
+            steady_save(p, rows)
+        except OSError:
+            return mcp_text("記録できませんでした。何も変えていません。", True)
+        app.mcp_main(lambda: app.steady_changed(p))
+        what = "一覧から消しました" if remove else "エンコードで使うようにしました" if r["on"] else "使わないようにしました（測った結果は残っています）"
+        self.log(f"絵の揺れ止め  {base}  #{r['s']} 〜 #{r['e']}  {what}")
+        return mcp_text(f"{base}：#{r['s']} 〜 #{r['e']} の揺れ止めを、{what}。" + (
+            steady_idle(r, st["o"], st["cuts"], (s["finfo"].get(p) or {}).get("nframes") or 0) if r["on"] and not remove else ""))
 
     # ----- 試しにならす
     def do_make_fix(self, args, s):
