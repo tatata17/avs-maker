@@ -496,19 +496,34 @@ def _recolor_ttk_text(widget, old, new):
         pass
 
 
+def read_settings():
+    """共通の設定ファイルの中身。読めなければ OSError・ValueError"""
+    if SETTINGS_FILE in HELD:
+        return HELD[SETTINGS_FILE]
+    with open(SETTINGS_FILE, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def restore_settings():
+    """起動で 1回だけ、どの設定を読むよりも前に：共通の設定と録画の設定が、無い・壊れているときは、控えから戻す"""
+    def ai_off(d):                                # 控えのあとで人が切っていたかもしれないので、勝手に「入」へ戻さない
+        d[MCP_SETTING] = d[MCP_ACT_SETTING] = False
+    load_kept(SETTINGS_FILE, "共通の設定（ffmpeg の場所・保存先など）", lambda d: isinstance(d, dict), lambda d: not d, fix=ai_off,
+              extra="「AI連携」と「AIに操作も許す」は、切にしました。使うときは、右上の「AI連携…」で入れてください。")
+    load_kept(REC_SETTINGS_FILE, "録画の設定", lambda d: isinstance(d, dict), lambda d: not set(d) - {"last_tab"})
+
+
 def read_ui_theme():
     """設定ファイルに入っている見た目の名前（無ければ、はじめの見た目）"""
     try:
-        with open(SETTINGS_FILE, encoding="utf-8") as f:
-            return normalize_ui_theme(json.load(f).get(UI_THEME_SETTING))
+        return normalize_ui_theme(read_settings().get(UI_THEME_SETTING))
     except (OSError, ValueError, AttributeError):
         return UI_THEME_DEFAULT
 
 def read_panes():
     """設定ファイルに入っている、列の境目の位置（右の列の幅, プレビューの枠の高さ）。無ければ 0 ＝ 自動"""
     try:
-        with open(SETTINGS_FILE, encoding="utf-8") as f:
-            d = json.load(f)
+        d = read_settings()
         return max(0, int(d.get("pane_right_w") or 0)), max(0, int(d.get("pane_top_h") or 0))
     except (OSError, ValueError, TypeError, AttributeError):
         return 0, 0
@@ -526,7 +541,8 @@ RECORD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 RECORD_MAX_FILES = 2000          # 覚えておく動画の数の上限（古いものから忘れる）
 
 # 記録のファイルが壊れていたとき：別の名前で残し、控え（前に読めたときの写し）から戻して、知らせる
-LOAD_NOTES = []                  # 起動したあとに出す知らせ
+LOAD_NOTES = []                  # 起動したあとに出す知らせ（show_load_notes が、1つの窓にまとめる）
+HELD = {}                        # 開けないので元の名前で置けなかったファイルの、代わりに使う中身（この起動の間だけ）
 NO_SAVE = set()                  # 読めなかったのに、別の名前で残せなかったファイル（上書きしないよう、この起動の間は保存しない）
 
 
@@ -548,26 +564,38 @@ def set_aside(path):
     return os.path.basename(kept)
 
 
-def load_kept(path, what, ok, empty):
-    """記録のファイルを読む。戻り値：中身か None（空で始める）。ok(中身) ＝ 形が正しいか・empty(中身) ＝ 空の記録か（控えにしない）。
+def read_state(path, ok=lambda d: isinstance(d, dict), tries=5):
+    """JSON を読む。(様子, 中身)。様子は ok・none（無い）・bad（壊れている）・lock（開けない）"""
+    for t in range(tries):                        # ほかのソフトが一瞬つかんでいるだけのことがあるので、少し待つ
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            return ("ok", d) if ok(d) else ("bad", None)
+        except FileNotFoundError:
+            return "none", None
+        except OSError:
+            time.sleep(0.2)
+        except (ValueError, RecursionError):
+            return "bad", None
+    return "lock", None
+
+
+def write_json(path, data, indent=2):
+    """途中で止まっても元のファイルが壊れないように、別の名前で書いてから入れかえる。保存しないと決めたファイルには書かない"""
+    if path in NO_SAVE:
+        return
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=indent)
+    os.replace(path + ".tmp", path)
+
+
+def load_kept(path, what, ok, empty, fix=None, extra=""):
+    """起動のときに 1回、記録・設定のファイルを読む。戻り値：中身か None（空で始める）。ok(中身) ＝ 形が正しいか・empty(中身) ＝ 空か（控えにしない）。
     読めたら控えを作る。無い・壊れている・開けないときは、控えから戻して知らせる（壊れたファイルは、消さずに改名して残す）。
-    元も控えも無いときだけ、はじめての起動と見て、知らせずに空で始める"""
-    def read(p):
-        """(様子, 中身)。様子は ok・none（無い）・bad（壊れている）・lock（開けない）"""
-        for t in range(5):                        # ほかのソフトが一瞬つかんでいるだけのことがあるので、少し待つ
-            try:
-                with open(p, encoding="utf-8") as f:
-                    d = json.load(f)
-                return ("ok", d) if ok(d) else ("bad", None)
-            except FileNotFoundError:
-                return "none", None
-            except OSError:
-                time.sleep(0.2)
-            except (ValueError, RecursionError):
-                return "bad", None
-        return "lock", None
+    元も控えも無いときだけ、はじめての起動と見て、知らせずに空で始める。
+    fix(中身) ＝ 控えから戻すときに変える所・extra ＝ 知らせに足す文"""
     spare = spare_path(path)
-    st, d = read(path)
+    st, d = read_state(path, ok)
     if st == "ok":
         try:
             if not empty(d):
@@ -576,36 +604,51 @@ def load_kept(path, what, ok, empty):
         except OSError:
             pass
         return d
-    st2, d = read(spare)
+    st2, d = read_state(spare, ok)
     if st == st2 == "none":
         return None
-    text = f"{what}のファイルが{ {'none': 'ありませんでした', 'bad': '壊れていました', 'lock': '読めませんでした'}[st]}。\n{os.path.basename(path)}\n\n"
     kept = [set_aside(path)] if st == "bad" else []
     hold = st == "lock" or kept == [""]           # 元のファイルを守るため、この起動の間は保存しない
+    how = {"none": "ファイルがありませんでした", "bad": "ファイルが壊れていました", "lock": "ファイルを開けませんでした"}[st] + " → "
     if st2 == "ok":
-        at = time.strftime("%Y-%m-%d %H:%M", time.localtime(file_mtime(spare) or 0))
-        text += f"控え（{at} の写し）から戻しました。そのあとの変更は、入っていません。"
+        how += f"控え（{time.strftime('%Y-%m-%d %H:%M', time.localtime(file_mtime(spare) or 0))} の写し）から戻しました"
+        if fix:
+            fix(d)
         if not hold:                              # 戻したものを、すぐ元の名前で置く（何も変えずに閉じても、次に残るように）
             try:
-                shutil.copyfile(spare, path + ".tmp")
-                os.replace(path + ".tmp", path)
+                write_json(path, d)
             except OSError:
-                pass
+                hold = True
     elif st2 == "none":
-        text += "控えが無いので、空の状態で始めます。"
+        how += "控えが無いので、初めの状態で始めます"
     else:                                         # 控えはあるのに使えない：次の起動で、新しい中身の控えに上書きされないようにする
-        text += f"控えも{'壊れていた' if st2 == 'bad' else '読めなかった'}ので、空の状態で始めます。"
+        how += f"控えも{'壊れていた' if st2 == 'bad' else '開けなかった'}ので、初めの状態で始めます"
         if st2 == "bad":
             kept.append(set_aside(spare))
         hold = hold or st2 == "lock" or kept[-1] == ""
-    if any(kept):
-        text += "\n\n壊れたファイルは、消さずに残しました：\n" + "\n".join(k for k in kept if k)
     if hold:
         NO_SAVE.add(path)
-        text += ("\n\n残っているファイルを上書きしないように、次に開き直すまで、ここには保存しません。\n"
-                 "ほかのソフトがファイルを開いていないかを見て、テープ工房を開き直してください。")
-    LOAD_NOTES.append(text)
+        HELD[path] = d if d is not None else {}
+    LOAD_NOTES.append({"what": what, "how": how, "extra": extra, "kept": [k for k in kept if k], "hold": hold, "spare": st2 == "ok"})
     return d
+
+
+def load_notes_text(notes):
+    """起動のときの知らせを、1つの文にまとめる"""
+    text = "記録・設定のファイルに、そのまま使えないものがありました。\n"
+    for n in notes:
+        text += f"\n■ {n['what']}\n　{n['how']}\n" + (f"　{n['extra']}\n" if n["extra"] else "")
+    if any(n["spare"] for n in notes):
+        text += "\n控えを作ったあとの変更は、入っていません。\n"
+    kept = [k for n in notes for k in n["kept"]]
+    if kept:
+        text += "\n壊れたファイルは、消さずに残しました：\n" + "\n".join("・" + k for k in kept) + "\n"
+    hold = [n["what"] for n in notes if n["hold"]]
+    if hold:
+        text += (f"\n残っているファイルを上書きしないように、次に開き直すまで保存しないもの：\n・{'・'.join(hold)}\n"
+                 "ほかのソフトがファイルを開いていないかを見て、テープ工房を開き直してください。")
+    return text.rstrip()
+
 
 # 「値が違う項目」の表示用に、設定をまとまりごとに名前を付ける
 KEY_GROUPS = [
@@ -8303,13 +8346,19 @@ def fmt_clock(sec):
     return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
 
 
+def rec_settings_state():
+    """録画の設定を読む（動いている間に何度も使うので、控えから戻すことはしない。戻すのは、起動のときの restore_settings）。
+    戻り値：(中身, 書いてよいか)。読めないとき・起動のあとで消えたとき（控えはある）は、書かない ＝ 初めの値で上書きしない"""
+    if REC_SETTINGS_FILE in HELD:
+        return HELD[REC_SETTINGS_FILE], False
+    st, d = read_state(REC_SETTINGS_FILE, tries=2)
+    if st == "ok":
+        return d, True
+    return {}, st == "none" and not os.path.exists(spare_path(REC_SETTINGS_FILE))
+
+
 def load_rec_settings():
-    try:
-        with open(REC_SETTINGS_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return rec_settings_state()[0]
 
 
 def settle_file(path, timeout=60.0):
@@ -8784,7 +8833,11 @@ class RecordWindow:
         self.v_delay = tk.StringVar(value="0")
         self.v_live = tk.BooleanVar(value=True)
         self.v_abuf = tk.StringVar(value=REC_ABUF_NONE)   # 調べる用。保存しない（開くたびに「指定なし」）
-        saved = load_rec_settings()
+        saved, can = rec_settings_state()
+        if not can and REC_SETTINGS_FILE not in NO_SAVE:      # 初めの値で始まるので、前の設定を上書きしない
+            NO_SAVE.add(REC_SETTINGS_FILE)
+            LOAD_NOTES.append({"what": "録画の設定", "how": "ファイルを読めませんでした → 初めの状態で始めます", "extra": "", "kept": [], "hold": True, "spare": False})
+            self.app.root.after(500, self.app.show_load_notes)
         try:
             self.v_delay.set(str(max(-REC_DELAY_MAX, min(REC_DELAY_MAX, int(saved.get("audio_delay_ms", 0))))))
         except (TypeError, ValueError):
@@ -10341,8 +10394,7 @@ class RecordWindow:
                 "auto_add": bool(self.v_auto_add.get()), "auto_end": bool(self.v_auto_end.get()), "last_tab": self.app.tab_name(),
                 "deck": self.v_deck.get().strip(), "saver": bool(self.v_saver.get())}
         try:
-            with open(REC_SETTINGS_FILE, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            write_json(REC_SETTINGS_FILE, data)
         except OSError:
             pass
 
@@ -15978,6 +16030,7 @@ class FlickRedoWindow:
 
 class App:
     def __init__(self, root):
+        restore_settings()                         # どの設定を読むよりも前に
         apply_ui_theme(root, read_ui_theme())      # 部品を作る前に、見た目（色）を決める
         self.root = root
         root.title(APP_TITLE + (f"（公開前の{APP_TRIAL}）" if APP_TRIAL else ""))
@@ -18094,9 +18147,11 @@ class App:
                 del files[k]
 
     def show_load_notes(self):
-        """起動のとき、壊れていた記録があれば知らせる"""
-        while LOAD_NOTES:
-            messagebox.showwarning(APP_TITLE, LOAD_NOTES.pop(0))
+        """控えから戻した・読めなかった記録や設定があれば、1つの窓にまとめて知らせる"""
+        if LOAD_NOTES:
+            text = load_notes_text(LOAD_NOTES)
+            LOAD_NOTES.clear()
+            messagebox.showwarning(APP_TITLE, text)
 
     def save_record(self):
         if RECORD_FILE in NO_SAVE:
@@ -19300,8 +19355,7 @@ class App:
     # ---------- 設定の保存
     def load_settings(self):
         try:
-            with open(SETTINGS_FILE, encoding="utf-8") as f:
-                data = json.load(f)
+            data = read_settings()
         except (OSError, ValueError):
             return
         for k, var in self.vars.items():
@@ -19338,10 +19392,7 @@ class App:
         if self.flick_keep:                   # 「まとめてやり直す」で、前の直しに戻した所（v1.62.1）
             data["flick_keep"] = self.flick_keep
         try:      # 書いている途中で止まっても壊れないよう、別名で書いてから入れ替える
-            tmp = SETTINGS_FILE + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, SETTINGS_FILE)
+            write_json(SETTINGS_FILE, data)
         except OSError:
             pass
         self.remember_files()
@@ -19967,13 +20018,12 @@ class App:
             self.schedule_fit_preview()
         if name != self._tab_saved:
             self._tab_saved = name
-            data = load_rec_settings()          # 録画用の設定ファイルに、タブの名前だけ足す（ほかの値はそのまま）
-            data["last_tab"] = name
-            try:
-                with open(REC_SETTINGS_FILE, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
-            except OSError:
-                pass
+            data, can = rec_settings_state()    # 録画用の設定ファイルに、タブの名前だけ足す（ほかの値はそのまま）
+            if can:                             # 読めなかったときは書かない（タブの名前だけになって、ほかの設定が消えるため）
+                try:
+                    write_json(REC_SETTINGS_FILE, dict(data, last_tab=name))
+                except OSError:
+                    pass
 
     def mark_recording(self, on):
         """録画中は、タブの名前に印を付ける（エンコードのタブにいても、録画中だと分かるように）"""
@@ -20797,8 +20847,7 @@ MCP_GUIDE = ("テープ工房（VHS の録画・補正・エンコードのソ�
 def read_mcp_act_setting():
     """設定ファイルに入っている「AI に操作も許す」のオン・オフ（無ければ切）"""
     try:
-        with open(SETTINGS_FILE, encoding="utf-8") as f:
-            return bool(json.load(f).get(MCP_ACT_SETTING))
+        return bool(read_settings().get(MCP_ACT_SETTING))
     except (OSError, ValueError, AttributeError):
         return False
 
@@ -20806,8 +20855,7 @@ def read_mcp_act_setting():
 def read_mcp_setting():
     """設定ファイルに入っている「AI とつなぐ」のオン・オフ（無ければオフ）"""
     try:
-        with open(SETTINGS_FILE, encoding="utf-8") as f:
-            return bool(json.load(f).get(MCP_SETTING))
+        return bool(read_settings().get(MCP_SETTING))
     except (OSError, ValueError, AttributeError):
         return False
 
