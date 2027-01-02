@@ -55,7 +55,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.77.1"
+APP_VERSION = "1.78.0"
 APP_TRIAL = ""                   # 公開前の試し用のファイルだけ「試し2」などを入れる（版の横に出る）。公開する本体では空のまま
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
