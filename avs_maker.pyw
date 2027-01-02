@@ -55,7 +55,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.78.1"
+APP_VERSION = "1.79.0"
 APP_TRIAL = ""                   # 公開前の試し用のファイルだけ「試し2」などを入れる（版の横に出る）。公開する本体では空のまま
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
@@ -1637,7 +1637,7 @@ def flick_fin(path):
 
 
 def flick_tone(path):
-    """その仕上げに、「明るい所の帯・黒いふちも直す」も足してあるか（印は「fin=4,tone=1」。v1.80.0）"""
+    """その仕上げに、「明るい所の帯・黒いふちも直す」も足してあるか（印は「fin=4,tone=1」。v1.79.0）"""
     return any(t.startswith("fin=") and ",tone=" in t for t in avi_comment(path).split()[4:9])
 
 
@@ -3065,7 +3065,7 @@ class FlickBands:
         return (arr if new is None else new), buf, sc
 
 
-# 明るい所だけの帯と、黒いふちの浮きを直す（v1.80.0。仕上げに足す選択。はじめは切）。1行に 1つの倍率だと、青い空に合わせたとき、同じ高さの
+# 明るい所だけの帯と、黒いふちの浮きを直す（v1.79.0。仕上げに足す選択。はじめは切）。1行に 1つの倍率だと、青い空に合わせたとき、同じ高さの
 # 白い雲がずれて残る。行の近くで「ずれ」を明るさの直線（暗い所と明るい所で違うずれ）として測って戻す。そのあと、上と左右の黒いふち・左右の端の絵を、手本へ合わせる。
 # 前のコマどうし・後のコマどうしでも測り、両方から見て同じ向きにずれている分だけを戻す（フェード・明るさが変わったまま続く所は、動かさない）。
 # 1コマだけの本物の光は、弱める（仕上げと同じ）
@@ -3692,7 +3692,7 @@ def flick_make_manual(ffmpeg, path, s, e, w, h, fps, out, manual, progress=None,
 def flick_finish_file(ffmpeg, src, out, w, h, fps, count, progress=None, stop=None, lefts=None, want_shots=False, tone=False):
     """ならした動画 src（頭から count コマ）に、残った点滅を消す仕上げ（2回）を掛けて、out に書く（v1.77.0）。src は変えない。
     印は、src の印に fin= を足したもの。lefts ＝ 確かめる絵の左半分にする JPEG の列（元の絵。無ければ src の絵）。
-    tone ＝ 続けて、明るい所だけの帯と、黒いふちの浮きも直す（v1.80.0。src に前に掛けてあれば、印はそのまま残す）。
+    tone ＝ 続けて、明るい所だけの帯と、黒いふちの浮きも直す（v1.79.0。src に前に掛けてあれば、印はそのまま残す）。
     戻り値：dict（before ＝ src の明るさ・after・hit ＝ 変えたフィールドの数・tone ＝ そのうち、帯とふちで変えた数［掛けていなければ None］・shots）"""
     tone = bool(tone and FLICK_T_ON)
     mark = f"fin={FLICK_F_VER}" + (f",tone={FLICK_T_VER}" if tone or flick_tone(src) else "")
@@ -3765,7 +3765,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
     """区間 s〜e の明るさの揺れをならした動画を out に書く（Ut Video・音声なし。元の動画は変えない）。
     mode ＝ "flat"（地が 1色の場面。今までの直し方）か "picture"（絵のある場面。v1.55.0）か "lift"（動く場面の頭の浮き。v1.69.0）。
     finish ＝ 最後に、残った点滅を消す仕上げも掛ける（v1.77.0。どの直し方でも）。
-    tone ＝ その仕上げに、明るい所だけの帯と、黒いふちの浮きを直すのも足す（v1.80.0。finish のときだけ）。
+    tone ＝ その仕上げに、明るい所だけの帯と、黒いふちの浮きを直すのも足す（v1.79.0。finish のときだけ）。
     戻り値：dict（前と後のフィールドごとの明るさ・倍率の幅・確かめる用の絵[JPEG。左が前・右が後]）"""
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)       # 「明るさ直し」フォルダ（無ければ作る。v1.72.0）
     if finish and FLICK_F_ON:
@@ -16793,7 +16793,7 @@ class App:
         self._save_job = None
         self.flick_old_keep = "one"   # やり直したとき、前の直しをいくつ残すか（none・one・all。v1.72.0）
         self.flick_clean_win = None
-        self.flick_tone_on = False                               # ならす窓の「明るい所の帯・黒いふちも直す」の覚え（v1.80.0）
+        self.flick_tone_on = False                               # ならす窓の「明るい所の帯・黒いふちも直す」の覚え（v1.79.0）
         self.flick_fin_job, self.flick_fin_on = None, False      # あとから掛ける仕上げの最中か／ならす窓の「残った点滅も消す」の覚え（v1.77.0）
         self.review, self.review_win = review_load(), None      # 確認リスト（AI から届いた、確認してほしい所。v1.76.0）
         self.flick_keep = {}          # 「まとめてやり直す」で前の直しに戻した、ならした動画 {場所: 更新日時}（v1.62.1）
@@ -21571,7 +21571,7 @@ MCP_TOOLS = [
 ]
 # get_status に出す、今使える直し方と引数・最近増えた機能（v1.69.1。AI連携の道具を足した・変えたら、ここも直す）
 MCP_NOW = (
-    "make_fix・finish_fix の tone ＝ true で、仕上げのあとに、明るい所だけの帯（青い空は合っているのに同じ高さの白い雲だけずれる）と、黒いふちの浮きも直す（省くと切。v1.80.0 から）",
+    "make_fix・finish_fix の tone ＝ true で、仕上げのあとに、明るい所だけの帯（青い空は合っているのに同じ高さの白い雲だけずれる）と、黒いふちの浮きも直す（省くと切。v1.79.0 から）",
     "make_fix の finish ＝ true で、最後に「残った点滅を消す仕上げ」も掛ける（どの mode でも。省くと切）／ finish_fix ＝ 採用してある ならした動画に、あとから同じ仕上げを掛けた試しを作る（v1.77.0 から）",
     "make_fix の mode ＝ finish ＝ finish_fix と同じ（finish_fix が道具の一覧に出ないとき用。start ＝ 採用してある範囲の中の位置・end は同じ値でよい。v1.78.0 から）",
     "add_review_items ＝ 人に確認してほしい所を「確認リスト」に送る（items ＝ start・end・note・priority[high／mid／low]）／ list_review_items ＝ 一覧と、人の結果（OK／気になる／あとで）とメモを読む（見るだけ）／"
@@ -21593,7 +21593,7 @@ MCP_NOW = (
     "check_flicker_fix の position ＝ そのコマの判定と数字を先頭に出す",
 )
 MCP_NEWS = (
-    ("1.80.0", "make_fix・finish_fix の tone=true：仕上げのあとに残る、明るい所だけの帯と、黒いふちの浮きも直す（はじめは切）"),
+    ("1.79.0", "make_fix・finish_fix の tone=true：仕上げのあとに残る、明るい所だけの帯と、黒いふちの浮きも直す（はじめは切）"),
     ("1.78.1", "仕上げ（finish）の計算：色だけが違うものの動きも見て、薄い横の帯を作りにくくした／add_review_items・recheck_review_items は、位置が動画の長さを超えたら、最後のコマまでにしたことを返す"),
     ("1.78.0", "確認リストの「再確認」：recheck_review_items（直し直した行を、同じ番号のまま再確認にする。add_review_items の items に id と fix でも同じ）・list_review_items に status=recheck と履歴"),
     ("1.78.0", "make_fix の mode=finish（finish_fix と同じ）／仕上げの計算：1フィールドだけ大きく暗い所も戻す・動く絵に薄い横のむらを作りにくくした"),
@@ -21856,7 +21856,7 @@ MCP_ACT_TOOLS = [
                                                            "1フィールドだけの全体の小さなずれ[1〜3]を戻す。本物の閃光・点滅・光る絵も弱めるので、揺れている範囲だけに。省くと切。v1.77.0 から）"},
               "tone": {"type": "boolean", "description": "true で、finish のあとに「明るい所だけの帯」と「黒いふちの浮き」も直す（finish も一緒に入る。mode=finish でも使える）。"
                                                          "青い空は合っているのに同じ高さの白い雲だけずれる所・上や左右の黒いふちが一瞬灰色に光る所が、仕上げのあとにも残るときに。"
-                                                         "フェードや、明るさが変わったまま続く所は動かさない。1コマだけの本物の光は弱める。省くと切。v1.80.0 から"},
+                                                         "フェードや、明るさが変わったまま続く所は動かさない。1コマだけの本物の光は弱める。省くと切。v1.79.0 から"},
               "bands": {"type": "boolean", "description": "picture のときだけ：true で、仕上げに横の帯も消す（前後 4 コマの同じ側のフィールドを手本に、行ごとの明るさの差だけを戻す。"
                                                           "全体の明るさは変えない。時間は 2 倍ほど。テープによっては帯が増えることがあるので、省くと切。入れたら check_flicker_fix と get_fix_sheet で確かめる。v1.73.0 から）"},
               "gain_start": {"type": "number", "description": "manual のときだけ：範囲の始めの倍率（黒 16 が軸。1 ＝ 変えない・1.4 ＝ 明るく・0.8 ＝ 暗く。0.2〜5）。add_start とは一緒に使えない"},
@@ -21873,7 +21873,7 @@ MCP_ACT_TOOLS = [
                            "まだ入れかえない：すぐ仕事の番号を返し、出来たら試しの番号が出る。get_fix_sheet・check_flicker_fix・get_brightness に trial を付けて見てから、"
                            "apply_fix（今のものと入れかわる）か discard_fix。本物の閃光・点滅・光る絵も弱めるので、前と後を見比べること。",
              {"video": _MCP_VIDEO, "position": dict(_MCP_POS, description="ならした範囲の中の位置（コマ番号か時間）"),
-              "tone": {"type": "boolean", "description": "true で、明るい所だけの帯と、黒いふちの浮きも直す（make_fix の tone と同じ。省くと切。v1.80.0 から）"}}, ("position",)),
+              "tone": {"type": "boolean", "description": "true で、明るい所だけの帯と、黒いふちの浮きも直す（make_fix の tone と同じ。省くと切。v1.79.0 から）"}}, ("position",)),
     _mcp_act("apply_fix", "試しを採用する（画面の「この直しを使う」と同じ）。範囲が一覧に入り、エンコードのとき、その範囲だけ ならした動画に差しかわる。"
                           "同じ範囲の前の ならした動画と、replace=true で作った試しの「重なる範囲」の ならした動画は、入れかわって消える。",
              {"trial": _MCP_TID}, ("trial",), True),
