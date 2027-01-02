@@ -2849,18 +2849,21 @@ def _band_gain(f, m):
 # 手本へ寄せる・小さい差でも触る・行の倍率は 9 行のまん中の値でならす・手本と合う画素が 6 割に満たないフィールド（大きく動く絵）は触らない。
 # 本物の閃光・点滅・光る絵も弱めるので、選んだ範囲だけに掛ける。4 コマより長い、ゆっくりした揺れは消えない
 FLICK_F_ON = True                # False にすると、この仕上げをまるごと切れる
-FLICK_F_VER = "2"                # 仕上げの計算の版（印の fin= に書く。計算を変えたら上げる）
+FLICK_F_VER = "3"                # 仕上げの計算の版（印の fin= に書く。計算を変えたら上げる）
 FLICK_F_MATCH = 0.6              # 手本と合う画素の割合がこれ未満のフィールドは、触らない
 FLICK_F_GAIN = (0.9, 1.1)        # 行ごとの倍率の幅（全体のずれも、この中）
 FLICK_F_KEEP = 6                 # いちばん下のこの行数（フィールドの行）は、行ごとには測らない（下の端の乱れ）。すぐ上の行と同じ倍率を使う
 # 1フィールドだけ大きく暗い所（計算の版 2）：全体のずれが下の幅に入り、すぐ前・すぐ後のコマの同じ側も、同じコマの反対側も暗くないときだけ、
+# （場面・範囲の端で、隣が片側にしか無いときは、ある側の 2コマが両方とも暗くないとき。計算の版 3）
 # 倍率の幅を、その暗さを中心に取り直す（フェード・続けて暗い所・コマごと暗い所は、今までどおり FLICK_F_GAIN の中だけ）
 FLICK_F_DARK = 0.6               # ここまで暗い 1フィールドを戻す（倍率）。FLICK_F_GAIN の下（0.9）と同じにすると、切れる
 FLICK_F_DARK_MATCH = 0.8         # そのときに要る、手本と合う画素の割合
 FLICK_F_DARK_NEAR = 0.95         # すぐ前・すぐ後のコマの同じ側が、手本のこの倍より暗ければ、1フィールドだけとは見ない
-# 行のずれは、横に分けた区画ごとに出して、まん中の値を使う（計算の版 2。腕などが動く所だけが、手本と違うときに引かれないように）
+# 行のずれは、2つに分けて測る（計算の版 3）：上下に広いずれは、行全体の平均から（画素が多く、点滅が残りにくい）。細かい横の筋だけは、
+# 横に分けた区画ごとに出して、まん中の値から（腕などが動く所だけが、手本と違うときに引かれないように）
 FLICK_F_PARTS = 5                # 横に分ける数。1 にすると、分けない（版 1 と同じ）
 FLICK_F_PARTPIX = 40             # 1つの区画の 1行を測るのに要る画素の数
+FLICK_F_FINE = 20                # 「細かい筋」の境目：前後この行数（フィールドの行）の平均を「広いずれ」とする。0 にすると、全部を区画のまん中の値にする（版 2 と同じ）
 
 
 def _finish_level(f, m):
@@ -2889,6 +2892,7 @@ def _finish_gain(f, m, alone=None):
     for r in np.nonzero(cnt >= FLICK_B_MINPIX)[0]:
         w = v[r]
         g[r] = a[r][w].mean() / b[r][w].mean()
+    fine = None
     if FLICK_F_PARTS > 1:                              # 半分より多くの区画で測れた行は、区画のまん中の値にする。ほかの行は、上の値のまま
         parts = []
         for xs in np.array_split(np.arange(FLICK_B_EDGE, f.shape[1] - FLICK_B_EDGE), FLICK_F_PARTS):
@@ -2899,14 +2903,25 @@ def _finish_gain(f, m, alone=None):
         parts = np.stack(parts)
         many = (~np.isnan(parts)).sum(0) * 2 > FLICK_F_PARTS
         if many.any():
-            g[many] = np.nanmedian(parts[:, many], axis=0)
+            fine = g.copy()
+            fine[many] = np.nanmedian(parts[:, many], axis=0)
     ok = ~np.isnan(g)
+    if fine is not None:
+        ok |= ~np.isnan(fine)
     if ok.mean() < FLICK_B_MINROW:
         return None
-    x = np.arange(len(g))
-    g = np.interp(x, x[ok], g[ok])
-    gp = np.pad(g, 4, "edge")
-    g = np.median(np.stack([gp[i:i + len(g)] for i in range(9)]), 0)
+
+    def smooth(v):                                     # 測れなかった行をつなぎ、9 行のまん中の値でならす
+        x, k = np.arange(len(v)), ~np.isnan(v)
+        vp = np.pad(np.interp(x, x[k], v[k]), 4, "edge")
+        return np.median(np.stack([vp[i:i + len(v)] for i in range(9)]), 0)
+    if fine is not None and (not FLICK_F_FINE or np.isnan(g).all()):
+        g = smooth(fine)
+    else:
+        g = smooth(g)
+        if fine is not None:
+            fine, n_w = smooth(fine), 2 * FLICK_F_FINE + 1
+            g = fine + np.convolve(np.pad(g - fine, FLICK_F_FINE, "edge"), np.ones(n_w) / n_w, "valid")
     lo, hi = FLICK_F_GAIN
     if FLICK_F_DARK <= g0 < lo and v.sum() / n >= FLICK_F_DARK_MATCH and alone is not None and alone():
         lo, hi = lo * g0, hi * g0
@@ -2955,14 +2970,20 @@ class FlickBands:
         return out
 
     def _alone(self, i, k, m):
-        """i 番目のコマの k 側のフィールドが、1フィールドだけ暗いか（m ＝ その手本）。前後が無い・測れないときは、False（広げない）"""
+        """i 番目のコマの k 側のフィールドが、1フィールドだけ暗いか（m ＝ その手本）。測れないときは、False（広げない）"""
         sc = self.items[i][2]
 
         def fld(j, side):
             return self.items[j][0][:self.w * self.h].reshape(self.h, self.w)[side::2].astype(np.float64)
-        for j in (i - 1, i + 1):
-            if not 0 <= j < len(self.items) or self.items[j][2][k] != sc[k]:
-                return False
+
+        def has(j):                                    # 同じ場面のコマが、そこにあるか
+            return 0 <= j < len(self.items) and self.items[j][2][k] == sc[k]
+        near = [j for j in (i - 1, i + 1) if has(j)]
+        if len(near) == 1:                             # 場面・範囲の端：ある側の 2コマで見る
+            near.append(2 * near[0] - i)
+        if len(near) < 2 or not has(near[1]):
+            return False
+        for j in near:
             r = _finish_level(fld(j, k), m)
             if r is None or r < FLICK_F_DARK_NEAR:
                 return False
@@ -20986,7 +21007,7 @@ MCP_TOOLS = [
 # get_status に出す、今使える直し方と引数・最近増えた機能（v1.69.1。AI連携の道具を足した・変えたら、ここも直す）
 MCP_NOW = (
     "make_fix の finish ＝ true で、最後に「残った点滅を消す仕上げ」も掛ける（どの mode でも。省くと切）／ finish_fix ＝ 採用してある ならした動画に、あとから同じ仕上げを掛けた試しを作る（v1.77.0 から）",
-    "make_fix の mode ＝ finish ＝ finish_fix と同じ（finish_fix が道具の一覧に出ないとき用。start ＝ 採用してある範囲の中の位置・end は同じ値でよい。v1.77.2 から）",
+    "make_fix の mode ＝ finish ＝ finish_fix と同じ（finish_fix が道具の一覧に出ないとき用。start ＝ 採用してある範囲の中の位置・end は同じ値でよい。v1.78.0 から）",
     "add_review_items ＝ 人に確認してほしい所を「確認リスト」に送る（items ＝ start・end・note・priority[high／mid／low]）／ list_review_items ＝ 一覧と、人の結果（OK／気になる／あとで）とメモを読む（見るだけ）／"
     " remove_review_items ＝ 取り下げる（v1.76.0 から）",
     "recheck_review_items ＝ 「気になる」を直し直した行を、同じ番号のまま「再確認」にする（items ＝ id・fix[何を直したか]・start・end[変えるときだけ]）。"
@@ -21007,7 +21028,7 @@ MCP_NOW = (
 )
 MCP_NEWS = (
     ("1.78.0", "確認リストの「再確認」：recheck_review_items（直し直した行を、同じ番号のまま再確認にする。add_review_items の items に id と fix でも同じ）・list_review_items に status=recheck と履歴"),
-    ("1.77.2", "make_fix の mode=finish（finish_fix と同じ）／仕上げの計算：1フィールドだけ大きく暗い所も戻す・動く絵に薄い横のむらを作りにくくした"),
+    ("1.78.0", "make_fix の mode=finish（finish_fix と同じ）／仕上げの計算：1フィールドだけ大きく暗い所も戻す・動く絵に薄い横のむらを作りにくくした"),
     ("1.77.0", "残った点滅を消す仕上げ：make_fix の finish=true（どの mode でも）・finish_fix（採用してある直しに、あとから掛けた試しを作る）"),
     ("1.76.0", "確認リスト：add_review_items（確認してほしい所を人に送る）・list_review_items（人の結果とメモを読む。見るだけ）・remove_review_items（取り下げる）"),
     ("1.73.0", "make_fix の mode=manual（手で明るさを決める）・bands=true（picture の仕上げに横の帯も消す）／ get_head_fix・make_head_fix・use_head_fix（場面の頭の明るさを直す）／道具の一覧は、テープ工房を更新すると、橋渡しを開き直さなくても新しくなる"),
@@ -21262,7 +21283,7 @@ MCP_ACT_TOOLS = [
                                       "lift ＝ 動く場面の頭の浮き（場面が変わった直後に全体が浮いて・沈んで、すぐ落ちつく所。"
                                       "範囲は、切りかわりのコマから、落ちついたあとまで。平らな所が無ければ、直さずにそう返す）／"
                                       "manual ＝ 手で決める（何も測らず、gain_start か add_start の値で明るさを変える。1 コマからできる。v1.73.0 から）／"
-                                      "finish ＝ 直し直さず、採用してある直しに「残った点滅を消す仕上げ」だけを掛けた試しを作る（finish_fix と同じ。start ＝ その範囲の中の位置。end は start と同じでよい。ほかの引数は使わない。v1.77.2 から）"},
+                                      "finish ＝ 直し直さず、採用してある直しに「残った点滅を消す仕上げ」だけを掛けた試しを作る（finish_fix と同じ。start ＝ その範囲の中の位置。end は start と同じでよい。ほかの引数は使わない。v1.78.0 から）"},
               "finish": {"type": "boolean", "description": "true で、最後に「残った点滅を消す仕上げ」も掛ける（どの mode でも。前後 4 コマの同じ側のフィールドを手本に、行ごとの差と、"
                                                            "1フィールドだけの全体の小さなずれ[1〜3]を戻す。本物の閃光・点滅・光る絵も弱めるので、揺れている範囲だけに。省くと切。v1.77.0 から）"},
               "bands": {"type": "boolean", "description": "picture のときだけ：true で、仕上げに横の帯も消す（前後 4 コマの同じ側のフィールドを手本に、行ごとの明るさの差だけを戻す。"
