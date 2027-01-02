@@ -18,6 +18,7 @@ import hashlib
 import io
 import json
 import math
+import warnings
 import os
 import queue
 import re
@@ -54,7 +55,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.72.0"
+APP_VERSION = "1.73.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1417,7 +1418,11 @@ FLICK_PV_W = 360                 # 確かめる窓の絵の幅（前・後それ
 # 直し方（v1.55.0）。"flat" ＝ 今までの「地が 1色の場面」。"picture" ＝ 絵のある場面で、画面全体が一瞬暗く・明るくなる揺れ
 FLICK_MODES = (("flat", "地が 1色の場面（白い地に字が流れる など。行ごとに整える）"),
                ("picture", "絵のある場面（画面全体が、一瞬暗く・明るくなる）"),
-               ("lift", "動く場面の頭の浮き（場面が変わった直後、全体が浮いて・沈んで、すぐ落ちつく）"))
+               ("lift", "動く場面の頭の浮き（場面が変わった直後、全体が浮いて・沈んで、すぐ落ちつく）"),
+               ("manual", "手で決める（倍率か、足し引きの量を、自分で決める。1 コマからできる）"))
+FLICK_MAN_KINDS = (("gain", "倍率（黒が軸）"), ("add", "足し引き"))
+FLICK_MAN_GAIN = (0.2, 5.0)      # 手で決める倍率の幅
+FLICK_MAN_ADD = 120.0            # 手で決める足し引きの幅（±）
 # 「動く場面の頭の浮き」（v1.69.0）。今までの 2つの直し方には触らない（別の関数 flick_make_lift）
 FLICK_U_SD = 4.0                 # 平らな所：区画（縦 8 行 × 横 16 画素）の中のばらつきが、範囲の間ずっとこれ未満
 FLICK_U_MIN = 28.0               # 平らな所：黒い縁ではない（いちばん暗いときでも、これより明るい）
@@ -1461,20 +1466,56 @@ FLICK_P_BANDS = 8                # 1フィールドの途中で明るさが変�
 
 # 直し方の計算の版。ならした動画の中のコメントに書いておき、「まとめてやり直す」で、作り直しが要るかを見分ける（v1.62.0）。
 # 計算を変えて仕上がりが変わったら、その直し方のほうだけ、アプリの版に上げる（上げ忘れると、やり直しの対象にならない）
-FLICK_ALGO = {"flat": "1.72.0", "picture": "1.66.2", "lift": "1.69.0"}
+FLICK_ALGO = {"flat": "1.72.0", "picture": "1.73.0", "lift": "1.69.0", "manual": "1.73.0"}
 FLICK_TAG = "flickfix"
 
 
-def flick_tag(mode, rect=None, fade=0):
+def flick_manual_check(kind, v0, v1):
+    """手で決める値を確かめて (種類, 始め, 終わり) にする。だめなら ValueError（理由の文）"""
+    if kind not in dict(FLICK_MAN_KINDS):
+        raise ValueError("種類は、倍率（gain）か足し引き（add）です。")
+    try:
+        v0 = float(v0)
+        v1 = v0 if v1 is None or str(v1).strip() == "" else float(v1)
+    except (TypeError, ValueError):
+        raise ValueError("始め・終わりの値は、数字で入れてください。")
+    if not (math.isfinite(v0) and math.isfinite(v1)):
+        raise ValueError("始め・終わりの値は、数字で入れてください。")
+    if kind == "gain" and not all(FLICK_MAN_GAIN[0] <= v <= FLICK_MAN_GAIN[1] for v in (v0, v1)):
+        raise ValueError(f"倍率は {FLICK_MAN_GAIN[0]}〜{FLICK_MAN_GAIN[1]} の間にしてください（1 ＝ 変えない）。")
+    if kind == "add" and not all(abs(v) <= FLICK_MAN_ADD for v in (v0, v1)):
+        raise ValueError(f"足し引きは −{FLICK_MAN_ADD:.0f}〜+{FLICK_MAN_ADD:.0f} の間にしてください（0 ＝ 変えない）。")
+    return kind, round(v0, 4), round(v1, 4)
+
+
+def flick_manual(path):
+    """ならした動画に書いてある、手で決めた値 (種類, 始め, 終わり)。書いていなければ None"""
+    for t in avi_comment(path).split()[4:8]:
+        m = re.fullmatch(r"man=(gain|add):(-?[\d.]+):(-?[\d.]+)", t)
+        if m:
+            try:
+                return m.group(1), float(m.group(2)), float(m.group(3))
+            except ValueError:
+                return None
+    return None
+
+
+def flick_bands(path):
+    """ならした動画が、「横の帯も消す」で作ったものか"""
+    return "bands=1" in avi_comment(path).split()[4:8]
+
+
+def flick_tag(mode, rect=None, fade=0, manual=None, bands=False):
     """ならした動画の中に書く印：直し方・計算の版・作った日時（日時は v1.67.0 から）・測る場所を決めたときは、その四角（v1.69.0）・
     範囲の終わりで引く量を 0 に近づけたときは、そのコマ数（v1.69.1）"""
     return (f"{FLICK_TAG} {mode} {FLICK_ALGO[mode]} {time.strftime('%Y-%m-%dT%H:%M')}"
-            + (" rect=" + ",".join(str(int(v)) for v in rect) if rect else "") + (f" fade={int(fade)}" if fade else ""))
+            + (" rect=" + ",".join(str(int(v)) for v in rect) if rect else "") + (f" fade={int(fade)}" if fade else "")
+            + (f" man={manual[0]}:{manual[1]:.4f}:{manual[2]:.4f}" if manual else "") + (" bands=1" if bands else ""))
 
 
 def flick_fade(path):
     """ならした動画に書いてある、範囲の終わりで引く量を 0 に近づけるコマ数。書いていなければ 0"""
-    for t in avi_comment(path).split()[4:6]:
+    for t in avi_comment(path).split()[4:8]:
         m = re.fullmatch(r"fade=(\d+)", t)
         if m:
             return int(m.group(1))
@@ -1483,7 +1524,7 @@ def flick_fade(path):
 
 def flick_rect(path):
     """ならした動画に書いてある、測る場所の四角 (x0, y0, x1, y1)。書いていなければ None"""
-    for t in avi_comment(path).split()[4:6]:
+    for t in avi_comment(path).split()[4:8]:
         m = re.fullmatch(r"rect=(\d+),(\d+),(\d+),(\d+)", t)
         if m:
             return tuple(int(v) for v in m.groups())
@@ -1496,14 +1537,14 @@ def flick_made(path):
     return (t[1], t[2]) if len(t) in (3, 4, 5, 6) and t[0] == FLICK_TAG and t[1] in FLICK_ALGO else None
 
 
-FLICK_MODE_NAMES = {"flat": "地が 1色の場面", "picture": "絵のある場面", "lift": "動く場面の頭の浮き"}
+FLICK_MODE_NAMES = {"flat": "地が 1色の場面", "picture": "絵のある場面", "lift": "動く場面の頭の浮き", "manual": "手で決める"}
 
 
 def flick_info(path):
     """ならした動画 1つの記録（v1.67.0）：直し方・計算の版・作った日時・今の版の計算か。
     日時は、動画の中の印から。印に無い（v1.66.2 までに作った）ものは、ファイルの更新日時（at_file が True）"""
     t = avi_comment(path).split()
-    made = (t[1], t[2]) if len(t) in (3, 4, 5, 6) and t[0] == FLICK_TAG and t[1] in FLICK_ALGO else None
+    made = (t[1], t[2]) if len(t) in (3, 4, 5, 6, 7, 8) and t[0] == FLICK_TAG and t[1] in FLICK_ALGO else None
     at, at_file = "", False
     if made and len(t) >= 4 and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d", t[3]):
         at = t[3].replace("T", " ")
@@ -1668,7 +1709,7 @@ def flick_note_add(path, ranges):
     for a, b, f in ranges:
         i = flick_info(f)
         if i["mode"]:
-            d[f"{int(a)}-{int(b)}"] = {"mode": i["mode"], "ver": i["ver"], "at": i["at"], "rect": flick_rect(f), "fade": flick_fade(f)}
+            d[f"{int(a)}-{int(b)}"] = {"mode": i["mode"], "ver": i["ver"], "at": i["at"], "rect": flick_rect(f), "fade": flick_fade(f), "manual": flick_manual(f), "bands": flick_bands(f)}
     os.makedirs(flick_home(path), exist_ok=True)
     tmp = os.path.join(flick_home(path), FLICK_NOTE + ".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
@@ -2144,6 +2185,9 @@ def flick_doubt(A, B, Q, edges, lift):
                 A[run], B[run], Q[run] = 1.0, 0.0, 0.0
 
 
+FLICK_P_PAIR = True              # 合い方の境目（0.8）を、となりのフィールドとならした値で見る（v1.73.0。片方の側のフィールドだけ直って、ちらつくのを防ぐ）
+
+
 def flick_near(A, B, Q, edges):
     """揺れたフィールドの近く（同じ場面の中）で、小さなずれも戻す強さ（0〜1）と、行ごとの違いも戻すかを、フィールドごとに出す（v1.56.1）。
     3% を境に「直す・直さない」が入れかわって段差が残るのを防ぐ。揺れから離れた所は 0（今までどおり触らない）"""
@@ -2158,6 +2202,15 @@ def flick_near(A, B, Q, edges):
             d = np.minimum(np.abs(i - idx[np.minimum(k, len(idx) - 1)]), np.abs(i - idx[np.maximum(k - 1, 0)]))
             w[s0:s1] = np.clip((FLICK_P_NEAR - d) / FLICK_P_FADE, 0.0, 1.0)
     hit = np.convolve(seed, np.ones(5), "same") > 0          # 揺れたフィールドと、その前後 2 フィールド
+    if FLICK_P_PAIR:
+        # 合い方は、上の行のフィールドと下の行のフィールドで、少し違うことがある。0.8 の前後で 1枚おきに入れかわると、
+        # 片方の側だけが直って、細かいちらつきになる。前後 1枚ずつとならした値（場面の中で。1枚おきの入れかわりは消える）で見る
+        Qs = Q.astype(np.float64).copy()
+        for s0, s1 in zip(edges[:-1], edges[1:]):
+            if s1 - s0 >= 3:
+                q = np.pad(Q[s0:s1].astype(np.float64), 1, "edge")
+                Qs[s0:s1] = (q[:-2] + 2.0 * q[1:-1] + q[2:]) / 4.0
+        Q = Qs
     w[Q < 0.8] = 0.0                     # 合い方のよくない所（動きの大きい所 など）へは広げない
     w[seed] = 1.0
     return w, hit & (w > 0.0) & (Q >= 0.8)
@@ -2564,6 +2617,107 @@ def _line_steps(v, g=6):
     return out
 
 
+# ならしたあとに残る「横の帯」を消す仕上げ（v1.73.0。「絵のある場面」の最後に掛ける。試作 帯_試作.py と同じ計算）
+FLICK_B_ON = True                # False にすると、この仕上げをまるごと切れる
+FLICK_B_R = 4                    # 前後に見るコマ数（同じ側のフィールドの、まん中の値を手本にする）
+FLICK_B_LIM = 22.0               # 手本との差がこれ以上の画素は、動いている所と見て、測るのに使わない
+FLICK_B_MINPIX = 120             # 1行を測るのに要る画素の数
+FLICK_B_MINROW = 0.6             # 測れた行の割合がこれ未満のフィールドは、触らない
+FLICK_B_DEAD = 1.5               # 行の明るさの差（いちばん大きい所）がこれ未満のフィールドは、触らない
+FLICK_B_GAIN = (0.85, 1.15)      # 行ごとの倍率の幅
+FLICK_B_EDGE = 20                # 左右のこの幅は、測らない（黒い縁）
+FLICK_B_CUT = 22.0               # となりのフィールドとの差（縮めた絵）がこれ以上なら、場面の切りかわり
+FLICK_B_KEEP = 6                 # いちばん下のこの行数（フィールドの行）には、掛けない（下の端の乱れで、強く掛かりすぎるため）
+
+
+def _band_gain(f, m):
+    """1フィールド f を、手本 m（前後の同じ側のフィールドのまん中の値）と比べて、行ごとの倍率（黒 16 が軸）を出す。
+    全体の明るさの差は残す（帯だけ）。測れないときは None"""
+    a, b = f - 16.0, m - 16.0
+    use = (b > 24) & (a > 8)
+    use[:, :FLICK_B_EDGE] = use[:, -FLICK_B_EDGE:] = False
+    if use.sum() < 2000:
+        return None
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = a / b
+        g0 = np.median(ratio[use])                      # 全体の差
+        use &= np.abs(a - b * g0) < FLICK_B_LIM
+        rr = np.where(use, ratio, np.nan)
+        rr[use.sum(1) < FLICK_B_MINPIX] = np.nan
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            g = np.nanmedian(rr, axis=1) / g0
+    ok = ~np.isnan(g)
+    if ok.mean() < FLICK_B_MINROW:
+        return None
+    x = np.arange(len(g))
+    g = np.interp(x, x[ok], g[ok])
+    gp = np.pad(g, 2, "edge")
+    g = np.median(np.stack([gp[i:i + len(g)] for i in range(5)]), 0)
+    return np.clip(g / np.median(g), *FLICK_B_GAIN)
+
+
+class FlickBands:
+    """横の帯を消す仕上げの 1回ぶん（2回つなげて使う）。push にコマを順に渡し、前後 FLICK_B_R コマがそろったコマから順に返す。
+    渡すもの・返すものは (絵, 元のコマ, 場面の番号[先・後のフィールド])。場面の番号は、1回目が付けて、2回目はそれを使う"""
+
+    def __init__(self, w, h, first=True):
+        self.w, self.h, self.first = w, h, first
+        self.items, self.pos, self.hit = [], 0, set()
+        self.prev, self.scene, self.n = None, 0, 0
+
+    def _scenes(self, arr):
+        y = arr[:self.w * self.h].reshape(self.h, self.w)
+        out = []
+        for k in (0, 1):
+            t = y[k::2][::8, ::8].astype(np.float64)
+            t -= t.mean()                              # 全体の明るさの揺れは、切りかわりと数えない
+            if self.prev is not None and np.abs(t - self.prev).mean() >= FLICK_B_CUT:
+                self.scene += 1
+            self.prev = t
+            out.append(self.scene)
+        return tuple(out)
+
+    def push(self, arr, buf, sc=None):
+        self.items.append((arr, buf, self._scenes(arr) if self.first else sc, self.n))
+        self.n += 1
+        return self._ready(False)
+
+    def flush(self):
+        return self._ready(True)
+
+    def _ready(self, last):
+        out, R = [], FLICK_B_R
+        while self.pos < len(self.items) and (last or len(self.items) - 1 - self.pos >= R):
+            out.append(self._one(self.pos))
+            self.pos += 1
+            drop = self.pos - R
+            if drop > 0:                               # もう手本に使わないコマは、手放す
+                self.items, self.pos = self.items[drop:], self.pos - drop
+        return out
+
+    def _one(self, i):
+        arr, buf, sc, n = self.items[i]
+        w, h = self.w, self.h
+        new = None
+        for k in (0, 1):
+            ks = [j for j in range(max(0, i - FLICK_B_R), min(len(self.items), i + FLICK_B_R + 1)) if j != i and self.items[j][2][k] == sc[k]]
+            if len(ks) < 3:
+                continue
+            f = arr[:w * h].reshape(h, w)[k::2].astype(np.float64)
+            m = np.median(np.stack([self.items[j][0][:w * h].reshape(h, w)[k::2] for j in ks]).astype(np.float64), 0)
+            g = _band_gain(f, m)
+            if g is None or np.abs(g - 1)[4:-5].max() * (np.median(m) - 16) < FLICK_B_DEAD:
+                continue
+            if FLICK_B_KEEP:
+                g[-FLICK_B_KEEP:] = 1.0
+            if new is None:
+                new = arr.copy()
+            new[:w * h].reshape(h, w)[k::2] = np.clip(np.where(f > 16, 16 + (f - 16) / g[:, None], f) + 0.5, 0, 255).astype(np.uint8)
+            self.hit.add((n, k))
+        return (arr if new is None else new), buf, sc
+
+
 class FlickLines:
     """ならしたあとに残る横の線を消す（v1.63.0）。線は、1枚のフィールドの途中の行を境に、明るさが 1〜6% 変わっている所。
     同じ場面・同じ側の近くのフィールドと行ごとに比べ、次の全部がそろう段だけを、その前後の行だけなだらかに戻す：
@@ -2944,13 +3098,82 @@ def flick_make_lift(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, 
             "cut": (cf, cut % 2) if cut > 0 and cf >= s - 1 else None, "rect": rect, "fade": fade}
 
 
-def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=None, mode="flat", want_shots=True, rect=None, fade=0):
+def flick_make_manual(ffmpeg, path, s, e, w, h, fps, out, manual, progress=None, stop=None, want_shots=True):
+    """「手で決める」（v1.73.0）で、区間 s〜e の明るさを、決めた値で変えた動画を out に書く。何も測らない。
+    manual ＝ (種類, 始め, 終わり)。種類 gain ＝ 黒 16 を軸にした倍率・add ＝ 足し引き。範囲の始めのフィールドから終わりのフィールドへ、値をまっすぐ変える。
+    絵の無い行・列（そのフィールドで、ずっと 32 以下）は変えない。黒より下・白より上へは押し出さない。色・コマ数は変えない"""
+    kind, v0, v1 = flick_manual_check(*(manual or ("gain", 1.0, 1.0)))
+    size_y, fh, total = w * h, h // 2, e - s + 1
+    x0, x1 = int(w * 0.08), int(w * 0.92)
+    dith = np.tile(FLICK_U_DITHER, (fh // 4 + 1, w // 4 + 1))[:fh, :w]
+    enc = subprocess.Popen([ffmpeg, "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "yuv422p",
+                            "-video_size", f"{w}x{h}", "-framerate", fps, "-i", "pipe:0",
+                            "-c:v", "utvideo", "-pix_fmt", "yuv422p", "-an", "-metadata", "comment=" + flick_tag("manual", manual=(kind, v0, v1)), "-f", "avi", out],
+                           stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NOCONSOLE)
+    before, after, shots, touched = [], [], [], 0
+    try:
+        for i, buf in enumerate(_flick_frames(ffmpeg, path, s, total, w, h, fps)):
+            if stop and stop():
+                raise InterruptedError
+            arr = np.frombuffer(buf, np.uint8).copy()
+            y = arr[:size_y].reshape(h, w)
+            for k in (0, 1):
+                j = 2 * i + k
+                v = v0 + (v1 - v0) * (j / (2 * total - 1.0))
+                before.append(float(y[k::2, x0:x1].mean()))
+                if (kind == "gain" and abs(v - 1.0) >= 0.002) or (kind == "add" and abs(v) >= 0.25):
+                    f = y[k::2].astype(np.float32)
+                    new = 16.0 + (f - 16.0) * v if kind == "gain" else f + v
+                    dark = v < 1.0 if kind == "gain" else v < 0
+                    new = np.maximum(new, np.minimum(f, 16.0)) if dark else np.minimum(new, np.maximum(f, 235.0))
+                    new = np.floor(new + dith).clip(0, 255).astype(np.uint8)
+                    rows, cols = f.max(axis=1) <= 32, f.max(axis=0) <= 32
+                    new[rows] = y[k::2][rows]
+                    new[:, cols] = y[k::2][:, cols]
+                    y[k::2] = new
+                    touched += 1
+                after.append(float(y[k::2, x0:x1].mean()))
+            new = arr.tobytes()
+            enc.stdin.write(new)
+            if HAS_PREVIEW and want_shots:
+                both = np.concatenate([_flick_small(buf, w, h), _flick_small(new, w, h)], axis=1)
+                bio = io.BytesIO()
+                Image.fromarray(both).save(bio, "JPEG", quality=88)
+                shots.append(bio.getvalue())
+            if progress and i % 10 == 0:
+                progress(i / total, "明るさを変えた動画を書いています…")
+        if len(before) < 2 * total:
+            raise RuntimeError("動画を最後まで読めませんでした")
+        enc.stdin.close()
+        err = enc.stderr.read().decode(errors="replace").strip()
+        if enc.wait() != 0:
+            raise RuntimeError("ならした動画を書けませんでした：" + (err.splitlines()[-1] if err else "ffmpeg が失敗しました"))
+    except BaseException:
+        try:
+            enc.kill()
+        except OSError:
+            pass
+        enc.wait()
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+        raise
+    ends = [abs(after[j] - before[j]) / max(before[j] - 16.0, 8.0) for j in (0, 1, len(before) - 2, len(before) - 1)]
+    g = (v0, v1) if kind == "gain" else (1.0, 1.0)
+    return {"mode": "manual", "before": before, "after": after, "gain_min": min(g), "gain_max": max(g), "edge": float(max(ends)),
+            "touched": touched, "shots": shots, "frames": total, "manual": (kind, v0, v1)}
+
+
+def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=None, mode="flat", want_shots=True, rect=None, fade=0, manual=None, bands=False):
     """区間 s〜e の明るさの揺れをならした動画を out に書く（Ut Video・音声なし。元の動画は変えない）。
     mode ＝ "flat"（地が 1色の場面。今までの直し方）か "picture"（絵のある場面。v1.55.0）か "lift"（動く場面の頭の浮き。v1.69.0）。
     戻り値：dict（前と後のフィールドごとの明るさ・倍率の幅・確かめる用の絵[JPEG。左が前・右が後]）"""
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)       # 「明るさ直し」フォルダ（無ければ作る。v1.72.0）
     if mode == "lift":
         return flick_make_lift(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=progress, stop=stop, want_shots=want_shots, rect=rect, fade=fade)
+    if mode == "manual":
+        return flick_make_manual(ffmpeg, path, s, e, w, h, fps, out, manual, progress=progress, stop=stop, want_shots=want_shots)
     a0, a1 = max(0, s - FLICK_MARGIN), min(nframes - 1, e + FLICK_MARGIN)
     total = a1 - a0 + 1
     size_y = w * h
@@ -3044,10 +3267,23 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
     touched, gmin, gmax = 0, 1.0, 1.0
     enc = subprocess.Popen([ffmpeg, "-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "yuv422p",
                             "-video_size", f"{w}x{h}", "-framerate", fps, "-i", "pipe:0",
-                            "-c:v", "utvideo", "-pix_fmt", "yuv422p", "-an", "-metadata", "comment=" + flick_tag(mode), "-f", "avi", out],
+                            "-c:v", "utvideo", "-pix_fmt", "yuv422p", "-an", "-metadata", "comment=" + flick_tag(mode, bands=bool(picture and bands and FLICK_B_ON)), "-f", "avi", out],
                            stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NOCONSOLE)
     before, after, shots = [], [], []
     lines = FlickLines(w, h) if picture else None
+    want_bands = bool(picture and bands and FLICK_B_ON)       # 「横の帯も消す」を選んだときだけ（はじめは切。ほかのテープでは、帯を作ることがあったため）
+    bands = (FlickBands(w, h, True), FlickBands(w, h, False)) if want_bands else None
+
+    def finish(pairs, last=False):
+        """線を消したあとのコマを、帯を消す仕上げ（2回）に通してから書く"""
+        if bands is None:
+            for a, b in pairs:
+                put(a, b)
+            return
+        one = [x for a, b in pairs for x in bands[0].push(a, b)] + (bands[0].flush() if last else [])
+        two = [x for a, b, sc in one for x in bands[1].push(a, b, sc)] + (bands[1].flush() if last else [])
+        for a, b, _sc in two:
+            put(a, b)
 
     def put(arr, buf):
         y = arr[:size_y].reshape(h, w)
@@ -3108,14 +3344,13 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
                     before.append(float(y[k::2, x0:x1].mean()))
                     f[k::2] = 16.0 + (f[k::2] - 16.0) * gg[:, None]
                 y[:] = np.clip(f + 0.5, 0, 255).astype(np.uint8)
-            for a, b in (lines.push(buf, arr, buf) if picture else [(arr, buf)]):      # 横の線は、少し先のコマまで見てから消す
-                put(a, b)
+            finish(lines.push(buf, arr, buf) if picture else [(arr, buf)])      # 横の線は、少し先のコマまで見てから消す
             if progress and i % 10 == 0:
                 progress(base + (1.0 - base) * i / total, "ならした動画を書いています…")
-        for a, b in lines.flush() if picture else ():
+        if picture:
             if stop and stop():
                 raise InterruptedError
-            put(a, b)
+            finish(lines.flush(), last=True)
         enc.stdin.close()
         err = enc.stderr.read().decode(errors="replace").strip()
         if enc.wait() != 0:
@@ -3135,7 +3370,7 @@ def flick_make(ffmpeg, path, s, e, nframes, w, h, fps, out, progress=None, stop=
         f0, f1 = 2 * (s - a0), 2 * (e - a0) + 2
         ends = [abs(after[j] - before[j]) / max(before[j] - 16.0, 8.0) for j in (0, 1, len(before) - 2, len(before) - 1)]
         return {"mode": "picture", "before": before, "after": after, "gain_min": gmin, "gain_max": gmax,
-                "edge": float(max(ends)), "calm": int(f1 - f0 - touched), "touched": touched, "lines": lines.lines, "settled": sum(1 for j in settle if f0 <= j < f1),
+                "edge": float(max(ends)), "calm": int(f1 - f0 - touched), "touched": touched, "lines": lines.lines, "bands": len(bands[0].hit | bands[1].hit) if bands else 0, "band_on": bool(bands), "settled": sum(1 for j in settle if f0 <= j < f1),
                 "unfit": sum(1 for j in range(f0, f1) if Q[j] < 0.6 and use[j] < 0.5 and j not in settle), "scenes": int(sum(1 for x in edges[1:-1] if f0 < x < f1)) + 1,
                 "shots": shots, "frames": e - s + 1}
     gi = g[2 * (s - a0):2 * (e - a0) + 2]
@@ -12967,6 +13202,9 @@ TIPS_FLICK = {
     FLICK_MODES[1][1]: "絵のある場面で、画面全体が一瞬暗く・明るくなる揺れに使います。前後の「ふだんの明るさ」に合わせて戻します。\n"
                        "本編の演出（画面全体が光る・だんだん明るくなる）も同じように消してしまうので、揺れの前後だけの短い範囲で使います。\n"
                        "色・音声・コマ数は変えません。",
+    FLICK_MODES[3][1]: "何も測らずに、自分で決めた値で明るさを変えます。ほかの直し方で直らない所・1 コマだけ明るい（暗い）所・場面の前半だけ暗い所 などに。\n"
+                       "下の欄で、倍率か足し引きを選び、始めと終わりの値を入れて「この値で作り直す」を押します。",
+    "この値で作り直す": "直し方を「手で決める」にして、左の欄の値で作り直します（欄の中で Enter でも同じ）。",
     FLICK_MODES[2][1]: "場面が変わった直後に、画面全体が浮いて（沈んで）、数コマ〜1 秒ほどで落ちつく所に使います。カメラが動く場面でも使えます。\n"
                        "範囲の間ずっと同じ物が映っている平らな所（壁・天井・空 など）を自動で選び、そこの明るさを、範囲の終わりの落ちついた明るさに合わせます。\n"
                        "範囲は、場面が切りかわるコマから、落ちついたあとまでにします。平らな所が無い場面は直せません（そう知らせます）。\n"
@@ -12977,6 +13215,12 @@ TIPS_FLICK = {
     "やめる（何も変えない）": "作りかけを捨てて、窓を閉じます。前に使っていた直しがあれば、それはそのまま残ります。",
 }
 TIPS_FLICK_NAMED = {
+    "c_bands": "「絵のある場面」でならしたあとに、横の帯（1枚のフィールドの中で、ある行から上か下だけ明るい・暗い）が残るときに入れます。\n"
+               "前後 4 コマの同じ側のフィールドを手本に、行ごとの明るさの差だけを戻します（全体の明るさは変えません。いちばん下の数行には掛けません）。\n"
+               "時間は 2 倍ほどかかります。テープによっては、かえって帯が出ることがあったので、はじめは切です。入れたら、前後を見比べてください。",
+    "c_man": "「手で決める」の値の種類。\n倍率（黒が軸）＝ 黒はそのままで、明るい所ほど大きく変わります（暗く録れた所を戻すとき）。\n足し引き ＝ どの明るさにも同じ量を足す・引く（全体が浮いている・沈んでいるとき）。",
+    "e_m0": "範囲の始めの値。倍率なら 1 ＝ 変えない・1.4 ＝ 1.4 倍に明るく・0.8 ＝ 暗く。足し引きなら 0 ＝ 変えない・+5 ＝ 明るく・-5 ＝ 暗く。",
+    "e_m1": "範囲の終わりの値。始めと同じなら、範囲の全部を同じだけ変えます。違う値にすると、始めから終わりへ少しずつ変わります。",
     "canvas": "左 ＝ 今のまま・右 ＝ ならしたあと。",
     "graph": "画面の明るさの動きです（赤 ＝ 今のまま・水色 ＝ ならしたあと）。押すと、その位置の絵に移ります。\n"
              "水色がなめらかになっていれば、揺れは取れています。",
@@ -13871,6 +14115,15 @@ def flick_result_text(res, guide=""):
     b, a = np.array(res["before"]), np.array(res["after"])
     text = (f"できました。明るさの細かい動き（最大）：今のまま {flick_wob(b):.1f} → ならしたあと {flick_wob(a):.1f}"
             f"　／　掛けた倍率 {res['gain_min']:.2f}〜{res['gain_max']:.2f} 倍\n")
+    if res.get("mode") == "manual":
+        kind, v0, v1 = res["manual"]
+        val = (f"{v0:g} 倍" + (f" → {v1:g} 倍" if v1 != v0 else "") + "（黒を軸にした倍率）") if kind == "gain" else (f"{v0:+g}" + (f" → {v1:+g}" if v1 != v0 else "") + "（足し引き）")
+        text = (f"できました。手で決めた値で、明るさを変えました：{val}。変えたフィールド {res['touched']:,} ／ {2 * res['frames']:,}。\n"
+                f"画面の明るさ（平均）：頭 {b[0]:.1f} → {a[0]:.1f}　／　終わり {b[-1]:.1f} → {a[-1]:.1f}。何も測っていません（値は、決めたとおりです）。\n")
+        warn = []
+        if res["touched"] == 0:
+            warn.append("値が「変えない」（倍率 1・足し引き 0）のままです。値を入れて、作り直してください。")
+        return text + guide + ("気をつける点（目安）：" + " ".join(warn) if warn else ""), warn
     if res.get("mode") == "lift":
         lo, hi = res["lift_min"], res["lift_max"]
         how = {"add": "足し算（黒の浮き）に近いので、同じ量を引いています",
@@ -13887,6 +14140,7 @@ def flick_result_text(res, guide=""):
         text += (f"直したフィールド {res['touched']:,} ／ {2 * res['frames']:,}（場面 {res['scenes']} つ）。"
                  + (f"合わせられずに、そのままにしたフィールド {res['unfit']:,}（字が消えている間・動きの大きい所 など）。" if res["unfit"] else "")
                  + (f"薄い横の線を消したフィールド {res['lines']:,}。" if res.get("lines") else "")
+                 + (f"横の帯を消したフィールド {res['bands']:,}（「横の帯も消す」）。" if res.get("bands") is not None and res.get("band_on") else "")
                  + (f"場面の頭の沈みを戻したフィールド {res['settled']:,}（だんだん明るくなる演出なら、使わないでください）。" if res.get("settled") else "")
                  + "\n")
     if res.get("cutoff"):
@@ -13988,6 +14242,24 @@ class FlickWindow:
         mf.pack(fill="x", **pad)
         for key, label in FLICK_MODES:
             ttk.Radiobutton(mf, text=label, value=key, variable=self.mode, command=self.restart).pack(anchor="w", padx=8)
+        self.v_bands = tk.BooleanVar(value=flick_bands(self.final) or bool(nt and nt.get("bands")) or bool(getattr(app, "flick_band", False)))
+        self.c_bands = ttk.Checkbutton(mf, text="横の帯も消す（「絵のある場面」のとき。仕上げに、行ごとの明るさの差を、前後のコマに合わせて戻す）", variable=self.v_bands, command=self.restart)
+        self.c_bands.pack(anchor="w", padx=28)
+        # 手で決める（v1.73.0）：値の欄。前に手で決めて作ったもの（か、片づけた記録）があれば、その値から始める
+        man0 = flick_manual(self.final) or (tuple(nt["manual"]) if nt and nt.get("manual") else None) or getattr(app, "flick_man", ("gain", 1.0, 1.0))
+        mr = self.man_row = ttk.Frame(mf); mr.pack(anchor="w", padx=28, pady=(0, 4))
+        self.c_man = ttk.Combobox(mr, state="readonly", width=14, values=[t for _k, t in FLICK_MAN_KINDS])
+        self.c_man.set(dict(FLICK_MAN_KINDS)[man0[0]])
+        self.c_man.pack(side="left")
+        self.v_m0, self.v_m1 = tk.StringVar(value=f"{man0[1]:g}"), tk.StringVar(value=f"{man0[2]:g}")
+        ttk.Label(mr, text="　始め").pack(side="left")
+        self.e_m0 = ttk.Entry(mr, width=7, textvariable=self.v_m0); self.e_m0.pack(side="left", padx=(4, 0))
+        ttk.Label(mr, text="　終わり").pack(side="left")
+        self.e_m1 = ttk.Entry(mr, width=7, textvariable=self.v_m1); self.e_m1.pack(side="left", padx=(4, 0))
+        self.b_man = ttk.Button(mr, text="この値で作り直す", command=self.man_apply)
+        self.b_man.pack(side="left", padx=8)
+        for ent in (self.e_m0, self.e_m1):
+            ent.bind("<Return>", lambda ev: self.man_apply())
         self.about = ttk.Label(w, text="", foreground=ui_color("muted"), justify="left", wraplength=2 * FLICK_PV_W)
         self.about.pack(anchor="w", **pad)
         self.set_about()
@@ -14016,7 +14288,7 @@ class FlickWindow:
         self.b_use = ttk.Button(row2, text="この直しを使う", command=self.use, state="disabled")
         self.b_use.pack(side="right")
         ttk.Button(row2, text="やめる（何も変えない）", command=self.cancel).pack(side="right", padx=6)
-        threading.Thread(target=self.work, args=(0, self.tmp, self.mode.get()), daemon=True).start()
+        threading.Thread(target=self.work, args=(0, self.tmp, self.mode.get(), self.man_get(quiet=True), self.v_bands.get()), daemon=True).start()
         self.fit()
         self.tick()
 
@@ -14157,11 +14429,15 @@ class FlickWindow:
             "場面が変わった直後に全体が浮いて（沈んで）、すぐ落ちつく所に使います。範囲は、切りかわりのコマから、落ちついたあとまで。"
             "ずっと同じ物が映っている平らな所で測り、範囲の終わりの明るさに合わせます。"
             if self.mode.get() == "lift" else
+            "何も測らずに、下の欄の値で明るさを変えます。倍率 ＝ 黒を軸に何倍にするか（1 ＝ 変えない。暗い所を後の明るさに合わせるなら、1 より大きく）。"
+            "足し引き ＝ 同じ量を足す・引く（0 ＝ 変えない）。「始め」と「終わり」を変えると、範囲の中で少しずつ変わります。値を入れて「この値で作り直す」。"
+            if self.mode.get() == "manual" else
             "地の明るさが変わらないはずの場面（白い地に字が流れる など）だけに使えます。絵が動く場面には向きません。"))
 
     def restart(self):
         """直し方を選び直した：今の作業をやめて、選んだ直し方で作り直す"""
-        self.app.flick_mode = self.mode.get()
+        man = self.man_get(quiet=True)
+        self.app.flick_mode, self.app.flick_man, self.app.flick_band = self.mode.get(), man, bool(self.v_bands.get())
         self.set_about()
         old = self.tmp
         self.run += 1
@@ -14176,7 +14452,7 @@ class FlickWindow:
         self.graph.delete("all")
         self.pos_label.config(text="")
         self.remove_later(old)
-        threading.Thread(target=self.work, args=(self.run, self.tmp, self.mode.get()), daemon=True).start()
+        threading.Thread(target=self.work, args=(self.run, self.tmp, self.mode.get(), man, self.v_bands.get()), daemon=True).start()
 
     def remove_later(self, name):
         # 書いている途中の ffmpeg が終わってから消す（少し待ってからも、もう一度）
@@ -14190,7 +14466,25 @@ class FlickWindow:
         self.app.root.after(200, rm)
         self.app.root.after(3000, rm)
 
-    def work(self, run, tmp, mode):
+    def man_get(self, quiet=False):
+        """手で決める値 (種類, 始め, 終わり)。読めないときは、理由を出して None（quiet のときは「変えない」の値）"""
+        try:
+            kind = {t: k for k, t in FLICK_MAN_KINDS}[self.c_man.get()]
+            return flick_manual_check(kind, self.v_m0.get().replace("＋", "+").replace("−", "-").replace("倍", "").strip(), self.v_m1.get().replace("＋", "+").replace("−", "-").replace("倍", "").strip())
+        except (ValueError, KeyError) as ex:
+            if quiet:
+                return ("gain", 1.0, 1.0)
+            self.note.config(text=f"手で決める値を読めません：{ex}", foreground=ui_color("bad"))
+            return None
+
+    def man_apply(self):
+        """「この値で作り直す」：直し方を「手で決める」にして、入れた値で作り直す"""
+        if self.man_get() is None:
+            return
+        self.mode.set("manual")
+        self.restart()
+
+    def work(self, run, tmp, mode, manual=None, bands=False):
         try:
             ff, probe = self.ff, self.probe
             if not ff:
@@ -14199,7 +14493,7 @@ class FlickWindow:
             if isinstance(st, str):
                 raise RuntimeError(st)
             w, h, fps = st
-            res = flick_make(ff, self.path, self.s, self.e, self.nframes, w, h, fps, tmp, mode=mode,
+            res = flick_make(ff, self.path, self.s, self.e, self.nframes, w, h, fps, tmp, mode=mode, manual=manual, bands=bands,
                              progress=lambda f, t: self.q.put(("prog", f, t, run)),
                              stop=lambda: self.stop or run != self.run)
             self.q.put(("done", res, run))
@@ -14323,7 +14617,7 @@ class FlickWindow:
             pass
 
 
-FLICK_REDO_FPS = {"flat": 260.0, "picture": 26.0, "lift": 130.0}      # やり直しにかかる時間の見当（1 秒に何コマ。パソコンとディスクで大きく変わる）
+FLICK_REDO_FPS = {"flat": 260.0, "picture": 26.0, "lift": 130.0, "manual": 300.0}      # やり直しにかかる時間の見当（1 秒に何コマ。パソコンとディスクで大きく変わる）
 
 
 def flick_redo_seconds(places):
@@ -14359,7 +14653,8 @@ def flick_redo_one(ff, probe, path, s, e, n, mode, marked, say, prog, halt, keep
     tmp = f"{final}.{os.getpid()}-redo.part"
     try:
         res = flick_make(ff, path, s, e, n, w, h, fps, tmp, progress=prog, stop=halt, mode=mode, want_shots=False,
-                         rect=flick_rect(final) if mode == "lift" else None, fade=flick_fade(final) if mode == "lift" else 0)      # 測る場所を決めてあった所は、同じ場所で
+                         rect=flick_rect(final) if mode == "lift" else None, fade=flick_fade(final) if mode == "lift" else 0,
+                         manual=flick_manual(final) if mode == "manual" else None, bands=flick_bands(final))      # 測る場所を決めてあった所は、同じ場所で
         if avi_total_frames(tmp) != e - s + 1:
             raise RuntimeError("出来た動画のコマ数が合いません")
         x0, x1, was = int(w * 0.08), int(w * 0.92), []
@@ -18233,6 +18528,8 @@ class App:
 
     def mcp_call(self, name, args):
         """AI から届いた操作 1つ（窓口のスレッドで動く）。操作の道具（MCP_ACT_NAMES）のほかは、どれも読むだけ"""
+        if name == "__tools__":                           # 橋渡しへ：今の道具の一覧（v1.73.0）
+            return {"tools": MCP_TOOLS + MCP_ACT_TOOLS}
         if name in MCP_ACT_NAMES:
             return self.mcp_acts.call(name, args)
         trial = None
@@ -18296,6 +18593,21 @@ class App:
                 lines += ["", f"avs は作れません（設定にまちがいがあります）：{e}"]
             return mcp_text("\n".join(lines))
 
+        if name == "get_head_fix":
+            d = head_load(p)
+            if not d:
+                return mcp_text(f"動画：{base(p)}\n場面の頭の明るさの直しは、まだ調べていません（か、動画が別の中身になっています）。調べるのは make_head_fix。")
+            fps = i["fps"] if i else 29.97
+            runs = d["runs"]
+            on = [r for r in runs if r.get("on", True)]
+            fl = s["flicks"].get(p, [])
+            inside = lambda r: any(a <= r["frame"] + r["count"] - 1 and r["frame"] <= b for a, b in fl)
+            lines = [f"動画：{base(p)}", f"場面の頭の明るさの直し：直す所 {len(runs):,} か所（☑ {len(on):,}）・直したコマ {d['total']:,}。"
+                     + ("エンコードで使います。" if d.get("use") else "まだ使っていません（使うのは use_head_fix。人が画面で決めることもできます）。"),
+                     "変え方の大きい順（40 か所まで。量 ＝ 元が明るすぎ＋／暗すぎ−。ならした範囲の中の所は、ならした動画のほうが使われます）："]
+            for r in sorted(runs, key=lambda r: -abs(r["amount"]))[:40]:
+                lines.append(f"  {'☑' if r.get('on', True) else '☐'} #{r['frame']}（{fmt_tc(r['frame'], fps)}）{r['count']} コマ　{r['amount']:+.0f}" + ("　ならした範囲の中" if inside(r) else ""))
+            return mcp_text("\n".join(lines))
         if name == "list_fix_files":
             ps = [p] if str(args.get("video") or "").strip() else list(s["files"])
             got = [(q, flick_files(q, s["flicks"].get(q, [])), flick_note_read(q)) for q in ps]
@@ -19244,6 +19556,9 @@ MCP_TOOLS = [
                                 "ファイルの名前、まだ録画の横にあるか。片づけたあとの記録（範囲と直し方）もあれば出す。見るだけで、何も動かさない・消さない"
                                 "（片づけるのは、人がテープ工房の「明るさの揺れ」のタブの「片づける…」で行う）。video を省くと、一覧の全部の動画。",
               {"video": _MCP_VIDEO}),
+    _mcp_tool("get_head_fix", "「場面の頭の明るさを直す…」の様子を読む（見るだけ）：もう調べてあるか・エンコードで使うか・直す所の数・変え方の大きい所の一覧"
+                              "（時刻・コマ番号・明るすぎ／暗すぎの量・☑ か）。まだ調べていなければ、そう返す（調べるのは make_head_fix）。",
+              {"video": _MCP_VIDEO}),
     _mcp_tool("get_record_log", "動画の横にある録画の記録（.録画の記録.json）を読む：コマ数、足したコマ・落としたコマ、"
                                 "音声とのずれ、書き込みの遅れ、テープの終わりの候補など。長い一覧は頭だけ。",
               {"video": _MCP_VIDEO}),
@@ -19264,7 +19579,10 @@ MCP_TOOLS = [
 ]
 # get_status に出す、今使える直し方と引数・最近増えた機能（v1.69.1。AI連携の道具を足した・変えたら、ここも直す）
 MCP_NOW = (
-    "make_fix の mode ＝ flat（地が 1色の場面）／ picture（絵のある場面）／ lift（動く場面の頭の浮き。v1.69.0 から）",
+    "make_fix の mode ＝ flat（地が 1色の場面）／ picture（絵のある場面）／ lift（動く場面の頭の浮き。v1.69.0 から）／ manual（手で決める。v1.73.0 から）",
+    "make_fix の bands ＝ true で、picture の仕上げに横の帯も消す（省くと切。v1.73.0 から）",
+    "make_fix の gain_start・gain_end（倍率。黒が軸）か add_start・add_end（足し引き）＝ manual のときの値。1 コマの範囲でも使える",
+    "get_head_fix（見るだけ）・make_head_fix・use_head_fix ＝ 「場面の頭の明るさを直す…」を AI連携から（v1.73.0 から）",
     "make_fix の rect ＝ 左,上,右,下（lift のときだけ。明るさを測る平らな所と、場面の切りかわりを、この四角の中で見る）",
     "make_fix の fade_end ＝ コマ数 0〜30（lift のときだけ。範囲の終わりで、引く量を少しずつ 0 に近づける。v1.69.1 から）",
     "make_fix の replace ＝ true で、重なる範囲を置きかえる",
@@ -19276,6 +19594,7 @@ MCP_NOW = (
     "check_flicker_fix の position ＝ そのコマの判定と数字を先頭に出す",
 )
 MCP_NEWS = (
+    ("1.73.0", "make_fix の mode=manual（手で明るさを決める）・bands=true（picture の仕上げに横の帯も消す）／ get_head_fix・make_head_fix・use_head_fix（場面の頭の明るさを直す）／道具の一覧は、テープ工房を更新すると、橋渡しを開き直さなくても新しくなる"),
     ("1.72.0", "list_fix_files（直しの動画の、片づける候補の一覧。見るだけ）／直しの動画は、録画の横の「明るさ直し」フォルダへ／flat は、範囲の前後の場面の切りかわりより先を計算に入れない"),
     ("1.71.0", "redo_fixes（作品 1本の ならした所を、まとめてやり直す）・stop_job（仕事を止める）"),
     ("1.69.0", "直し方 lift（動く場面の頭の浮き）／make_fix と get_brightness に rect"),
@@ -19336,6 +19655,36 @@ def mcp_forward(name, args):
         return mcp_text(f"テープ工房につながりませんでした（起動しているか、「AI連携」がオンかを確かめてください）。{type(e).__name__}", True)
 
 
+MCP_LIVE = {"tools": None, "version": None}
+
+
+def mcp_live_tools():
+    """橋渡し：道具の一覧。起動中のソフトからもらう（v1.73.0。ソフトを更新したあと、橋渡し[AI のアプリが動かしている古いほう]を
+    開き直さなくても、新しい道具が出るように）。もらえないときは、この橋渡し自身の一覧"""
+    own = MCP_TOOLS + MCP_ACT_TOOLS
+    try:
+        with open(MCP_FILE, encoding="utf-8") as f:
+            ver = str(json.load(f).get("version"))
+    except (OSError, ValueError, AttributeError):
+        return MCP_LIVE["tools"] or own
+    if MCP_LIVE["tools"] is None or MCP_LIVE["version"] != ver:
+        got = mcp_forward("__tools__", {})
+        tools = got.get("tools") if isinstance(got, dict) else None
+        ok = isinstance(tools, list) and tools and all(isinstance(t, dict) and isinstance(t.get("name"), str) and isinstance(t.get("inputSchema"), dict) for t in tools)
+        MCP_LIVE["tools"], MCP_LIVE["version"] = (tools if ok else own), ver
+    return MCP_LIVE["tools"]
+
+
+def mcp_tools_changed():
+    """橋渡し：起動中のソフトの版が、前に道具の一覧を渡したときと変わったか（変わっていたら、AI のアプリに「一覧が変わった」と知らせる）"""
+    try:
+        with open(MCP_FILE, encoding="utf-8") as f:
+            ver = str(json.load(f).get("version"))
+    except (OSError, ValueError, AttributeError):
+        return False
+    return MCP_LIVE["version"] is not None and ver != MCP_LIVE["version"]
+
+
 def mcp_answer(msg):
     """橋渡し：AI のアプリから届いた 1つの頼み（JSON-RPC）への返事。返事が要らないものは None"""
     if not isinstance(msg, dict):
@@ -19347,16 +19696,16 @@ def mcp_answer(msg):
     if method == "initialize":
         ver = params.get("protocolVersion")
         res = {"protocolVersion": ver if ver in MCP_PROTOCOLS else MCP_PROTOCOLS[0],
-               "capabilities": {"tools": {}},
+               "capabilities": {"tools": {"listChanged": True}},
                "serverInfo": {"name": "tape-kobo", "title": APP_TITLE, "version": APP_VERSION},
                "instructions": MCP_GUIDE}
     elif method == "ping":
         res = {}
     elif method == "tools/list":
-        res = {"tools": MCP_TOOLS + MCP_ACT_TOOLS}
+        res = {"tools": mcp_live_tools()}
     elif method == "tools/call":
         name, args = params.get("name"), params.get("arguments")
-        if name not in [t["name"] for t in MCP_TOOLS + MCP_ACT_TOOLS]:
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z_]{3,40}", name) or name not in [t["name"] for t in mcp_live_tools()]:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"Unknown tool: {name}"}}
         res = mcp_forward(name, args if isinstance(args, dict) else {})
     else:
@@ -19378,8 +19727,13 @@ def mcp_bridge():
             ans = mcp_answer(json.loads(line.decode("utf-8")))
         except ValueError:
             ans = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+        changed = mcp_tools_changed()
         if ans is not None:
             fout.write(json.dumps(ans, ensure_ascii=False).encode("utf-8") + b"\n")
+            fout.flush()
+        if changed:                                   # ソフトが更新された：AI のアプリに、道具の一覧を読み直してもらう
+            mcp_live_tools()
+            fout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}).encode("utf-8") + b"\n")
             fout.flush()
 
 
@@ -19444,7 +19798,14 @@ MCP_ACT_TOOLS = [
               "mode": {"type": "string", "enum": [k for k, _ in FLICK_MODES],
                        "description": "直し方。flat ＝ 地が 1色の場面（白い地に字が流れる など）／ picture ＝ 絵のある場面／"
                                       "lift ＝ 動く場面の頭の浮き（場面が変わった直後に全体が浮いて・沈んで、すぐ落ちつく所。"
-                                      "範囲は、切りかわりのコマから、落ちついたあとまで。平らな所が無ければ、直さずにそう返す）"},
+                                      "範囲は、切りかわりのコマから、落ちついたあとまで。平らな所が無ければ、直さずにそう返す）／"
+                                      "manual ＝ 手で決める（何も測らず、gain_start か add_start の値で明るさを変える。1 コマからできる。v1.73.0 から）"},
+              "bands": {"type": "boolean", "description": "picture のときだけ：true で、仕上げに横の帯も消す（前後 4 コマの同じ側のフィールドを手本に、行ごとの明るさの差だけを戻す。"
+                                                          "全体の明るさは変えない。時間は 2 倍ほど。テープによっては帯が増えることがあるので、省くと切。入れたら check_flicker_fix と get_fix_sheet で確かめる。v1.73.0 から）"},
+              "gain_start": {"type": "number", "description": "manual のときだけ：範囲の始めの倍率（黒 16 が軸。1 ＝ 変えない・1.4 ＝ 明るく・0.8 ＝ 暗く。0.2〜5）。add_start とは一緒に使えない"},
+              "gain_end": {"type": "number", "description": "manual のときだけ：範囲の終わりの倍率（省くと、始めと同じ。違う値なら、始めから終わりへまっすぐ変わる）"},
+              "add_start": {"type": "number", "description": "manual のときだけ：範囲の始めの足し引き（どの明るさにも同じ量。0 ＝ 変えない・+5 ＝ 明るく・-5 ＝ 暗く。±120）。gain_start とは一緒に使えない"},
+              "add_end": {"type": "number", "description": "manual のときだけ：範囲の終わりの足し引き（省くと、始めと同じ）"},
               "rect": dict(_MCP_RECT, description=_MCP_RECT["description"] + "。lift のときだけ使う：明るさを測る平らな所を、この中から選ぶ（省くと、画面全体から自動で選ぶ）。"
                                                                         "付けると、場面の切りかわりも、この四角の中だけで見る（背景は同じで、人物の絵だけが急に変わる所をまたげる）"),
               "fade_end": {"type": "integer", "description": "lift のときだけ使う：範囲の終わりの このコマ数で、引く量を少しずつ 0 に近づける（0〜30。省くと 0 ＝ 近づけない）。"
@@ -19467,7 +19828,16 @@ MCP_ACT_TOOLS = [
               "which": {"type": "string", "enum": ["old", "all"],
                         "description": "old ＝ 古い計算で作った所だけ（省いたときはこれ。人が前の直しに戻した所は入れない）／ all ＝ その作品の ならした所を全部"},
               "dry_run": {"type": "boolean", "description": "true なら、何もやり直さずに、やり直す所の一覧と時間の見当だけを返す"}}, (), True),
-    _mcp_act("stop_job", "動いている仕事（scan_flicker・make_fix・redo_fixes）を止める。redo_fixes は、もう入れかわった所はそのまま残る。",
+    _mcp_act("make_head_fix", "動画全体の「場面の頭の明るさ」（場面が切りかわった直後の 2〜4 フィールドだけ明るすぎ・暗すぎる所）を調べて、直したコマを作る"
+                              "（画面の「場面の頭の明るさを直す…」の「調べて作る」と同じ）。動画全体を読むので時間がかかる。すぐ仕事の番号を返す。"
+                              "作っただけでは、エンコードには影響しない（使うのは use_head_fix）。もう調べてある動画は、again=true のときだけ作り直す"
+                              "（一覧の ☑・☐ と「使う」は、始めからになる）。",
+             {"video": _MCP_VIDEO, "again": {"type": "boolean", "description": "もう調べてある動画を、調べ直すとき true"}}),
+    _mcp_act("use_head_fix", "場面の頭の明るさの直しを、エンコードで使う・使わないを切りかえる（画面の「エンコードで使う」と同じ）。作ったファイルは消さない。"
+                             "frames を付けると、その所だけ ☑・☐ を切りかえる。",
+             {"video": _MCP_VIDEO, "use": {"type": "boolean", "description": "true ＝ 使う・false ＝ 使わない。frames を付けたときは、その所の ☑（true）・☐（false）"},
+              "frames": {"type": "array", "items": {"type": "integer"}, "description": "省くと全体の「使う・使わない」。付けると、そのコマ番号（get_head_fix の # の数字）の所だけの ☑・☐"}}, ("use",)),
+    _mcp_act("stop_job", "動いている仕事（scan_flicker・make_fix・redo_fixes・make_head_fix）を止める。redo_fixes は、もう入れかわった所はそのまま残る。",
              {"job": {"type": "string", "description": "仕事の番号（例 J1）。省くと、動いている仕事"}}),
     _mcp_act("get_job", "scan_flicker・make_fix・redo_fixes の仕事の、進み具合と結果を読む。", {"job": {"type": "string", "description": "仕事の番号（例 J1）。省くと、いちばん新しい仕事"}}),
 ]
@@ -19617,6 +19987,85 @@ class McpActs:
         except Exception as ex:
             self.end_job(job, "error", str(ex) if isinstance(ex, RuntimeError) else type(ex).__name__)
 
+    # ----- 場面の頭の明るさ（v1.73.0）
+    def head_state(self, p):
+        app = self.app
+        return {"job": bool(app.head_job), "win": bool(app.head_win), "enc": bool(app.running)}
+
+    def do_make_head_fix(self, args, s):
+        v = self.video(s)
+        if isinstance(v, str):
+            return mcp_text(v, True)
+        p, i = v
+        app, base = self.app, os.path.basename(p)
+        st = app.mcp_main(lambda: dict(self.state(p), **self.head_state(p)))
+        use = self.in_use(st, ("enc",))
+        if use:
+            return mcp_text(use, True)
+        if st["job"] or st["win"]:
+            return mcp_text("使用中：画面で「場面の頭の明るさを直す」の窓が開いています。閉じてから頼んでください。", True)
+        if head_load(p) and not args.get("again"):
+            return mcp_text(f"{base} は、もう調べてあります。get_head_fix で読めます（調べ直すなら again=true。☑・☐ と「使う」は始めからになります）。")
+        job = self.new_job("head", p, f"場面の頭の明るさを調べて、直したコマを作る：{base}")
+        threading.Thread(target=self.head_work, args=(job, s["ffmpeg"], s["ffprobe"], p, i["nframes"]), daemon=True).start()
+        return mcp_text(f"仕事 {job['id']} を始めました：{job['label']}（{i['nframes']} コマ）。get_job で進み具合と結果を読めます。")
+
+    def head_work(self, job, ff, probe, p, nframes):
+        app = self.app
+        self.later(lambda: setattr(app, "head_job", True))
+        try:
+            st = flick_stream(probe or "ffprobe", p)
+            if isinstance(st, str):
+                raise RuntimeError(st)
+            d = head_make(ff, p, nframes, st[0], st[1], st[2], progress=lambda f, note: job.update(frac=float(f), note=str(note)), stop=lambda: job["stop"])
+            self.later(lambda: app.head_changed(p))
+            self.end_job(job, "done", f"直す所 {len(d['runs']):,} か所・直したコマ {d['total']:,}。まだ使っていません（エンコードには影響しません）。"
+                                      "get_head_fix で一覧を読めます。使うなら use_head_fix（use=true）。")
+            self.log(f"場面の頭を調べた  {os.path.basename(p)}  {len(d['runs'])} か所")
+        except InterruptedError:
+            self.end_job(job, "stopped", "途中で止めました。")
+        except Exception as ex:
+            self.end_job(job, "error", "できませんでした：" + (str(ex) if isinstance(ex, RuntimeError) else type(ex).__name__))
+        finally:
+            self.later(lambda: setattr(app, "head_job", False))
+
+    def do_use_head_fix(self, args, s):
+        if s["err"] or not s["path"]:
+            return mcp_text(s["err"] or "動画を選べませんでした。", True)
+        p, app = s["path"], self.app
+        base = os.path.basename(p)
+        if not isinstance(args.get("use"), bool):
+            return mcp_text("use は true（使う）か false（使わない）で付けてください。", True)
+        st = app.mcp_main(lambda: dict(self.state(p), **self.head_state(p)))
+        use = self.in_use(st, ("enc",))
+        if use:
+            return mcp_text(use, True)
+        if st["job"] or st["win"]:
+            return mcp_text("使用中：画面で「場面の頭の明るさを直す」の窓が開いています。閉じてから頼んでください。", True)
+        d = head_load(p)
+        if not d:
+            return mcp_text(f"{base} は、まだ調べていません。先に make_head_fix。", True)
+        frames = args.get("frames")
+        if frames:
+            want = {int(f) for f in frames if isinstance(f, (int, float))}
+            hit = [r for r in d["runs"] if r["frame"] in want]
+            if len(hit) != len(want):
+                return mcp_text("frames に、一覧に無いコマ番号があります（get_head_fix の # の数字を、そのまま付けてください）。何も変えていません。", True)
+            for r in hit:
+                r["on"] = args["use"]
+            what = f"{len(hit)} か所を {'☑' if args['use'] else '☐'} にしました"
+        else:
+            d["use"] = args["use"]
+            what = "エンコードで使うようにしました" if args["use"] else "使わないようにしました（作ったファイルは残っています）"
+        try:
+            head_save(p, d)
+        except OSError:
+            return mcp_text("記録できませんでした。何も変えていません。", True)
+        app.mcp_main(lambda: app.head_changed(p))
+        self.log(f"場面の頭  {base}  {what}")
+        on = sum(1 for r in d["runs"] if r.get("on", True))
+        return mcp_text(f"{base}：場面の頭の明るさの直しを、{what}。今：{'使う' if d.get('use') else '使わない'}・☑ {on:,} ／ {len(d['runs']):,} か所。")
+
     # ----- 試しにならす
     def do_make_fix(self, args, s):
         v = self.video(s)
@@ -19626,7 +20075,23 @@ class McpActs:
         app, base, fps = self.app, os.path.basename(p), i["fps"]
         mode = str(args.get("mode") or "")
         if mode not in [k for k, _ in FLICK_MODES]:
-            return mcp_text("mode（直し方）は、flat（地が 1色の場面）・picture（絵のある場面）・lift（動く場面の頭の浮き）のどれかです。", True)
+            return mcp_text("mode（直し方）は、flat（地が 1色の場面）・picture（絵のある場面）・lift（動く場面の頭の浮き）・manual（手で決める）のどれかです。", True)
+        if args.get("bands") and mode != "picture":
+            return mcp_text("bands（横の帯も消す）は、mode が picture のときだけ使えます。", True)
+        manual = None
+        given = [k for k in ("gain_start", "gain_end", "add_start", "add_end") if args.get(k) is not None]
+        if given and mode != "manual":
+            return mcp_text("gain_start・gain_end・add_start・add_end は、mode が manual のときだけ使えます。", True)
+        if mode == "manual":
+            kinds = {k.split("_")[0] for k in given}
+            if len(kinds) != 1 or f"{list(kinds)[0]}_start" not in given:
+                return mcp_text("mode=manual では、gain_start（倍率。黒が軸。1 ＝ 変えない）か add_start（足し引き。0 ＝ 変えない）の、どちらか片方を付けてください。"
+                                "範囲の中で値を変えるなら、gain_end・add_end も付けます（省くと、始めと同じ）。", True)
+            kd = list(kinds)[0]
+            try:
+                manual = flick_manual_check(kd, args.get(kd + "_start"), args.get(kd + "_end"))
+            except ValueError as ex:
+                return mcp_text(str(ex), True)
         rect = mcp_rect(args)
         if isinstance(rect, str):
             return mcp_text(rect, True)
@@ -19668,8 +20133,9 @@ class McpActs:
         tmp = f"{flick_path(p, a, b)}.{os.getpid()}-ai{self.nt}.part"
         name = dict(FLICK_MODES)[mode].split("（")[0]
         job = self.new_job("make", p, f"試しにならす：{base} #{a} 〜 #{b}（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}・{b - a + 1} コマ）・直し方 {name}"
-                           + (f"・測る場所 {','.join(str(x) for x in rect)}" if rect else "") + (f"・終わりの {fade} コマで 0 に近づける" if fade else ""))
-        t = {"id": tid, "path": p, "s": a, "e": b, "mode": mode, "rect": rect, "fade": fade, "tmp": tmp, "replaces": over, "fps": fps,
+                           + (f"・測る場所 {','.join(str(x) for x in rect)}" if rect else "") + (f"・終わりの {fade} コマで 0 に近づける" if fade else "")
+                           + (f"・{dict(FLICK_MAN_KINDS)[manual[0]]} {manual[1]:g} → {manual[2]:g}" if manual else "") + ("・横の帯も消す" if args.get("bands") else ""))
+        t = {"id": tid, "path": p, "s": a, "e": b, "mode": mode, "rect": rect, "fade": fade, "manual": manual, "bands": bool(args.get("bands")), "tmp": tmp, "replaces": over, "fps": fps,
              "again": (a, b) in st["flicks"] and flick_ready(p, a, b)}
         threading.Thread(target=self.make_work, args=(job, t, s["ffmpeg"], s["ffprobe"], i["nframes"]), daemon=True).start()
         return mcp_text(f"仕事 {job['id']} を始めました：{job['label']}。出来ると、試しの番号 {tid} で見られます。get_job で進み具合と結果を読めます。")
@@ -19680,7 +20146,7 @@ class McpActs:
             st = flick_stream(probe or "ffprobe", p)
             if isinstance(st, str):
                 raise RuntimeError(st)
-            res = flick_make(ff, p, a, b, nframes, st[0], st[1], st[2], t["tmp"], mode=t["mode"], want_shots=False, rect=t.get("rect"), fade=t.get("fade", 0),
+            res = flick_make(ff, p, a, b, nframes, st[0], st[1], st[2], t["tmp"], mode=t["mode"], want_shots=False, rect=t.get("rect"), fade=t.get("fade", 0), manual=t.get("manual"), bands=t.get("bands", False),
                              progress=lambda f, note: job.update(frac=float(f), note=str(note)), stop=lambda: job["stop"])
             text, _ = flick_result_text(res)
             self.trials[t["id"]] = t
