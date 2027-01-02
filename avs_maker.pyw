@@ -524,6 +524,77 @@ RECORD_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "avs_maker_動画ごとの設定とプリセット.json")
 RECORD_MAX_FILES = 2000          # 覚えておく動画の数の上限（古いものから忘れる）
 
+# 記録のファイルが壊れていたとき：別の名前で残し、控え（前に読めたときの写し）から戻して、知らせる
+LOAD_NOTES = []                  # 起動したあとに出す知らせ
+NO_SAVE = set()                  # 読めなかったのに、別の名前で残せなかったファイル（上書きしないよう、この起動の間は保存しない）
+
+
+def spare_path(path):
+    """控えの場所（….json → ….控え.json）"""
+    return os.path.splitext(path)[0] + ".控え.json"
+
+
+def load_kept(path, what, ok, empty):
+    """記録のファイルを読む。戻り値：中身か None（無い・戻せない）。ok(中身) ＝ 形が正しいか・empty(中身) ＝ 空の記録か（控えにしない）。
+    読めたら控えを作る。壊れていたら、消さずに「….こわれた_日時.json」にして、控えから戻す"""
+    def read(p):
+        with open(p, encoding="utf-8") as f:
+            d = json.load(f)
+        if not ok(d):
+            raise ValueError("形がちがう")
+        return d
+    name, spare, locked = os.path.basename(path), spare_path(path), False
+    for t in range(5):                            # ほかのソフトが一瞬つかんでいるだけのことがあるので、少し待つ
+        try:
+            d = read(path)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            locked = True
+            time.sleep(0.2)
+            continue
+        except (ValueError, RecursionError):
+            locked = False
+            break
+        try:
+            if not empty(d):
+                shutil.copyfile(path, spare + ".tmp")
+                os.replace(spare + ".tmp", spare)
+        except OSError:
+            pass
+        return d
+    kept = ""
+    if not locked:
+        root = f"{os.path.splitext(path)[0]}.こわれた_{time.strftime('%Y%m%d-%H%M%S')}"
+        kept, n = root + ".json", 2
+        while os.path.exists(kept):
+            kept, n = f"{root}_{n}.json", n + 1
+        try:
+            os.replace(path, kept)
+        except OSError:
+            kept = ""
+    try:
+        d = read(spare)
+        at = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(spare)))
+    except (OSError, ValueError, RecursionError):
+        d, at = None, ""
+    text = f"{what}のファイルが{'読めませんでした' if locked else '壊れていました'}。\n{name}\n\n"
+    text += f"控え（{at} の写し）から戻しました。そのあとの変更は、入っていません。" if d is not None else "控えが無いので、空の状態で始めます。"
+    if kept:
+        if d is not None:                         # 戻したものを、すぐ元の名前で置く（何も変えずに閉じても、次に残るように）
+            try:
+                shutil.copyfile(spare, path + ".tmp")
+                os.replace(path + ".tmp", path)
+            except OSError:
+                pass
+        text += f"\n\n壊れたファイルは、消さずに残しました：\n{os.path.basename(kept)}"
+    else:
+        NO_SAVE.add(path)
+        text += ("\n\n元のファイルを上書きしないように、次に開き直すまで、ここには保存しません。\n"
+                 "ほかのソフトがファイルを開いていないかを見て、テープ工房を開き直してください。")
+    LOAD_NOTES.append(text)
+    return d
+
 # 「値が違う項目」の表示用に、設定をまとまりごとに名前を付ける
 KEY_GROUPS = [
     ("読み込み方法", ["source"]),
@@ -13349,11 +13420,11 @@ def review_prio(v):
 
 
 def review_load():
-    """確認リストを読む（無い・こわれているときは、空の一覧）"""
+    """確認リストを読む（無いときは、空の一覧。壊れているときは load_kept が控えから戻す）"""
     d = {"format": 1, "next": 1, "hide_done": False, "videos": {}}
     try:
-        with open(REVIEW_FILE, encoding="utf-8") as f:
-            j = json.load(f)
+        j = load_kept(REVIEW_FILE, "確認リスト", lambda x: isinstance(x, dict) and x.get("format") == 1 and isinstance(x.get("videos"), dict),
+                      lambda x: not x["videos"])
         if isinstance(j, dict) and j.get("format") == 1 and isinstance(j.get("videos"), dict):
             d["next"], d["hide_done"] = max(1, int(j.get("next") or 1)), bool(j.get("hide_done"))
             for k, v in j["videos"].items():
@@ -13376,6 +13447,8 @@ def review_load():
 
 def review_save(d):
     """確認リストを書く（途中で止まっても、前のものが残るように、別の名前で書いてから入れかえる）"""
+    if REVIEW_FILE in NO_SAVE:
+        return
     tmp = REVIEW_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, ensure_ascii=False, indent=1)
@@ -14612,6 +14685,9 @@ class HeadWindow:
             return
         if not self.ff:
             self.note.config(text="「通常用ffmpeg」が見つかりません。「④ エンコード」で選んでください。", foreground=ui_color("bad"))
+            return
+        if self.app.running and head_fix(self.path):
+            messagebox.showinfo(APP_TITLE, "エンコード中です。この動画の「場面の頭」の直しを使っているので、終わってから調べ直してください。", parent=self.win)
             return
         if self.data and not messagebox.askyesno(
                 APP_TITLE, "もう調べてあります。調べ直して、作り直しますか？\n\n（一覧の ☑・☐ も、始めからになります）", parent=self.win):
@@ -15985,6 +16061,8 @@ class App:
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.watch_awake()
+        if LOAD_NOTES:
+            root.after(500, self.show_load_notes)
 
     # ---------- ツールチップ
     def add_tooltips(self):
@@ -17342,20 +17420,44 @@ class App:
 
     # ---------- 設定の記録（動画ごとの設定とプリセットを1つのjsonに）
     def load_record(self):
-        try:
-            with open(RECORD_FILE, encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, dict):
-                raise ValueError
-        except (OSError, ValueError):
-            data = {}
+        data = load_kept(RECORD_FILE, "動画ごとの設定とプリセット",
+                         lambda d: isinstance(d, dict) and all(isinstance(d.get(k, {}), dict) for k in ("files", "presets")),
+                         lambda d: not d.get("files") and not d.get("presets")) or {}
         data.setdefault("files", {})
         data.setdefault("presets", {})
         return data
 
+    def record_entry(self, path):
+        """記録の中の、この動画の 1件（無ければ None）。
+        同じ場所の動画のもの → 無ければ、同じ名前の動画のもの（フォルダを移したとき。同じ大きさのものを先に・新しい順）"""
+        me, base = os.path.normcase(os.path.abspath(path)), os.path.basename(path).lower()
+        rows = [(k, e) for k, e in self.record.get("files", {}).items()
+                if isinstance(e, dict) and (k == base or str(e.get("name") or "").lower() == base)]
+        if not rows:
+            return None
+        sig = self._file_sig(path)
+
+        def rank(x):
+            e = x[1]
+            own = bool(e.get("path")) and os.path.normcase(os.path.abspath(str(e["path"]))) == me
+            at = e.get("updated")
+            return own, bool(sig and e.get("size") == sig[0]), at if isinstance(at, (int, float)) else 0
+        return max(rows, key=rank)[1]
+
+    def record_key(self, path):
+        """記録に書くときの名前：今までどおりファイル名。その名前を、別のフォルダの動画がもう使っているときだけ、フォルダも含めた場所"""
+        files, base = self.record.get("files", {}), os.path.basename(path).lower()
+        full = os.path.normcase(os.path.abspath(path))
+        ent = files.get(base)
+        if full in files:
+            return full
+        if isinstance(ent, dict) and ent.get("path") and os.path.normcase(os.path.abspath(str(ent["path"]))) != full:
+            return full
+        return base
+
     def recall_flicks(self, path):
         """記録から、明るさの揺れをならす区間を戻す（ファイルの大きさが同じ＝同じ中身のときだけ。古い記録には無い）"""
-        ent = self.record.get("files", {}).get(os.path.basename(path).lower()) or {}
+        ent = self.record_entry(path) or {}
         sig = self._file_sig(path)
         if not (sig and ent.get("size") == sig[0]):
             return []
@@ -17721,7 +17823,7 @@ class App:
                   "・今の ならした動画は「….前」に残ります。「まとめてやり直す…」の窓で、見比べて戻せます。\n"
                   "・元の録画は変えません。"):
             return
-        self.flick_fin_job = {"stop": False}
+        self.flick_fin_job = {"stop": False, "path": path}
         self.b_flick_fin.config(state="disabled")
         job = self.flick_fin_job
 
@@ -17851,6 +17953,30 @@ class App:
                 self.flick_recover(self.files)        # 入れかえの途中で止まった所があれば、先に知らせる（v1.75.0）
             self.flick_redo_win = FlickRedoWindow(self)
 
+    def fix_changing(self, paths):
+        """エンコードで使う直しの動画を、いま作り直している最中なら、その文（無ければ空）。まだ使っていない直しを初めて作る間は、止めない"""
+        head = {j["path"] for j in self.mcp_acts.jobs.values() if j["state"] == "running" and j["kind"] == "head"}
+        if self.head_win and self.head_win.job:
+            head.add(self.head_win.path)
+        for p in paths:
+            if p in head and head_fix(p):
+                return f"「場面の頭の明るさを直す」を、調べ直している途中です（{os.path.basename(p)}）。"
+            if self.flick_fin_job and self.flick_fin_job.get("path") == p:
+                return f"「残った点滅を消す仕上げ」を掛けている途中です（{os.path.basename(p)}）。"
+        return ""
+
+    def busy_names(self):
+        """いま動いている、時間のかかる仕事の名前（更新の前に知らせるため）"""
+        rec, asst = self.recorder, self.assistant
+        rows = [(self.running, "エンコード"), (rec is not None and rec.job, "録画"),
+                (self._covering, "サムネを付ける"), (asst is not None and asst.scan_job, "動画全体を調べる"),
+                (self.flick_scan_job, "動画全体から、明るさの揺れを探す"),
+                (self.head_win and self.head_win.job, "場面の頭の明るさを直す"),
+                (self.flick_redo_win and self.flick_redo_win.job, "ならした所を、まとめてやり直す"),
+                (self.flick_fin_job, "残った点滅を消す仕上げ"),
+                (self.flick_clean_win and self.flick_clean_win.job, "片づけ（直し方の見分け）")]
+        return [n for on, n in rows if on] + [f"AI連携：{j['label']}" for j in self.mcp_acts.jobs.values() if j["state"] == "running"]
+
     def flick_redoing(self):
         return bool(self.flick_redo_win and self.flick_redo_win.job) or self.mcp_acts.redoing()
 
@@ -17877,12 +18003,12 @@ class App:
 
     def recall_cover(self, path):
         """記録から、サムネの画像を戻す（画像がまだあるときだけ。古い記録には無い）"""
-        c = (self.record.get("files", {}).get(os.path.basename(path).lower()) or {}).get("cover")
+        c = (self.record_entry(path) or {}).get("cover")
         return c if isinstance(c, str) and os.path.isfile(c) else ""
 
     def recall_whites(self, path):
         """記録から、白・グレーの見本を戻す（ファイルの大きさが同じ＝同じ中身のときだけ。古い記録には無い）"""
-        ent = self.record.get("files", {}).get(os.path.basename(path).lower()) or {}
+        ent = self.record_entry(path) or {}
         sig = self._file_sig(path)
         if not (sig and ent.get("size") == sig[0]):
             return []
@@ -17893,7 +18019,7 @@ class App:
 
     def recall_other(self, path):
         """記録にあるのは、同じ名前の別の中身（大きさが違う = 録り直した）の動画か"""
-        ent = self.record.get("files", {}).get(os.path.basename(path).lower())
+        ent = self.record_entry(path)
         sig = self._file_sig(path)
         return bool(ent and sig and ent.get("size") != sig[0])
 
@@ -17901,8 +18027,7 @@ class App:
         """記録から、この動画の設定とカット区間を探す。(設定 or None, 区間 or None)
         同じ場所の同じファイル → 同じ名前のファイル の順に探す。
         カット区間は、ファイルの大きさが同じとき（同じ中身のとき）だけ戻す"""
-        files = self.record.get("files", {})
-        ent = files.get(os.path.basename(path).lower())
+        ent = self.record_entry(path)
         if not ent:
             return None, None, [], {}, []
         settings = ent.get("settings")
@@ -17930,12 +18055,13 @@ class App:
         return (settings if isinstance(settings, dict) else None), cuts, marks, mflags, skins
 
     def remember_files(self):
-        """一覧にある動画の設定を、記録に書き込む（ファイル名ごとに1件）"""
+        """一覧にある動画の設定を、記録に書き込む（ファイル名ごとに1件。別のフォルダに同じ名前の動画があれば、別々に）"""
         files = self.record.setdefault("files", {})
         now = time.time()
         for p in self.files:
             sig = self._file_sig(p)
-            files[os.path.basename(p).lower()] = {
+            key = self.record_key(p)
+            files[key] = {
                 "name": os.path.basename(p),
                 "path": p,
                 "size": sig[0] if sig else None,
@@ -17949,12 +18075,19 @@ class App:
                 "cover": self.covers.get(p, ""),
             }
             if self.flicks.get(p):          # あるときだけ足す（無い動画の記録は、今までと同じ形）
-                files[os.path.basename(p).lower()]["flicks"] = [list(x) for x in self.flicks[p]]
+                files[key]["flicks"] = [list(x) for x in self.flicks[p]]
         if len(files) > RECORD_MAX_FILES:      # 古いものから忘れる
             for k in sorted(files, key=lambda k: files[k].get("updated", 0))[:len(files) - RECORD_MAX_FILES]:
                 del files[k]
 
+    def show_load_notes(self):
+        """起動のとき、壊れていた記録があれば知らせる"""
+        while LOAD_NOTES:
+            messagebox.showwarning(APP_TITLE, LOAD_NOTES.pop(0))
+
     def save_record(self):
+        if RECORD_FILE in NO_SAVE:
+            return
         tmp = RECORD_FILE + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
@@ -19230,7 +19363,9 @@ class App:
         if self.flick_redoing():
             if not messagebox.askyesno(APP_TITLE, "「ならした所を、まとめてやり直す」の途中です。中止して終了しますか？"):
                 return
-            self.flick_redo_win.halt()
+            if self.flick_redo_win:
+                self.flick_redo_win.halt()
+            self.mcp_acts.stop_jobs()            # AI連携からのやり直しのときは、窓が無い
         if self.running:
             self.cancel_encode()
             p, tmp = self.proc, getattr(self, "cur_tmp", None)
@@ -20016,7 +20151,8 @@ class App:
                 APP_TITLE,
                 f"新しい版があります。\n\nv{APP_VERSION} → v{latest}\n\n{text}\n\n"
                 "更新しますか？\n（設定とプリセットはそのまま残ります。"
-                "今の版は avs_maker_old.pyw として残すので、戻すこともできます）"):
+                "今の版は avs_maker_old.pyw として残すので、戻すこともできます）"
+                + self.busy_text("更新のあと再起動すると")):
             self.status.config(text="")
             self.new_version = latest
             self.upd_note.config(text=f"新しい版があります（v{latest}）→")
@@ -20030,6 +20166,11 @@ class App:
                                                             info.get("sha256")),
                                lambda data: self._update_install(data, latest), self._update_failed)
 
+    def busy_text(self, when):
+        """更新の確認の文に足す：途中の仕事があれば、その名前"""
+        names = self.busy_names()
+        return f"\n\n※ 途中の仕事があります。{when}、中止になります：\n" + "\n".join("・" + n for n in names[:6]) if names else ""
+
     def _update_install(self, data, latest):
         try:
             backup = install_new_version(data)
@@ -20042,7 +20183,8 @@ class App:
         self.status.config(text=f"v{latest} に更新しました")
         if messagebox.askyesno(APP_TITLE, f"v{latest} に更新しました。\n"
                                           f"（前の版は {os.path.basename(backup)} に残してあります）\n\n"
-                                          "今すぐ再起動しますか？"):
+                                          "今すぐ再起動しますか？" + self.busy_text("再起動すると"),
+                               default="no" if self.busy_names() else "yes"):
             try:
                 subprocess.Popen([sys.executable, os.path.abspath(__file__)],
                                  cwd=os.path.dirname(os.path.abspath(__file__)))
@@ -20085,6 +20227,10 @@ class App:
             return
         if encode and self.flick_redoing():      # ならした動画が、途中で入れかわるので
             messagebox.showinfo(APP_TITLE, "「ならした所を、まとめてやり直す」の途中です。終わってから、エンコードを始めてください。")
+            return
+        why = self.fix_changing(self.files) if encode else ""
+        if why:
+            messagebox.showinfo(APP_TITLE, why + "\n\n直した動画が、エンコードの途中で入れかわるので、終わってから、エンコードを始めてください。")
             return
         if encode and self.recorder is not None and self.recorder.job and not messagebox.askyesno(
                 APP_TITLE, "録画中です。\n\nエンコードを同時に動かすと、録画の書き込みが遅れるおそれがあります。\n"
