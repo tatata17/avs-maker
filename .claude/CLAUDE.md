@@ -1468,3 +1468,12 @@ ffmpeg -hide_banner -y -nostdin -loglevel error -progress pipe:1 -nostats -i x.a
 
 - Linux: `t225/t.py`(試作との照合・帯の強さ)・`t4.py`・`t7.py`(4 の例)・`reg.py`・`reg2.py`(17 場面)・`t6.py`(入/切・ほかの直し方)・`t224/g.py`(手で決める・橋渡し・場面の頭)・`t217/a.py`・`t210/c.py`(付け漏れ 0)・`t161/g8.py`(864 の画面)・avs の照合 5,120 通り。**実機では未確認(全部)。**
 - 試作のファイルと切り出しは、リポジトリに入れていない(作品名が付く)。
+
+## AI連携：Claude のほかの AI にもつなげるように(v1.74.0。2027-01-02 14:08 のたつさんの「公開して」。`MCP_CLIENTS`・`_toml_str`・`mcp_config_text(kind)`・`McpWindow.c_to`・`client`・`show_client`)
+
+- たつさんの話: 「今AI連携はClaudeだけ…他のAIでも連携できるようにはしておきたい／Claudeがおじゃんになったらできなくなってしまう今の環境は怖い」「試したい相手は決まってない／仕組みとしてあっておけば安心」。
+- 橋渡し(`--mcp`)は、もともと相手が Claude かを見ていない(MCP の決まりどおりの STDIO のサーバー)。**橋渡し・窓口・道具は変えていない。** Claude 専用だったのは、窓の「この内容をコピー」の形と、つなぎ方の説明だけ。
+- 「AI連携…」の窓に「つなぐ相手」(`c_to`。保存しない・はじめは Claude)。選ぶと、つなぎ方の文と、枠・コピーの内容が変わる: json = `mcpServers` の形(Claude と、LM Studio・Cursor・Gemini CLI など。**Claude のときは v1.73.0 と 1文字も同じ**)・toml = `[mcp_servers.tape-kobo]` に command と args(ChatGPT のデスクトップ版・Codex。文字列は "…" の形で、\ は \\)・cmd = 起動するコマンドだけ(1行に 1つ ＋ 全部を 1行にしたもの。**頼まれていないが足した**)。
+- 調べたこと(2027-01-02。OpenAI の説明): ChatGPT のデスクトップ版・Codex CLI・IDE 拡張は、同じ config.toml(~/.codex/config.toml)の MCP の構成を使い、STDIO のサーバーに対応。Windows では別の場所という情報が 1つあったので、窓・ページは「ふつうは」と書いた。LM Studio は mcp.json(紹介記事から)。Gemini CLI・Cursor が STDIO に対応しているかは、確かめていない。
+- ほかのアプリの設定ファイルを、テープ工房が探して書きこむことはしない(コピーして、人が貼る)。
+- テスト(Linux・`t226/t.py`・`g.py`): TOML として読めて元の場所に戻る(日本語・空白・「'」)、窓の切りかえとコピー、窓の高さ 729(864 の画面)、説明の付け漏れ 0、`t210/g.py`・`t210/c.py`、avs 5,120 通り同じ。**Claude 以外とは 1度もつないでいない**(相手が絵を受け取れるか・道具の説明を正しく読めるかも未確認)。使い方ページの AI連携に「Claude のほかの AI につなぐ」を足した。

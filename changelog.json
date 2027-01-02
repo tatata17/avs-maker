@@ -2,6 +2,13 @@
   "note": "更新履歴。新しい版を出すたびに、いちばん上に追加する（version.json と同じ版番号・内容）",
   "releases": [
     {
+      "version": "1.74.0",
+      "date": "2027-01-02",
+      "notes": [
+        "AI連携：「AI連携…」の窓に「つなぐ相手」を足しました。Claude のほかに、ChatGPT（デスクトップ版）・Codex、LM Studio・Cursor・Gemini CLI など、MCP に対応したアプリ向けの設定の形でコピーできます（Claude のときの内容は今までと同じです。実際につないで確かめてあるのは Claude だけです）"
+      ]
+    },
+    {
       "version": "1.73.0",
       "date": "2027-01-02",
       "notes": [

@@ -55,7 +55,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.73.0"
+APP_VERSION = "1.74.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -19628,10 +19628,44 @@ def mcp_text(text, error=False):
     return {"content": [{"type": "text", "text": str(text)}], "isError": bool(error)}
 
 
-def mcp_config_text():
-    """AI のアプリ（Claude のデスクトップ版など）の設定に足す文"""
-    cmd = {"command": direct_python(), "args": ["-X", "utf8", os.path.abspath(__file__), "--mcp"]}
-    return json.dumps({"mcpServers": {"tape-kobo": cmd}}, ensure_ascii=False, indent=2)
+# つなぐ相手ごとの、設定の形と、つなぎ方の文（AI連携は MCP という共通の決まりなので、Claude のほかにもつなげる）
+MCP_CLIENTS = (
+    ("json", "Claude（デスクトップ版）",
+     "設定ファイル claude_desktop_config.json に、下の内容を入れて保存し、"
+     "Claudeをいったん完全に終了して（通知領域のアイコンを右クリック→終了）、開き直します。\n"
+     "ファイルの場所は、使い方ページの「AI連携」に書いてあります。\n"
+     "（もうmcpServersがある場合は、その中に\"tape-kobo\"の所だけを足します）"),
+    ("toml", "ChatGPT（デスクトップ版）・Codex",
+     "設定ファイル config.toml（ふつうは、ユーザーのフォルダの中の「.codex」フォルダ）の終わりに、下の内容を足して保存し、"
+     "アプリを開き直します。\n"
+     "アプリの設定に「MCP サーバー」の画面があれば、そこで「STDIO」を選び、下の command と args を入れても同じです。\n"
+     "（このつなぎ方は、まだ実際に試していません）"),
+    ("json", "LM Studio・Cursor・Gemini CLI など（mcpServers の形）",
+     "そのアプリの MCP の設定ファイル（mcp.json・settings.json など。場所はアプリの説明を見てください）に、"
+     "下の内容を入れて保存し、アプリを開き直します。\n"
+     "（もうmcpServersがある場合は、その中に\"tape-kobo\"の所だけを足します。このつなぎ方は、まだ実際に試していません）"),
+    ("cmd", "そのほか（コマンドだけ）",
+     "MCP に対応したアプリなら、「コマンドで起動するサーバー（STDIO）」として、下のコマンドを登録すればつながる見込みです。\n"
+     "1行目がプログラム、2行目からが引数（1行に 1つ）、最後の行は全部を 1行にしたものです。\n"
+     "（このつなぎ方は、まだ実際に試していません）"),
+)
+
+
+def _toml_str(v):
+    """TOML の文字列（"…" の形。Windows の場所の \\ は \\\\ と書く決まり）"""
+    return json.dumps(v, ensure_ascii=False)
+
+
+def mcp_config_text(kind="json"):
+    """AI のアプリの設定に足す文。kind = json（Claude など。mcpServers の形）・toml（ChatGPT・Codex）・cmd（コマンドだけ）"""
+    prog, args = direct_python(), ["-X", "utf8", os.path.abspath(__file__), "--mcp"]
+    if kind == "toml":
+        return ("[mcp_servers.tape-kobo]\n"
+                f"command = {_toml_str(prog)}\n"
+                f"args = [{', '.join(_toml_str(a) for a in args)}]\n")
+    if kind == "cmd":
+        return "\n".join([prog] + args + ["", subprocess.list2cmdline([prog] + args)]) + "\n"
+    return json.dumps({"mcpServers": {"tape-kobo": {"command": prog, "args": args}}}, ensure_ascii=False, indent=2)
 
 
 def mcp_forward(name, args):
@@ -20452,7 +20486,7 @@ class McpWindow:
         f = ttk.Frame(w, padding=14)
         f.pack(fill="both", expand=True)
         ttk.Label(f, wraplength=560, justify="left", text=(
-            "ClaudeなどのAIのアプリから、このソフトの状態を読めるようにします（ベータ版）。\n"
+            "ClaudeなどのAIのアプリ（MCP に対応したもの）から、このソフトの状態を読めるようにします（ベータ版）。\n"
             "AIに「今の設定を見て」「この位置の絵と明るさを見て」と頼めるようになります。")).pack(anchor="w")
         self.v_on = tk.BooleanVar(value=app.mcp is not None)
         ttk.Checkbutton(f, text="AIから、このソフトの状態を読めるようにする", variable=self.v_on,
@@ -20471,15 +20505,19 @@ class McpWindow:
             "・AIに渡した内容（動画の名前・絵・設定）は、そのAIのサービスに送られます。\n"
             "・使えるのは、このソフトを起動していて、上がオンの間だけです。ほかのパソコンからは、つながりません。"
             )).pack(anchor="w", pady=(8, 8))
-        ttk.Label(f, wraplength=560, justify="left", text=(
-            "つなぎ方（Claudeのデスクトップ版）：設定ファイル claude_desktop_config.json に、下の内容を入れて保存し、"
-            "Claudeをいったん完全に終了して（通知領域のアイコンを右クリック→終了）、開き直します。\n"
-            "ファイルの場所は、使い方ページの「AI連携」に書いてあります。\n"
-            "（もうmcpServersがある場合は、その中に\"tape-kobo\"の所だけを足します）")).pack(anchor="w")
+        rowc = ttk.Frame(f)
+        rowc.pack(fill="x")
+        ttk.Label(rowc, text="つなぐ相手：").pack(side="left")
+        self.v_to = tk.StringVar(value=MCP_CLIENTS[0][1])
+        self.c_to = ttk.Combobox(rowc, textvariable=self.v_to, state="readonly", width=48,
+                                 values=[c[1] for c in MCP_CLIENTS])
+        self.c_to.pack(side="left")
+        self.c_to.bind("<<ComboboxSelected>>", lambda e: self.show_client())
+        self.how = ttk.Label(f, wraplength=560, justify="left", text="")
+        self.how.pack(anchor="w", pady=(4, 0))
         self.text = tk.Text(f, height=9, width=78, wrap="none")
-        self.text.insert("1.0", mcp_config_text())
-        self.text.config(state="disabled")
         self.text.pack(anchor="w", pady=(6, 6))
+        self.show_client()
         row = ttk.Frame(f)
         row.pack(fill="x")
         ttk.Button(row, text="この内容をコピー", command=self.copy).pack(side="left")
@@ -20495,7 +20533,12 @@ class McpWindow:
                 "AI が変えたことは、ソフトと同じフォルダの「avs_maker_AIの操作の記録.txt」に、日時つきで残ります。\n"
                 "外すと、動いている AI の仕事は止まります。はじめは外れています。",
             "この内容をコピー": "下の枠の内容を、クリップボードに入れます。AI のアプリの設定ファイルに貼ります。",
-            "閉じる": "この窓を閉じます（オン・オフは、そのままです）。"})
+            "閉じる": "この窓を閉じます（オン・オフは、そのままです）。"},
+            self, {"c_to": "つなぐ AI のアプリを選ぶと、そのアプリの設定の形で、下の内容を出します。\n"
+                           "AI連携は「MCP」という共通の決まりで作ってあるので、MCP に対応したアプリなら、Claude のほかにもつなげます。\n"
+                           "実際につないで確かめてあるのは、Claude のデスクトップ版だけです。\n"
+                           "選んでも、このソフトの設定は何も変わりません（出す内容が変わるだけです）。",
+                   "text": "AI のアプリの設定に足す内容です。「この内容をコピー」で、クリップボードに入ります。"})
         self.tick()
 
     def toggle(self):
@@ -20534,9 +20577,24 @@ class McpWindow:
         except tk.TclError:
             pass
 
+    def client(self):
+        """今選んでいる「つなぐ相手」"""
+        for c in MCP_CLIENTS:
+            if c[1] == self.v_to.get():
+                return c
+        return MCP_CLIENTS[0]
+
+    def show_client(self):
+        c = self.client()
+        self.how.config(text="つなぎ方：" + c[2])
+        self.text.config(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", mcp_config_text(c[0]))
+        self.text.config(state="disabled")
+
     def copy(self):
         self.win.clipboard_clear()
-        self.win.clipboard_append(mcp_config_text())
+        self.win.clipboard_append(mcp_config_text(self.client()[0]))
 
     def close(self):
         self.app.mcp_win = None

@@ -501,6 +501,15 @@ footer{border-top:1px solid var(--line);margin-top:60px;padding:22px 0;color:var
   <li><code>%APPDATA%\Claude</code> がある場合は、その中。</li>
   <li>無い場合は、<code>%LOCALAPPDATA%\Packages</code> の中の、名前が Claude で始まるフォルダ →「LocalCache」→「Roaming」→「Claude」の中。</li>
 </ul>
+<p><b class="lb">Claude のほかの AI につなぐ(v1.74.0 から)</b>AI連携は「MCP」という共通の決まりで作ってあるので、MCP に対応したアプリなら、Claude のほかにもつなげる見込みです。「AI連携…」の窓の「つなぐ相手」を選ぶと、そのアプリの設定の形で内容が出ます。</p>
+<div class="table-wrap"><table>
+<tr><th>つなぐ相手</th><th>出る内容と、入れる所</th></tr>
+<tr><td>Claude(デスクトップ版)</td><td>今までと同じです(<code>claude_desktop_config.json</code>)。</td></tr>
+<tr><td>ChatGPT(デスクトップ版)・Codex</td><td><code>config.toml</code>(ふつうは、ユーザーのフォルダの中の「.codex」フォルダ)に足す形です。</td></tr>
+<tr><td>LM Studio・Cursor・Gemini CLI など</td><td>Claude と同じ <code>mcpServers</code> の形です。入れるファイルの名前と場所は、そのアプリの説明を見てください。</td></tr>
+<tr><td>そのほか</td><td>起動するコマンドだけを出します。「コマンドで起動するサーバー(STDIO)」として登録します。</td></tr>
+</table></div>
+<div class="note"><b class="lb">補足</b>実際につないで確かめてあるのは、Claude のデスクトップ版だけです。ほかのアプリでは、絵(確認シートなど)を受け取れないものや、道具の使い方をまちがえやすいものがあるかもしれません。「つなぐ相手」を選んでも、このツールの設定は変わりません(出る内容が変わるだけです)。</div>
 <div class="warn"><b class="lb">注意</b>「AIに操作も許す」が切の間は、AI ができるのは読むことだけです。AI に渡した内容(動画の名前・絵・設定)は、その AI のサービスに送られます。使えるのは、このツールを起動していて、「AI連携」がオンの間だけです。ほかのパソコンからは、つながりません。AI は、薄い線や小さな明るさの差を見落とすことがあります。決めるのは自分で行ってください。</div>
 </section>
 
