@@ -55,7 +55,7 @@ except Exception:
 HAS_PREVIEW = HAS_IMG and HAS_TKIMG
 
 APP_TITLE = "テープ工房"          # 表示の名前（v1.25.0 までは「AVS かんたん作成ツール」。ファイル名・設定ファイル・リポジトリの名前は変えていない）
-APP_VERSION = "1.74.0"
+APP_VERSION = "1.75.0"
 
 # 更新の確認先（GitHub）。version.json に最新の版番号と変更内容、avs_maker.pyw に本体を置く
 UPDATE_REPO = "tatata17/avs-maker"
@@ -1571,6 +1571,51 @@ def flick_old(path, s, e):
     return flick_path(path, s, e) + ".前"
 
 
+def flick_orphans(path, marks):
+    """入れかえの途中で止まった所（v1.75.0）：印はあるのに ならした動画が無く、前の直し（….前）だけが残っている範囲 [(開始, 終了)]"""
+    return [(int(a), int(b)) for a, b in sorted(tuple(x) for x in marks)
+            if not os.path.exists(flick_path(path, a, b)) and os.path.exists(flick_old(path, a, b))]
+
+
+def flick_swap_in(tmp, final, old):
+    """出来た動画 tmp を final に入れかえ、前のものを old（….前）に残す（v1.75.0）。戻り値：安全な形（ハードリンク）で入れかえたか。
+    ハードリンクが使えるドライブ：old を final の別名にしてから、1回の入れかえ ＝ どの瞬間に落ちても、final には前か新しいものがある。
+    使えないドライブ：前のものを old へ移してから入れる（間で落ちると final が無くなる。flick_orphans で見つけて、old から戻せる）"""
+    lk, linked = old + ".lnk", False
+    try:
+        if os.path.exists(lk):
+            os.remove(lk)
+        os.link(final, lk)
+        os.replace(lk, old)
+        linked = True
+        if os.path.exists(lk):                    # old がもう final の別名だったとき（前に途中で止まった）：入れかえは何もしないので、別名が残る
+            os.remove(lk)
+    except (OSError, NotImplementedError, AttributeError):
+        try:
+            if os.path.exists(lk):
+                os.remove(lk)
+        except OSError:
+            pass
+    for t in range(6):                                                # ほかで読んでいる最中のことがあるので、少し待つ
+        try:
+            if linked:
+                os.replace(tmp, final)
+            else:
+                os.replace(final, old)
+            break
+        except OSError:
+            if t == 5:
+                raise
+            time.sleep(1.0)
+    if not linked:
+        try:
+            os.replace(tmp, final)
+        except OSError:
+            os.replace(old, final)
+            raise
+    return linked
+
+
 def file_mtime(path):
     """ファイルの更新日時（秒。読めなければ None）"""
     try:
@@ -1588,6 +1633,7 @@ def flick_wob(x):
 
 FLICK_DIR = "明るさ直し"                   # 直しの動画を入れるフォルダ（録画の横。その中に、作品ごとのフォルダ。v1.72.0）
 FLICK_FILE = re.compile(r"\.明るさ直し_(\d+)-(\d+)\.avi(\.前(?:\.\d+)?)?")
+FLICK_WHICH_FPS = 150                # 直し方の見分けの速さの見当（コマ/秒。片づける前の、時間の見当に使う）
 FLICK_NOTE = "直しの記録.json"            # 片づけた直しの、範囲と直し方の記録（作り直せるように。作品ごとのフォルダの中）
 FLICK_OLD_KEEPS = [("none", "残さない"), ("one", "1つ前だけ"), ("all", "全部")]
 
@@ -1632,6 +1678,10 @@ def flick_files(path, marks):
                 size = 0
             out.append({"file": f, "s": a, "e": b, "size": size, "beside": beside,
                         "kind": "old" if m.group(3) else "use" if (a, b) in marks else "off"})
+    lost = set(flick_orphans(path, marks))
+    for r in out:                             # 入れかえの途中で止まった所の「….前」：戻すのに要るので、片づけない（v1.75.0）
+        if r["kind"] == "old" and (r["s"], r["e"]) in lost and r["file"] == flick_old(path, r["s"], r["e"]):
+            r["orphan"] = True
     inside = {(r["s"], r["e"]) for r in out if not r["beside"] and r["kind"] == "use"}
     for r in out:                             # 同じ範囲のものが「明るさ直し」フォルダにもあるとき：使うのはフォルダの中のほう。横のものは、使っていない
         if r["beside"] and r["kind"] == "use" and (r["s"], r["e"]) in inside:
@@ -1703,12 +1753,16 @@ def flick_note_read(path):
         return {}
 
 
-def flick_note_add(path, ranges):
-    """片づける前に、範囲と直し方を記録に足す（ranges ＝ [(開始, 終了, ならした動画)]）"""
+def flick_note_add(path, ranges, guess=None):
+    """片づける前に、範囲と直し方を記録に足す（ranges ＝ [(開始, 終了, ならした動画)]）。
+    印の無い古い直しは、guess ＝ {(開始, 終了): 見分けた直し方か None} から（v1.75.0）。見分けられなかった所も、範囲だけ残す（mode が null ＝ 直し方不明）"""
     d = flick_note_read(path)
     for a, b, f in ranges:
         i = flick_info(f)
-        if i["mode"]:
+        if not i["mode"]:
+            d[f"{int(a)}-{int(b)}"] = {"mode": (guess or {}).get((int(a), int(b))), "ver": None, "at": i["at"], "rect": None, "fade": 0,
+                                       "manual": None, "bands": False, "guessed": True}
+        else:
             d[f"{int(a)}-{int(b)}"] = {"mode": i["mode"], "ver": i["ver"], "at": i["at"], "rect": flick_rect(f), "fade": flick_fade(f), "manual": flick_manual(f), "bands": flick_bands(f)}
     os.makedirs(flick_home(path), exist_ok=True)
     tmp = os.path.join(flick_home(path), FLICK_NOTE + ".tmp")
@@ -1727,9 +1781,10 @@ def flick_files_text(rows_by_video):
             f"{word[k]} {sum(1 for r in rows if r['kind'] == k)} 本（{mb(sum(r['size'] for r in rows if r['kind'] == k))}）" for k in ("use", "old", "off")))
         for r in rows:
             out.append(f"  {word[r['kind']]}　#{r['s']} 〜 #{r['e']}　{mb(r['size'])}　{os.path.basename(r['file'])}"
-                       + ("　（録画の横。まだ「明るさ直し」フォルダへ移していない）" if r["beside"] else ""))
+                       + ("　（録画の横。まだ「明るさ直し」フォルダへ移していない）" if r["beside"] else "")
+                       + ("　※ ならした動画が無く、この「….前」だけが残っています（入れかえの途中で止まったようです。人が画面で戻せます）" if r.get("orphan") else ""))
         if note:
-            out.append("  片づけたあとの記録（範囲と直し方）：" + "、".join(f"#{k.replace('-', ' 〜 #')}（{FLICK_MODE_NAMES.get(v.get('mode'), '?')}）" for k, v in sorted(note.items(), key=lambda x: int(x[0].split('-')[0]))))
+            out.append("  片づけたあとの記録（範囲と直し方）：" + "、".join(f"#{k.replace('-', ' 〜 #')}（{FLICK_MODE_NAMES.get(v.get('mode'), '直し方不明')}）" for k, v in sorted(note.items(), key=lambda x: int(x[0].split('-')[0]))))
     return "\n".join(out)
 
 
@@ -13295,6 +13350,7 @@ class FlickCleanWindow:
 
     def __init__(self, app):
         self.app, self.rows = app, {}
+        self.job, self.stop, self.q = False, False, queue.Queue()        # 片づける前の、直し方の見分け（v1.75.0）
         w = self.win = tk.Toplevel(app.root)
         w.title("直しの動画を片づける")
         w.transient(app.root)
@@ -13332,6 +13388,7 @@ class FlickCleanWindow:
         self.fill()
 
     def fill(self):
+        was = [self.rows[i]["file"] for i in self.tree.selection() if i in self.rows]      # 選んでいた行は、ならべ直しても選んだまま（v1.75.0）
         self.tree.delete(*self.tree.get_children())
         self.rows = {}
         for path in self.app.files:
@@ -13340,6 +13397,9 @@ class FlickCleanWindow:
                 self.rows[i] = dict(r, path=path, on=False)
                 self.tree.insert("", "end", iid=i)
                 self.show_row(i)
+        keep = [i for i, r in self.rows.items() if r["file"] in was]
+        if keep:
+            self.tree.selection_set(keep[0])
         rs = list(self.rows.values())
         mb = lambda k: f"{sum(1 for r in rs if r['kind'] == k)} 本・{sum(r['size'] for r in rs if r['kind'] == k) / 1e6:,.0f}MB"
         self.note.config(text=f"使用中：{mb('use')}　／　前の直し（.前）：{mb('old')}　／　一覧から外した直し：{mb('off')}"
@@ -13350,25 +13410,34 @@ class FlickCleanWindow:
 
     def show_row(self, i):
         r = self.rows[i]
-        self.tree.item(i, values=("" if r["kind"] == "use" else "☑" if r["on"] else "☐", os.path.basename(r["path"]), self.KIND[r["kind"]],
+        self.tree.item(i, values=("" if r["kind"] == "use" or r.get("orphan") else "☑" if r["on"] else "☐", os.path.basename(r["path"]),
+                                  "前の直し（戻すのに要ります）" if r.get("orphan") else self.KIND[r["kind"]],
                                   f"#{r['s']} 〜 #{r['e']}", f"{r['size'] / 1e6:,.0f}MB", ("録画の横（同じものがフォルダにもあります）" if r.get("twin") else "録画の横") if r["beside"] else "「明るさ直し」フォルダ"))
 
     def on_click(self, ev):
         i = self.tree.identify_row(ev.y)
-        if i and self.tree.identify_column(ev.x) == "#1" and self.rows[i]["kind"] != "use":
+        if i and self.tree.identify_column(ev.x) == "#1" and self.rows[i]["kind"] != "use" and not self.rows[i].get("orphan") and not self.job:
             self.rows[i]["on"] = not self.rows[i]["on"]
             self.show_row(i)
 
     def mark(self, kind):
         for i, r in self.rows.items():
-            r["on"] = kind is not None and (r["on"] or r["kind"] == kind) and r["kind"] != "use"
+            r["on"] = kind is not None and (r["on"] or r["kind"] == kind) and r["kind"] != "use" and not r.get("orphan")
             self.show_row(i)
 
-    def busy(self):
-        t = self.app.flick_busy_text()
+    def busy(self, paths=None):
+        """今、直しの動画を動かせないか（動かせないなら、理由を知らせる）。入れかえの途中で止まった所が残っている間も、動かさない（v1.75.0）"""
+        t = "直し方を見分けている最中です。終わるまで待ってください（閉じると中止します）。" if self.job else self.app.flick_busy_text()
         if t:
             messagebox.showinfo(APP_TITLE, t, parent=self.win)
-        return bool(t)
+            return True
+        if self.app.flick_recover(self.app.files if paths is None else paths, parent=self.win):
+            self.fill()
+            messagebox.showinfo(APP_TITLE, "ならした動画が無く「….前」だけが残っている所があるので、何も片づけていません。\n"
+                                           "先に、前の直しを戻してください（もう一度押すと、聞きます）。", parent=self.win)
+            return True
+        self.fill()
+        return False
 
     def after_change(self):
         self.app._flick_how = {}
@@ -13397,11 +13466,14 @@ class FlickCleanWindow:
             self.move_note.config(text=f"{len(moved)} 本を移しました。")
 
     def trash(self):
-        todo = [r for r in self.rows.values() if r["on"] and r["kind"] != "use"]
-        if not todo:
+        picked = {r["file"] for r in self.rows.values() if r["on"]}
+        if not picked:
             self.note.config(text="片づけるものに ☑ を付けてください（使用中のものには、付けられません）。", foreground="")
             return
         if self.busy():
+            return
+        todo = [r for r in self.rows.values() if r["file"] in picked and r["kind"] != "use" and not r.get("orphan")]      # 調べ直したあとの一覧で
+        if not todo:
             return
         mbs = sum(r["size"] for r in todo) / 1e6
         if not messagebox.askokcancel(APP_TITLE, f"{len(todo)} 本（約 {mbs:,.0f}MB）を、ごみ箱へ入れます。\n\n"
@@ -13417,28 +13489,104 @@ class FlickCleanWindow:
         if not sel:
             messagebox.showinfo(APP_TITLE, "一覧から、片づけたい作品の行を 1つ選んでください。", parent=self.win)
             return
-        if self.busy():
-            return
         path = self.rows[sel[0]]["path"]
+        if self.busy([path]):
+            return
         rows = [r for r in self.rows.values() if r["path"] == path]
         use = [r for r in rows if r["kind"] == "use"]
+        blind = [r for r in use if not flick_info(r["file"])["mode"]]          # 印（直し方の記録）の無い、古い直し（v1.75.0）
+        secs = sum((r["e"] - r["s"] + 1 + 2 * FLICK_MARGIN) / FLICK_WHICH_FPS + 3 for r in blind)
         mbs = sum(r["size"] for r in rows) / 1e6
         if not messagebox.askokcancel(
                 APP_TITLE, f"{os.path.basename(path)} の直しの動画を、全部（{len(rows)} 本・約 {mbs:,.0f}MB。使用中 {len(use)} 本も）ごみ箱へ入れます。\n\n"
                            "エンコードが終わって、出来上がりを確かめた作品に使ってください。\n"
-                           "範囲と直し方の記録は残るので、あとで作り直せます。作り直すまで、その範囲は元の絵のままエンコードされます。", parent=self.win):
+                           "範囲と直し方の記録は残るので、あとで作り直せます。作り直すまで、その範囲は元の絵のままエンコードされます。"
+                + (f"\n\n使用中のうち {len(blind)} か所は、直し方の記録が無い古い直しです。\n"
+                   f"片づける前に、どの直し方で作ったかを見分けて、記録に入れます（だいたい {fmt_dur(secs)}）。\n"
+                   "見分けられなかった所は「直し方不明」として、範囲だけを記録に残します。" if blind else ""), parent=self.win):
             return
+        if not blind:
+            self.tidy_finish(path, {})
+            return
+        self.job, self.stop = True, False
+        self.note.config(text=f"直し方を見分けています…（{len(blind)} か所。閉じると中止します。何も片づけていません）", foreground="")
+        info = self.app.info_for(path) or {}
+        threading.Thread(target=self.tidy_guess, daemon=True, args=(
+            path, [(r["s"], r["e"], r["file"]) for r in blind], self.app.tool("ffmpeg"), self.app.tool("ffprobe"), info.get("nframes") or 0)).start()
+        self.tick()
+
+    def tidy_guess(self, path, blind, ff, probe, n):
+        """別スレッド：印の無い直しが、どの直し方で作ったものかを見分ける（読むだけ）。見分けられなかった所は None"""
+        guess, st = {}, None
         try:
-            flick_note_add(path, [(r["s"], r["e"], r["file"]) for r in use])
+            st = flick_stream(probe or "ffprobe", path) if ff else None
+        except Exception:
+            st = None
+        for k, (a, b, f) in enumerate(blind):
+            if self.stop:
+                self.q.put(("stopped",))
+                return
+            self.q.put(("at", k, len(blind)))
+            guess[(a, b)] = None
+            if ff and n and isinstance(st, tuple):
+                try:
+                    guess[(a, b)] = flick_which(ff, path, a, b, n, st[0], st[1], st[2], f, lambda: self.stop)
+                except InterruptedError:
+                    self.q.put(("stopped",))
+                    return
+                except Exception:
+                    pass
+        self.q.put(("done", path, guess))
+
+    def tick(self):
+        try:
+            while True:
+                m = self.q.get_nowait()
+                if m[0] == "at":
+                    self.note.config(text=f"直し方を見分けています… {m[1] + 1} / {m[2]} か所め（閉じると中止します。何も片づけていません）")
+                    continue
+                self.job = False
+                if m[0] == "stopped":
+                    self.note.config(text="中止しました。何も片づけていません。", foreground="")
+                else:
+                    self.tidy_finish(m[1], m[2])
+                return
+        except queue.Empty:
+            pass
+        try:
+            self.win.after(150, self.tick)
+        except tk.TclError:
+            pass
+
+    def tidy_finish(self, path, guess):
+        """記録を書いてから、その作品の直しを全部ごみ箱へ（見分けている間に様子が変わっていたら、やめる）"""
+        t = self.app.flick_busy_text()
+        if t or flick_orphans(path, self.app.flicks.get(path, [])):
+            messagebox.showinfo(APP_TITLE, (t or "ならした動画が無く「….前」だけが残っている所があります。") + "\n\n何も片づけていません。", parent=self.win)
+            self.fill()
+            return
+        self.fill()                               # 今の様子で、もう一度ならべる
+        rows = [r for r in self.rows.values() if r["path"] == path]
+        use = [r for r in rows if r["kind"] == "use"]
+        try:
+            flick_note_add(path, [(r["s"], r["e"], r["file"]) for r in use], guess)
         except OSError as ex:
             messagebox.showerror(APP_TITLE, f"記録を書けなかったので、何も片づけていません：\n{ex}", parent=self.win)
             return
+        unk = sum(1 for r in use if not flick_info(r["file"])["mode"] and not guess.get((r["s"], r["e"])))
+        got = sum(1 for r in use if not flick_info(r["file"])["mode"] and guess.get((r["s"], r["e"])))
         left = trash_files([r["file"] for r in rows])
         self.after_change()
         self.note.config(text=f"{os.path.basename(path)}：{len(rows) - len(left)} 本を、ごみ箱へ入れました。範囲と直し方の記録は残しました。"
-                         + (f"入れられなかったもの：{len(left)} 本。" if left else ""), foreground=ui_color("note") if left else "")
+                         + (f"直し方を見分けた所：{got} か所。" if got else "")
+                         + (f"直し方が分からなかった所：{unk} か所（範囲だけ記録に残しました）。" if unk else "")
+                         + (f"入れられなかったもの：{len(left)} 本。" if left else ""), foreground=ui_color("note") if left or unk else "")
 
     def close(self):
+        if self.job:
+            if messagebox.askyesno(APP_TITLE, "直し方を見分けている途中です。中止しますか？\n\n（まだ何も片づけていません）", parent=self.win):
+                self.stop = True
+            return
         self.app.flick_clean_win = None
         self.win.destroy()
 
@@ -14670,19 +14818,7 @@ def flick_redo_one(ff, probe, path, s, e, n, mode, marked, say, prog, halt, keep
             while os.path.exists(f"{old}.{k}"):
                 k += 1
             os.replace(old, f"{old}.{k}")
-        for t in range(6):                                                # ほかで読んでいる最中のことがあるので、少し待つ
-            try:
-                os.replace(final, old)
-                break
-            except OSError:
-                if t == 5:
-                    raise
-                time.sleep(1.0)
-        try:
-            os.replace(tmp, final)
-        except OSError:
-            os.replace(old, final)
-            raise
+        safe = flick_swap_in(tmp, final, old)
         if keep == "none":                                                # 前の直しを残さない（v1.72.0）
             try:
                 os.remove(old)
@@ -14701,7 +14837,7 @@ def flick_redo_one(ff, probe, path, s, e, n, mode, marked, say, prog, halt, keep
     worse = c is not None and a > c * 1.2 + 0.5
     how = "済・前と同じ" if same else "※前より大きめ" if worse else "済"
     how += f"　揺れ {b:.1f} → {a:.1f}" + ("" if c is None or same else f"（前 {c:.1f}）")
-    return {"how": how, "on": False, "mode": mode,
+    return {"how": how, "on": False, "mode": mode, "safe": safe,
             "done": True, "worse": worse, "bad": False}
 
 
@@ -15108,7 +15244,8 @@ class FlickRedoWindow:
             if messagebox.askyesno(APP_TITLE, "やり直しの途中です。中止しますか？\n\n（もう入れかわった所は、そのままです）", parent=self.win):
                 self.stop = True
             return
-        olds = [f for f in (flick_old(r["path"], r["s"], r["e"]) for r in self.rows.values()) if os.path.exists(f)]      # 一覧に出している作品の分
+        olds = [f for f in (flick_old(r["path"], r["s"], r["e"]) for r in self.rows.values())      # 一覧に出している作品の分
+                if os.path.exists(f) and os.path.exists(f[:-len(".前")])]      # ならした動画が無い所の「….前」は、戻すのに要るので消さない（v1.75.0）
         if olds:
             mb = sum(os.path.getsize(f) for f in olds) / 1e6
             a = messagebox.askyesnocancel(
@@ -16234,13 +16371,17 @@ class App:
         info = self.cur_info()
         if info and self.cur_path:
             fps = info["fps"]
+            lost = set(flick_orphans(self.cur_path, self.flicks.get(self.cur_path, [])))
             for s, e in sorted(tuple(x) for x in self.flicks.get(self.cur_path, [])):
                 ready = flick_ready(self.cur_path, s, e)
                 rec = self.flick_how(flick_path(self.cur_path, s, e)) if ready else None
                 if not ready:                         # 片づけた直し：記録にある直し方を出す（作り直せるように。v1.72.0）
                     nt = flick_note_read(self.cur_path).get(f"{s}-{e}")
                     if nt:
-                        rec = {"how": "片づけ済み（前は：" + FLICK_MODE_NAMES.get(nt.get("mode"), "?") + "）", "at": nt.get("at") or "―"}
+                        rec = {"how": ("片づけ済み（前は：" + FLICK_MODE_NAMES[nt.get("mode")] + ("。見分けたもの" if nt.get("guessed") else "") + "）")
+                                      if nt.get("mode") in FLICK_MODE_NAMES else "片づけ済み（前の直し方は不明）", "at": nt.get("at") or "―"}
+                if not ready and (s, e) in lost:      # 入れかえの途中で止まった所（v1.75.0）
+                    rec = {"how": "前の直し（….前）だけ残っています。「片づける…」か「まとめてやり直す…」を開くと戻せます", "at": "―"}
                 lst.insert("", "end", iid=f"{s}-{e}",
                            values=("☑ 使う" if ready else "まだ作っていない", self.flick_check_text(self.cur_path, s, e) if ready else "―",
                                    f"{fmt_tc(s, fps)} 〜 {fmt_tc(e, fps)}",
@@ -16842,10 +16983,48 @@ class App:
         elif not self.files:
             messagebox.showinfo(APP_TITLE, "先に、「①」の一覧に動画を追加してください。")
         else:
+            if not self.flick_busy_text():
+                self.flick_recover(self.files)        # 入れかえの途中で止まった所があれば、先に知らせる（v1.75.0）
             self.flick_clean_win = FlickCleanWindow(self)
+
+    def flick_recover(self, paths, parent=None):
+        """入れかえの途中で止まった所（ならした動画が無く「….前」だけある）があれば、知らせて、前の直しを戻すかを聞く（v1.75.0）。
+        戻り値：まだ残っている所の数（0 なら、先へ進んでよい）"""
+        if self.flick_redoing():                  # やり直しの最中は、入れかえの一瞬を見まちがえるので、見ない
+            return 0
+        lost = [(p, a, b) for p in paths for a, b in flick_orphans(p, self.flicks.get(p, []))]
+        if not lost:
+            return 0
+        def at(p, a, b):
+            fps = (self.finfo.get(p) or {}).get("fps")
+            return f"・{os.path.basename(p)}  #{a} 〜 #{b}" + (f"（{fmt_tc(a, fps)} 〜 {fmt_tc(b, fps)}）" if fps else "")
+        if not messagebox.askyesno(
+                APP_TITLE, f"ならした動画が無く、入れかえる前の直し（….前）だけが残っている所が {len(lost)} か所あります。\n"
+                           "「まとめてやり直す」の入れかえの途中で、止まったようです。\n\n"
+                + "\n".join(at(*x) for x in lost[:8]) + ("\n…" if len(lost) > 8 else "")
+                + "\n\n前の直しを戻して、使えるようにしますか？\n"
+                  "（「いいえ」なら、そのままにします。「….前」は消しません）", parent=parent or self.root):
+            return len(lost)
+        left, errs = 0, []
+        for p, a, b in lost:
+            try:
+                os.replace(flick_old(p, a, b), flick_path(p, a, b))
+            except OSError as ex:
+                left += 1
+                errs.append(f"{os.path.basename(p)} #{a}：{ex}")
+        self._flick_how = {}
+        self.scan_marks()
+        self.flick_changed()
+        if errs:
+            messagebox.showwarning(APP_TITLE, "戻せなかった所があります：\n" + "\n".join(errs[:6]), parent=parent or self.root)
+        else:
+            self.status.config(text=f"前の直しを {len(lost)} か所、戻しました。")
+        return left
 
     def flick_busy_text(self):
         """直しの動画を動かせない理由（動かせるなら空）"""
+        if self.flick_clean_win and self.flick_clean_win.job:
+            return "「片づける」の窓で、直し方を見分けている最中です。終わってから押してください。"
         if self.running:
             return "エンコード中です。終わってから押してください。"
         if self.flick_redoing():
@@ -16868,6 +17047,8 @@ class App:
             messagebox.showinfo(APP_TITLE, "一覧の動画に、「揺れをならす」の範囲がありません。\n\n"
                                            "やり直したい動画を、先に「①」の一覧に追加してください。")
         else:
+            if not self.flick_busy_text():
+                self.flick_recover(self.files)        # 入れかえの途中で止まった所があれば、先に知らせる（v1.75.0）
             self.flick_redo_win = FlickRedoWindow(self)
 
     def flick_redoing(self):
@@ -19081,6 +19262,7 @@ class App:
         srcs = self.usable_files(o)
         if srcs is None:
             return
+        self.flick_recover(srcs)                  # 入れかえの途中で止まった所があれば、先に知らせて、戻すかを聞く（v1.75.0）
         # 「揺れをならす」に ☑ があるのに、ならした動画がまだ無い区間（v1.52.0）：そのまま進めるかを聞く
         miss = [(src, s_, e_) for src in srcs for s_, e_ in self.flick_missing(src)]
         if miss and not messagebox.askyesno(
