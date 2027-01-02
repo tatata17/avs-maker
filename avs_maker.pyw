@@ -13733,6 +13733,69 @@ def review_segments(a, count, fixes, head):
     return src
 
 
+# ---- 「仕上がりで見る」（v1.79.0）：選んだ行の前後だけを、本番と同じ avs・同じ命令で短くエンコードして見る。
+# 一時フォルダに作り、窓を閉じたら消す。本番の avs・mp4・設定・直しには触らない
+VIEW_LEAD = 30                       # 見る範囲の前後に、これだけ余分に処理する（コマ。ノイズ取りと解除は前後のコマを使うので、切り口の近くは本番と絵が違う）
+VIEW_DIR = "avs_maker_view_"
+VIEW_OLD = 24 * 3600                 # 消し残した一時フォルダ（再生ソフトで開いたまま閉じた、など）は、これより古ければ、次のときに消す（秒）
+
+
+def view_cuts(cuts, s, e, anime24):
+    """s 〜 e コマ目を切らずに全部残す区間の一覧。24p化するかは、本番の区間と同じ（区間の外は、となりの区間に合わせる）"""
+    segs = normalize_cuts(cuts or [])
+    if not segs:
+        return [(s, e, bool(anime24))]
+    out = []
+    for n in range(s, e + 1):
+        f = next((g for a, b, g in segs if a <= n <= b), None)
+        if f is None:
+            f = min(segs, key=lambda x: max(x[0] - n, n - x[1]))[2]
+        if out and out[-1][2] == f:
+            out[-1] = (out[-1][0], n, f)
+        else:
+            out.append((n, n, f))
+    return out
+
+
+def view_plan(path, o, cuts, nframes, a, b):
+    """「仕上がりで見る」の avs。戻り値：(24p側の ffmpeg を使うか, avs の文字列, 始まり, 終わり)"""
+    s, e = max(0, a - VIEW_LEAD), min(nframes - 1, b + VIEW_LEAD)
+    part = view_cuts(cuts, s, e, o.get("anime24"))
+    if not any(f for _, _, f in part) and any(f for _, _, f in normalize_cuts(cuts or [])) and o.get("deint"):
+        # 24p化する区間がほかにある動画では、ふつうの区間も、本番では QTGMC で処理する
+        o = dict(o, deint_by=next(x for x in DEINT_BYS if x.startswith("QTGMC")))
+    side = any(f for _, _, f in part) or cpu_deint(o)
+    return side, build_script(path, o, part, nframes), s, e
+
+
+def view_groups(count, s, e, a, n, plan):
+    """出来た count コマから、元の動画の a コマ目から n コマぶんの絵を選ぶ。[[何枚め, …]]（59.94p なら 1コマに 2枚）。
+    plan は「映像を音声に合わせる」で抜いた・足したコマの一覧"""
+    at = lambda k: sync_map(k, plan) - sync_map(s, plan)
+    rate = count / max(1, at(e) + 1)
+    out = []
+    for k in range(a, a + n):
+        if rate >= 1.5:
+            g = int(round(at(k) * rate))
+            g = [g, g + 1]
+        else:
+            g = [int((at(k) + 0.25) * rate)]
+        out.append([max(0, min(count - 1, x)) for x in g])
+    return out
+
+
+def view_sweep():
+    """前に消し残した、古い一時フォルダを消す（この機能が作ったものだけ）"""
+    root = tempfile.gettempdir()
+    try:
+        for name in os.listdir(root):
+            d = os.path.join(root, name)
+            if name.startswith(VIEW_DIR) and os.path.isdir(d) and time.time() - os.path.getmtime(d) > VIEW_OLD:
+                shutil.rmtree(d, ignore_errors=True)
+    except OSError:
+        pass
+
+
 TIPS_REVIEW = {
     "済んだ行（OK・気になる）を隠す": "「OK」か「気になる」を付けた行を、一覧から隠します（消しません。AI は、隠した行の結果も読めます）。\n「あとで」「再確認」の行と、まだ見ていない行は残ります。",
     "見る必要がある行だけ（再確認・まだ）": "AI が直し直した「再確認」の行と、まだ一度も見ていない行だけを出します（消しません。印を外すと戻ります）。\n「OK」「気になる」「あとで」を付けた行は、隠れます。",
@@ -13740,6 +13803,10 @@ TIPS_REVIEW = {
     "直す前": "元の動画のままの絵を出します（再生中でも切りかえられます。キーボードの 1 でも）。",
     "直した後": "エンコードで使われる絵を出します：ならした範囲・場面の頭の直しを入れたあと（再生中でも切りかえられます。キーボードの 2 でも）。\n"
               "補正（明るさ・色）・インターレース解除は入りません。直しが何も無い所では、前と同じ絵です。",
+    "仕上がりで見る": "選んだ行の前後だけを、本番のエンコードと同じ処理（補正・インターレース解除・ノイズ取り・同じ画質）で短くエンコードして、その絵を再生します。\n"
+                     "時間が少しかかります。一時フォルダに作り、窓を閉じると消えます。本番の avs・mp4・設定には触りません。\n録画中・エンコード中は使えません。",
+    "仕上がり": "「仕上がりで見る」で作った、本番と同じ処理の絵を出します（キーボードの 3 でも）。",
+    "再生ソフトで開く": "「仕上がりで見る」で作った短い動画を、いつもの再生ソフトで、元の大きさのまま開きます。細い線は、こちらのほうがよく見えます。\n見る範囲の前後に、約 1 秒ずつ余分が付いています（動画の端では短くなります）。",
     "OK": "この所は問題なし、と記録して、次のまだ見ていない行へ進みます（メモの欄の文も一緒に残ります）。",
     "気になる": "この所は直してほしい、と記録して、次のまだ見ていない行へ進みます。メモに、どう気になるかをひとこと書くと、AI が直しに使えます。",
     "あとで": "まだ決めない、と記録して、次の行へ進みます（「済んだ行を隠す」でも、隠れません）。",
@@ -13766,6 +13833,7 @@ class ReviewWindow:
         self.path = app.selected_path() or (app.files[0] if app.files else None)
         self.view, self.shots, self.playing, self.pos, self.side, self.span = 0, None, False, 0, 1, None
         self.q, self.photo, self.seen_sel, self.cur_id = queue.Queue(), None, app.selected_path(), None
+        self.real, self.real_job, self.sub = None, None, 0       # 「仕上がりで見る」で作ったもの・作っている最中の仕事・1コマの中の何枚めか
         self.cur_turn = 0                              # 選んだ行の、前の回の数（見ている間に「再確認」になったのを知るため）
         w = self.win = tk.Toplevel(app.root)
         w.title("確認リスト（AI から届いた、確認してほしい所）")
@@ -13811,12 +13879,20 @@ class ReviewWindow:
         self.canvas = tk.Canvas(mid, width=self.pw, height=self.ph + 10, bg="#101010", highlightthickness=0)
         self.canvas.pack(side="left")
         side = ttk.Frame(mid); side.pack(side="left", fill="both", expand=True, padx=(12, 0))
-        self.b_play = ttk.Button(side, text="▶ 少し手前から再生", command=self.toggle_play, state="disabled")
-        self.b_play.pack(anchor="w")
+        pr = ttk.Frame(side); pr.pack(anchor="w")
+        self.b_play = ttk.Button(pr, text="▶ 少し手前から再生", command=self.toggle_play, state="disabled")
+        self.b_play.pack(side="left")
+        self.b_real = ttk.Button(pr, text="仕上がりで見る", command=self.make_real, state="disabled")
+        self.b_real.pack(side="left", padx=(8, 0))
         rr = ttk.Frame(side); rr.pack(anchor="w", pady=(6, 2))
         self.v_side = tk.IntVar(value=1)
         ttk.Radiobutton(rr, text="直す前", variable=self.v_side, value=0, command=self.set_side).pack(side="left")
         ttk.Radiobutton(rr, text="直した後", variable=self.v_side, value=1, command=self.set_side).pack(side="left", padx=10)
+        self.r_real = ttk.Radiobutton(rr, text="仕上がり", variable=self.v_side, value=2, command=self.set_side, state="disabled")
+        self.r_real.pack(side="left")
+        self.b_open = ttk.Button(rr, text="再生ソフトで開く", command=self.open_real, state="disabled")
+        self.b_open.pack(side="left", padx=(10, 0))
+        self.l_real = ttk.Label(side, text="", wraplength=640, justify="left", foreground=ui_color("note"))
         self.pos_label = ttk.Label(side, text="一覧から行を選ぶと、プレビューがその位置へ移ります。", wraplength=430, justify="left")
         self.pos_label.pack(anchor="w", pady=(4, 8))
         ttk.Label(side, text="ひとことメモ：").pack(anchor="w")
@@ -13837,8 +13913,9 @@ class ReviewWindow:
         self.b_del = ttk.Button(vr2, text="この行を消す…", command=self.delete, state="disabled")
         self.b_del.pack(side="left")
         add_tips(w, TIPS_REVIEW, self, TIPS_REVIEW_NAMED)
-        for key, val in (("1", 0), ("2", 1)):
-            w.bind(f"<Key-{key}>", lambda e, v=val: None if e.widget is self.e_memo else (self.v_side.set(v), self.set_side()))
+        for key, val in (("1", 0), ("2", 1), ("3", 2)):
+            w.bind(f"<Key-{key}>", lambda e, v=val: None if e.widget is self.e_memo or v == 2 and not self.real
+                   else (self.v_side.set(v), self.set_side()))
         self.fill()
         self.tick()
 
@@ -13957,6 +14034,7 @@ class ReviewWindow:
         for b in self.b_verdict + [self.b_memo, self.b_clear, self.b_del]:
             b.config(state=ok)
         self.b_play.config(state=ok if HAS_PREVIEW and self.app.tool("ffmpeg") else "disabled")
+        self.b_real.config(state=ok if HAS_PREVIEW else "disabled")
         self.v_memo.set(it["memo"] if it else "")
         self.show_full(it)
         if not it:
@@ -13976,13 +14054,14 @@ class ReviewWindow:
 
     # ---- 再生
     def unview(self):
+        self.drop_real()
         self.view += 1
         self.shots, self.playing, self.pos, self.span = None, False, 0, None
         self.canvas.delete("all")
         self.b_play.config(text="▶ 少し手前から再生")
 
     def toggle_play(self):
-        if self.shots:
+        if self.shots or self.real:
             self.playing = not self.playing
             self.b_play.config(text="■ 止める" if self.playing else "▶ 少し手前から再生")
             return
@@ -14036,14 +14115,28 @@ class ReviewWindow:
         self.q.put(("shots", view, before, after, a, span, changed))
 
     def set_side(self):
-        self.side = int(self.v_side.get())
-        if self.shots:
+        self.side, self.sub = int(self.v_side.get()), 0
+        if self.shots or self.real:
             self.show()
 
+    def frames(self):
+        """いま選んでいる側の絵の列。[[1コマぶんの絵, …]]"""
+        if self.real and (self.side == 2 or not self.shots):
+            return self.real["shots"]
+        return self.shots[0 if self.side == 0 else 1] if self.shots else []
+
     def show(self):
-        before, after, a, span, changed = self.shots
+        fr = self.frames()
+        on_real = bool(self.real) and fr is self.real["shots"]
+        self.pos = min(self.pos, len(fr) - 1)
+        if on_real:
+            before, a, span, changed = fr, self.real["a"], self.real["span"], 0
+            jpg = fr[self.pos][min(self.sub, len(fr[self.pos]) - 1)]
+        else:
+            before, _, a, span, changed = self.shots
+            jpg = fr[self.pos]
         n = a + self.pos
-        self.photo = ImageTk.PhotoImage(Image.open(io.BytesIO((after if self.side else before)[self.pos])))
+        self.photo = ImageTk.PhotoImage(Image.open(io.BytesIO(jpg)))
         c = self.canvas
         c.delete("all")
         c.create_image(0, 0, image=self.photo, anchor="nw")
@@ -14051,18 +14144,206 @@ class ReviewWindow:
         c.create_rectangle(0, self.ph, self.pw, self.ph + 10, fill="#303030", outline="")
         c.create_rectangle(x(span[0]), self.ph, max(x(span[0]) + 2, x(span[1] + 1)), self.ph + 10, fill="#e0b040", outline="")
         c.create_line(x(n), self.ph, x(n), self.ph + 10, fill="#ffffff", width=2)
-        c.create_text(8, 8, anchor="nw", text="直した後" if self.side else "直す前", fill="#ffffff", font=self.app.font_bold)
+        c.create_text(8, 8, anchor="nw", text="仕上がり" if on_real else "直した後" if self.side else "直す前", fill="#ffffff", font=self.app.font_bold)
         inside = span[0] <= n <= span[1]
         fps = self.fps()
         self.pos_label.config(text=(f"{fmt_tc(n, fps)}（#{n}）" if fps else f"#{n}") + ("　見てほしい範囲の中" if inside else "　（範囲の外）")
-                              + ("\nこの再生の中に、直しの入ったコマはありません（前と後は、同じ絵です）。" if not changed else f"\n直しの入ったコマ：{changed}")
+                              + ("\n本番のエンコードと同じ処理の絵です。" if on_real else
+                                 "\nこの再生の中に、直しの入ったコマはありません（前と後は、同じ絵です）。" if not changed else f"\n直しの入ったコマ：{changed}")
                               + ("\n長いので、頭から約 20 秒ぶんだけ読みました。" if span[2] else ""))
 
+    # ---- 仕上がりで見る（v1.79.0）
+    def real_note(self, text):
+        self.l_real.config(text=text)
+        if text and not self.l_real.winfo_manager():
+            self.l_real.pack(anchor="w", pady=(2, 0), before=self.pos_label)
+        elif not text:
+            self.l_real.pack_forget()
+
+    def real_block(self):
+        """「仕上がりで見る」を動かせない理由（動かせるなら空）"""
+        rec = self.app.recorder
+        if self.app.running:
+            return "エンコード中は使えません。終わってから押してください。"
+        if rec is not None and rec.job:
+            return "録画中は使えません（録画がコマ落ちしないように）。録画を止めてから押してください。"
+        return self.app.fix_changing([self.path])
+
+    def make_real(self):
+        if self.real_job:                              # 作っている間は「やめる」
+            self.stop_real()
+            self.real_note("やめました。")
+            return
+        it, app = self.picked(), self.app
+        i = app.info_for(self.path) if it else None
+        if not it:
+            return
+        if not i:
+            self.real_note("動画の長さを調べられないため、使えません。")
+            return
+        why = self.real_block()
+        if why:
+            self.real_note(why)
+            return
+        a = max(0, it["s"] - REVIEW_PRE)
+        b = min(i["nframes"] - 1, it["e"] + REVIEW_POST)
+        count = min(REVIEW_PLAY_MAX, b - a + 1)
+        if count < 1:
+            self.real_note("この行の場所は、動画の長さを超えています。")
+            return
+        o = dict(app.opts_for(self.path), _flick=app.flick_fixes(self.path), _head=head_fix(self.path))
+        try:
+            side, text, s, e = view_plan(self.path, o, app.cuts.get(self.path), i["nframes"], a, a + count - 1)
+            build_ffmpeg_cmd("ffmpeg", "x.avs", "x.mp4", o)
+        except ValueError as ex:
+            self.real_note(f"設定にまちがいがあります：{ex}")
+            return
+        ff = find_tool("ffmpeg", o.get("ffmpeg24" if side else "ffmpeg") or "")
+        if side and not (o.get("ffmpeg24") and os.path.isfile(o["ffmpeg24"])) or not ff:
+            self.real_note(("「24p用ffmpeg」" if side else "「通常用ffmpeg」") + "が見つかりません。「④ エンコード」の欄から選んでください。")
+            return
+        self.drop_real()
+        job = self.real_job = {"stop": False, "proc": None, "dir": None}
+        note = "（ならした動画がまだ無い範囲は、本番と同じく、ならさずに出ます）" if any(
+            s0 <= a + count - 1 and e0 >= a for s0, e0 in app.flick_missing(self.path)) else ""
+        plan = load_sync_plan(self.path, i["nframes"])[0] if o.get("av_sync") and not str(o.get("av_sync_mode", "")).startswith("速さ") else []
+        self.b_real.config(text="■ やめる")
+        self.real_note("本番と同じ処理で、短くエンコードしています…（準備に少しかかります）")
+        if not self.shots and str(self.b_play["state"]) == "normal":
+            self.toggle_play()                         # 待つ間に、直す前・後も読んでおく
+        threading.Thread(target=self.real_work, daemon=True, args=(
+            job, ff, text, o, (s, e, a, count), plan, (e - s + 1) / i["fps"], (it["s"], it["e"], b - a + 1 > count), note)).start()
+
+    def real_work(self, job, ff, text, o, where, plan, total, span, note):
+        """別スレッド：一時フォルダで、本番と同じ命令でエンコードして、見るための小さな絵の列を作る"""
+        def started(p):
+            job["proc"] = p
+            if job["stop"]:
+                p.kill()
+
+        s, e, a, count = where
+        res = None
+        try:
+            view_sweep()
+            d = job["dir"] = tempfile.mkdtemp(prefix=VIEW_DIR)
+            avs, mp4 = os.path.join(d, "view.avs"), os.path.join(d, "view.mp4")
+            write_avs(avs, text)
+            enc, _ = pick_encoder(ff, encoder_key(o.get("encoder", "")))
+            uhq = enc != "nvenc" or encoder_supports(ff, "hevc_nvenc", "uhq") is not False      # 本番と同じ：古い ffmpeg では hq
+            if job["stop"]:
+                return
+            cmd = build_ffmpeg_cmd(ff, avs, mp4, dict(o, uhq=uhq, _encoder=enc, _full_rows=load_full_rows(self.path), _deck=read_deck(self.path)))
+            code, lines = run_ffmpeg(cmd, total, lambda f, sec: self.q.put(("real%", job, f)), started)
+            if job["stop"]:
+                return
+            if code != 0:
+                msg = "\n".join([x.replace(d + os.sep, "") for x in lines if x.strip()][:4]) or exit_code_text(code)
+                raise RuntimeError(msg + ("\n→ " + avs_error_hint(msg) if avs_error_hint(msg) else ""))
+            w, h = self.pw, self.ph
+            p = subprocess.Popen([ff, "-v", "error", "-nostdin", "-i", mp4, "-an", "-sn", "-vf",
+                                  f"scale={w}:{h}:in_color_matrix={'bt709' if o.get('color') else 'bt601'}:in_range=tv:out_range=pc"
+                                  ":flags=bicubic+accurate_rnd+full_chroma_int,format=rgb24", "-fps_mode", "passthrough", "-f", "rawvideo", "-"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, creationflags=NOCONSOLE)
+            started(p)
+            pics = []
+            with p.stdout:
+                while True:
+                    buf = p.stdout.read(w * h * 3)
+                    if len(buf) < w * h * 3:
+                        break
+                    bio = io.BytesIO()
+                    Image.frombytes("RGB", (w, h), buf).save(bio, "JPEG", quality=88)
+                    pics.append(bio.getvalue())
+            p.wait()
+            if job["stop"]:
+                return
+            if not pics:
+                raise RuntimeError("出来た動画から、絵を取り出せませんでした")
+            res = {"shots": [[pics[k] for k in g] for g in view_groups(len(pics), s, e, a, count, plan)], "a": a, "span": span,
+                   "mp4": mp4, "dir": d, "note": f"出来ました（{ENCODER_LABEL[enc]}{'' if uhq else '・uhq の代わりに hq'}）。{note}"}
+            self.q.put(("real", job, res))
+        except Exception as ex:
+            self.q.put(("real!", job, str(ex)))
+        finally:
+            if res is None and job["dir"]:
+                shutil.rmtree(job["dir"], ignore_errors=True)
+
+    def stop_real(self, wait=False):
+        """作っている最中なら、やめる（途中のファイルは消える）"""
+        job, self.real_job = self.real_job, None
+        if not job:
+            return
+        job["stop"] = True
+        p = job["proc"]
+        if p is not None and p.poll() is None:
+            try:
+                p.kill()
+                if wait:
+                    p.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if wait and job["dir"]:
+            shutil.rmtree(job["dir"], ignore_errors=True)
+        try:
+            self.b_real.config(text="仕上がりで見る")
+        except tk.TclError:
+            pass
+
+    def drop_real(self, wait=False):
+        """作ったもの・作っている最中のものを、片づける"""
+        self.stop_real(wait)
+        r, self.real = self.real, None
+        if r:
+            shutil.rmtree(r["dir"], ignore_errors=True)
+        try:
+            self.real_note("")
+            self.r_real.config(state="disabled")
+            self.b_open.config(state="disabled")
+            if self.v_side.get() == 2:
+                self.v_side.set(1)
+                self.side = 1
+        except tk.TclError:
+            pass
+
+    def open_real(self):
+        try:
+            os.startfile(self.real["mp4"])             # Windows だけ
+        except (AttributeError, OSError, TypeError) as ex:
+            self.real_note(f"再生ソフトで開けませんでした：{ex}")
+
+    def tick_real(self, m):
+        """別スレッドからの知らせ。やめた仕事・前の行の仕事の知らせは、捨てる"""
+        if m[1] is not self.real_job:
+            if m[0] == "real":
+                shutil.rmtree(m[2]["dir"], ignore_errors=True)
+            return
+        if m[0] == "real%":
+            self.real_note("本番と同じ処理で、短くエンコードしています…" + (f" {m[2] * 100:.0f}%" if m[2] is not None else ""))
+            return
+        self.real_job = None
+        self.b_real.config(text="仕上がりで見る")
+        if m[0] == "real!":
+            self.real_note(f"作れませんでした：{m[2]}")
+            return
+        self.real = m[2]
+        self.real_note(m[2]["note"])
+        self.r_real.config(state="normal")
+        self.b_open.config(state="normal")
+        self.v_side.set(2)
+        self.side, self.pos, self.sub, self.playing = 2, 0, 0, True
+        self.b_play.config(text="■ 止める")
+
     def tick(self):
+        rec = self.app.recorder
+        if self.real_job and (self.app.running or rec is not None and rec.job):      # 途中で、エンコード・録画が始まった：ゆずる
+            self.stop_real()
+            self.real_note("エンコードか録画が始まったので、やめました。終わってから、もう一度押してください。")
         try:
             while True:
                 m = self.q.get_nowait()
-                if m[0] == "shots" and m[1] == self.view:
+                if m[0].startswith("real"):
+                    self.tick_real(m)
+                elif m[0] == "shots" and m[1] == self.view:
                     if m[2] and len(m[2]) == len(m[3]):
                         self.shots, self.pos, self.playing = m[2:], 0, True
                         self.b_play.config(state="normal", text="■ 止める")
@@ -14071,9 +14352,16 @@ class ReviewWindow:
                         self.pos_label.config(text="絵を取り出せませんでした（動画を読めない・ffmpeg が無い、など）。")
         except queue.Empty:
             pass
-        if self.shots and self.playing:
+        wait, t0 = 33, time.perf_counter()
+        if (self.shots or self.real) and self.playing:
             self.show()
-            self.pos = (self.pos + 1) % len(self.shots[0])
+            fr = self.frames()
+            k = len(fr[self.pos]) if self.real and fr is self.real["shots"] else 1       # 59.94p の仕上がりは、1コマに 2枚
+            self.sub += 1
+            if self.sub >= k:
+                self.sub, self.pos = 0, (self.pos + 1) % len(fr)
+            if k > 1:                                  # 絵を出すのにかかった分を引いて、本当の速さに近づける
+                wait = max(1, int(33.4 / k - (time.perf_counter() - t0) * 1000))
         sel = self.app.selected_path()
         if sel != self.seen_sel:                       # メインの一覧で、ほかの動画を選んだ → こちらも、その動画に
             self.seen_sel = sel
@@ -14081,7 +14369,7 @@ class ReviewWindow:
                 self.path = sel
                 self.fill()
         try:
-            self.win.after(33, self.tick)
+            self.win.after(wait, self.tick)
         except tk.TclError:
             pass
 
@@ -14120,6 +14408,7 @@ class ReviewWindow:
             pass
 
     def close(self):
+        self.drop_real(wait=True)
         self.view += 1
         self.app.review_win = None
         self.win.destroy()
@@ -18278,6 +18567,7 @@ class App:
                 (self.head_win and self.head_win.job, "場面の頭の明るさを直す"),
                 (self.flick_redo_win and self.flick_redo_win.job, "ならした所を、まとめてやり直す"),
                 (self.flick_fin_job, "残った点滅を消す仕上げ"),
+                (self.review_win and self.review_win.real_job, "仕上がりで見る（確認リスト）"),
                 (self.flick_clean_win and self.flick_clean_win.job, "片づけ（直し方の見分け）")]
         return [n for on, n in rows if on] + [f"AI連携：{j['label']}" for j in self.mcp_acts.jobs.values() if j["state"] == "running"]
 
@@ -19712,6 +20002,8 @@ class App:
             rec.stop_player()
             rec.save_settings()
         self.save_settings()
+        if self.review_win:
+            self.review_win.drop_real(wait=True)
         self.mcp_acts.shutdown()
         if self.mcp is not None:
             self.mcp.close()
