@@ -1602,3 +1602,12 @@ ffmpeg -hide_banner -y -nostdin -loglevel error -progress pipe:1 -nostats -i x.a
 - (3) 行のずれを、横 5 区画(`FLICK_F_PARTS`)のまん中の値にした。腕のかかる区画に引かれない。**報告のあったコマの動画は手元に無く、まねた絵で確かめただけ。**
 - `FLICK_F_DARK = 0.9`・`FLICK_F_PARTS = 1` にすると、版 1 と 1画素も違わない(10 種 × 2 で照合)。印は `fin=2`。**前に仕上げを掛けた動画は、自動では変わらない**。仕上げを入れない直しの計算は変えていない。
 - テスト: 答えの分かる合成の絵 10 種(ゆれ・暗い・明るい・光・フェード・点滅・2コマ続けて暗い・腕)、ffmpeg と橋渡しを通した `mode=finish` → `apply_fix`、avs 5,120 通り × 3 種。実機では未確認。
+
+## 確認リストの「再確認」(公開前。v1.78.0 の予定。`review_state`・`review_again`・`review_counts`・`review_hist`・`review_round`・`App.review_recheck`・`do_recheck_review_items`・`ReviewWindow.box`／`show_hist`／`show_full`)
+
+- たつさんの要望: 「気になる」を AI が直し直したら、新しい行を足さず、同じ番号の行を「再確認」にする。何を直したかのひとこと・範囲の変更・前の結果とメモの履歴・いちばん上に目立つ色・件数・絞りこみ・`list_review_items` にも出す・今ある記録はそのまま。
+- **記録の形**: `format` は 1 のまま。「再確認」にしたことのある行だけに `hist`(前の回の一覧。古い順。verdict・memo・judged・s・e・fix・fixed)・`fix`(今回直した内容)・`fixed`(日時)が付く。ファイルの頭に `need_only`。「再確認」の印は別に持たず、**`hist` があって verdict が空 ＝ 再確認**(結果を付けると外れ、消すと戻る)。
+  - v1.77.1 以前で開くと「まだ」の行として出る。**その版で保存すると、`hist`・`fix` は落ちる**(知らない欄を読まないため)。
+- AI連携: `recheck_review_items`(items ＝ id・fix・start・end。1回 60 行。1つでもまちがいがあれば、どれも変えない)。**`finish_fix` が AI 側の一覧に出なかったので、`add_review_items` の items に id と fix でも同じことができる**(items の `required` を外した。start・note が無いときは、今までどおり中で断る)。`list_review_items` の status に `recheck`・`new`。`todo` は、まだ・再確認・あとで。道具は 26。
+- 画面: 「見る必要がある行だけ（再確認・まだ）」を足した(「済んだ行を隠す」は残した)。タブの `fl_review_note` は `width=1`(文が長くても、タブの要る幅 764 を変えない)。画面の高さ 864 で窓は 755。
+- テスト(Linux): 橋渡しを通した送信・断る 8 通り・窓(色・並び・件数・絞る・見ている最中に再確認になる・書きかけのメモが残る)・3 回目まで・開き直し・v1.77.1 の記録を読む・v1.77.1 で開く・ダーク・壊れた記録 80 通り・avs 5,120 通り × 3 種。実機では未確認。

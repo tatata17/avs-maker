@@ -13510,6 +13510,7 @@ REVIEW_MAX = 300                     # 動画 1本に置ける数
 REVIEW_ADD_MAX = 60                  # 1回に足せる数
 REVIEW_NOTE = 300                    # 見てほしい点の長さ
 REVIEW_MEMO = 200                    # ひとことメモの長さ
+REVIEW_FIX = 300                     # 「再確認」に付ける、直した内容の長さ
 REVIEW_PRE = 30                      # 再生は、範囲のこれだけ手前から（コマ。約 1 秒）
 REVIEW_POST = 15                     # 範囲のあと、これだけ先まで
 REVIEW_PLAY_MAX = 600                # 1回に読むコマ（約 20 秒）
@@ -13533,14 +13534,57 @@ def review_prio(v):
     return table.get(t)
 
 
+def review_again(it):
+    """「再確認」の行か ＝ 前の回（hist）があって、今の回の結果がまだ付いていない（結果を付けると外れ、結果を消すと戻る）"""
+    return bool(it.get("hist")) and not it["verdict"]
+
+
+def review_state(it):
+    """行の様子：new（まだ）・again（再確認）・ok・bad・later"""
+    return it["verdict"] or ("again" if it.get("hist") else "new")
+
+
+def review_counts(items):
+    n = dict.fromkeys(("new", "again", "ok", "bad", "later"), 0)
+    for it in items:
+        n[review_state(it)] += 1
+    return n
+
+
+def review_count_text(items, unit=" 件"):
+    """「まだ○件・再確認○件・気になる○件」（あとで は、あるときだけ足す）"""
+    n = review_counts(items)
+    return f"まだ {n['new']}{unit}・再確認 {n['again']}{unit}・気になる {n['bad']}{unit}" + (f"・あとで {n['later']}{unit}" if n["later"] else "")
+
+
+def review_hist(raw):
+    """前の回の一覧を読む（無い・読めない分は、とばす）。1つ ＝ その回の結果・メモ・場所と、その回の前に直した内容"""
+    out = []
+    for h in raw if isinstance(raw, list) else []:
+        try:
+            out.append({"verdict": h.get("verdict") if h.get("verdict") in dict(REVIEW_VERDICTS) else "", "memo": str(h.get("memo") or ""),
+                        "judged": str(h.get("judged") or ""), "s": int(h["s"]), "e": int(h["e"]),
+                        "fix": str(h.get("fix") or ""), "fixed": str(h.get("fixed") or "")})
+        except (KeyError, TypeError, ValueError, AttributeError):
+            pass
+    return out
+
+
+def review_round(n, h, fps, memo="メモ"):
+    """前の回の 1行（n ＝ 何回目）"""
+    return (f"{n}回目　{dict(REVIEW_VERDICTS).get(h['verdict'], '結果なし')}" + (f"（{h['judged']}）" if h["judged"] else "")
+            + f"　{memo}：{h['memo'] or '（なし）'}　場所：{review_where(h, fps)}" + (f"　その前に直した内容：{h['fix']}" if h["fix"] else ""))
+
+
 def review_load():
     """確認リストを読む（無いときは、空の一覧。壊れているときは load_kept が控えから戻す）"""
-    d = {"format": 1, "next": 1, "hide_done": False, "videos": {}}
+    d = {"format": 1, "next": 1, "hide_done": False, "need_only": False, "videos": {}}
     try:
         j = load_kept(REVIEW_FILE, "確認リスト", lambda x: isinstance(x, dict) and x.get("format") == 1 and isinstance(x.get("videos"), dict),
                       lambda x: not x["videos"])
         if isinstance(j, dict) and j.get("format") == 1 and isinstance(j.get("videos"), dict):
             d["next"], d["hide_done"] = max(1, int(j.get("next") or 1)), bool(j.get("hide_done"))
+            d["need_only"] = bool(j.get("need_only"))
             for k, v in j["videos"].items():
                 items = []
                 for it in v.get("items") or []:
@@ -13550,6 +13594,9 @@ def review_load():
                                       "at": str(it.get("at") or ""), "size": it.get("size"),
                                       "verdict": it.get("verdict") if it.get("verdict") in dict(REVIEW_VERDICTS) else "",
                                       "memo": str(it.get("memo") or ""), "judged": str(it.get("judged") or "")})
+                        hist = review_hist(it.get("hist"))
+                        if hist:                       # 「再確認」にしたことのある行だけに付く（v1.78.0）
+                            items[-1].update(hist=hist, fix=str(it.get("fix") or ""), fixed=str(it.get("fixed") or ""))
                     except (KeyError, TypeError, ValueError):
                         pass
                 if items:
@@ -13570,9 +13617,9 @@ def review_save(d):
 
 
 def review_sorted(items):
-    """優先度（高 → 低）→ 位置の順"""
+    """「再確認」がいちばん上 → 優先度（高 → 低）→ 位置の順"""
     order = {k: n for n, (k, _) in enumerate(REVIEW_PRIOS)}
-    return sorted(items, key=lambda it: (order.get(it["prio"], 1), it["s"], it["e"]))
+    return sorted(items, key=lambda it: (not review_again(it), order.get(it["prio"], 1), it["s"], it["e"]))
 
 
 def review_where(it, fps):
@@ -13584,11 +13631,14 @@ def review_where(it, fps):
 
 
 def review_line(it, fps):
-    """AI に返す 1行"""
+    """AI に返す 1行（前の回があれば、その下に 1回ずつ）"""
     v = dict(REVIEW_VERDICTS).get(it["verdict"])
+    hist = it.get("hist") or []
     return (f"{it['id']}　優先度 {dict(REVIEW_PRIOS)[it['prio']]}　{review_where(it, fps)}　"
-            + (f"結果：{v}" + (f"（{it['judged']}）" if it["judged"] else "") if v else "結果：まだ")
-            + f"　見てほしい点：{it['note'] or '（なし）'}" + (f"　人のメモ：{it['memo']}" if it["memo"] else ""))
+            + (f"結果：{v}" + (f"（{it['judged']}）" if it["judged"] else "") if v else f"結果：再確認（{len(hist) + 1}回目。人は、まだ見ていない）" if hist else "結果：まだ")
+            + f"　見てほしい点：{it['note'] or '（なし）'}" + (f"　人のメモ：{it['memo']}" if it["memo"] else "")
+            + (f"\n      今回（{len(hist) + 1}回目）直した内容" + (f"（{it['fixed']}）" if it.get("fixed") else "") + f"：{it.get('fix') or '（書かれていません）'}" if hist else "")
+            + "".join(f"\n      前　{review_round(n, h, fps, '人のメモ')}" for n, h in reversed(list(enumerate(hist, 1)))))
 
 
 def review_segments(a, count, fixes, head):
@@ -13618,7 +13668,8 @@ def review_segments(a, count, fixes, head):
 
 
 TIPS_REVIEW = {
-    "済んだ行（OK・気になる）を隠す": "「OK」か「気になる」を付けた行を、一覧から隠します（消しません。AI は、隠した行の結果も読めます）。\n「あとで」の行と、まだ見ていない行は残ります。",
+    "済んだ行（OK・気になる）を隠す": "「OK」か「気になる」を付けた行を、一覧から隠します（消しません。AI は、隠した行の結果も読めます）。\n「あとで」「再確認」の行と、まだ見ていない行は残ります。",
+    "見る必要がある行だけ（再確認・まだ）": "AI が直し直した「再確認」の行と、まだ一度も見ていない行だけを出します（消しません。印を外すと戻ります）。\n「OK」「気になる」「あとで」を付けた行は、隠れます。",
     "▶ 少し手前から再生": "選んだ行の範囲を、約 1 秒手前から、くり返し再生します（1回に約 20 秒まで）。\n絵の下の帯の、明るい所が、見てほしい範囲です。",
     "直す前": "元の動画のままの絵を出します（再生中でも切りかえられます。キーボードの 1 でも）。",
     "直した後": "エンコードで使われる絵を出します：ならした範囲・場面の頭の直しを入れたあと（再生中でも切りかえられます。キーボードの 2 でも）。\n"
@@ -13626,14 +13677,16 @@ TIPS_REVIEW = {
     "OK": "この所は問題なし、と記録して、次のまだ見ていない行へ進みます（メモの欄の文も一緒に残ります）。",
     "気になる": "この所は直してほしい、と記録して、次のまだ見ていない行へ進みます。メモに、どう気になるかをひとこと書くと、AI が直しに使えます。",
     "あとで": "まだ決めない、と記録して、次の行へ進みます（「済んだ行を隠す」でも、隠れません）。",
-    "結果を消す": "選んだ行の「OK／気になる／あとで」とメモを消して、まだ見ていない行に戻します。",
+    "結果を消す": "選んだ行の「OK／気になる／あとで」とメモを消して、まだ見ていない行に戻します（「再確認」だった行は「再確認」に戻ります。前の回の結果とメモは、消えません）。",
     "メモだけ残す": "結果（OK など）は変えずに、メモの欄の文だけを残します。",
     "この行を消す…": "選んだ行を、確認リストから消します（AI が取り下げるのと同じです。動画・直しには触りません）。",
     "閉じる": "この窓を閉じます。一覧と結果は、ソフトを閉じても残ります。",
 }
 TIPS_REVIEW_NAMED = {
-    "c_video": "確認リストを見る動画です（一覧（①）の動画。「まだ ○」は、まだ見ていない行と「あとで」の行の数）。\n選ぶと、メインの一覧でも、その動画が選ばれます。",
-    "tree": "AI から届いた「確認してほしい所」です。行を押すと、プレビューがその位置へ移ります。\n並びは、優先度（高 → 低）→ 位置の順です。",
+    "c_video": "確認リストを見る動画です（一覧（①）の動画。「まだ」＝ 一度も見ていない行・「再確認」＝ AI が直し直した行・「気になる」＝ AI が直すのを待っている行）。\n選ぶと、メインの一覧でも、その動画が選ばれます。",
+    "tree": "AI から届いた「確認してほしい所」です。行を押すと、プレビューがその位置へ移ります。\n色の付いた「再確認」は、「気になる」を付けた所などを、AI が直し直した行です。いちばん上に出ます。\n並びは、再確認 → 優先度（高 → 低）→ 位置の順です。",
+    "t_hist": "この行に、前に付けた結果とメモです（新しい順。何回目かも出ます）。「再確認」になっても、消えません。",
+    "t_fix": "AI が「再確認」にしたときに書いた、今回直した内容です。",
     "canvas": "選んだ行の絵です。「少し手前から再生」で、くり返し再生します。下の帯の明るい所が、見てほしい範囲です。",
     "e_memo": "ひとことメモ（200 字まで）。「OK」「気になる」「あとで」を押すと、一緒に残ります。AI は、このメモを読んで直しに使います。",
 }
@@ -13647,6 +13700,7 @@ class ReviewWindow:
         self.path = app.selected_path() or (app.files[0] if app.files else None)
         self.view, self.shots, self.playing, self.pos, self.side, self.span = 0, None, False, 0, 1, None
         self.q, self.photo, self.seen_sel, self.cur_id = queue.Queue(), None, app.selected_path(), None
+        self.cur_turn = 0                              # 選んだ行の、前の回の数（見ている間に「再確認」になったのを知るため）
         w = self.win = tk.Toplevel(app.root)
         w.title("確認リスト（AI から届いた、確認してほしい所）")
         w.protocol("WM_DELETE_WINDOW", self.close)
@@ -13665,11 +13719,13 @@ class ReviewWindow:
         self.c_video.bind("<<ComboboxSelected>>", lambda e: self.pick_video())
         self.v_hide = tk.BooleanVar(value=bool(app.review.get("hide_done")))
         ttk.Checkbutton(top, text="済んだ行（OK・気になる）を隠す", variable=self.v_hide, command=self.toggle_hide).pack(side="left", padx=12)
-        self.count = ttk.Label(top, text="", foreground=ui_color("muted"))
-        self.count.pack(side="left")
-        lrow = ttk.Frame(f); lrow.pack(fill="x", pady=(6, 2))
+        self.v_need = tk.BooleanVar(value=bool(app.review.get("need_only")))
+        ttk.Checkbutton(top, text="見る必要がある行だけ（再確認・まだ）", variable=self.v_need, command=self.toggle_hide).pack(side="left")
+        self.count = ttk.Label(f, text="", foreground=ui_color("muted"))
+        self.count.pack(anchor="w", pady=(4, 0))
+        lrow = ttk.Frame(f); lrow.pack(fill="x", pady=(2, 2))
         self.tree = ttk.Treeview(lrow, columns=("st", "pr", "at", "len", "note", "memo"), show="headings", height=7, selectmode="browse")
-        for col, text, wid in (("st", "結果", 76), ("pr", "優先度", 52), ("at", "場所（時間・コマ番号）", 300), ("len", "長さ", 64),
+        for col, text, wid in (("st", "結果", 120), ("pr", "優先度", 52), ("at", "場所（時間・コマ番号）", 300), ("len", "長さ", 64),
                                ("note", "見てほしい点", 330), ("memo", "メモ", 200)):
             self.tree.heading(col, text=text, anchor="w")
             self.tree.column(col, width=wid, minwidth=44, anchor="w", stretch=(col in ("note", "memo")))
@@ -13677,9 +13733,14 @@ class ReviewWindow:
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="x", expand=True)
         sb.pack(side="left", fill="y")
+        self.tree.tag_configure("again", background=ui_color("warn_bg"), foreground=ui_color("warn_fg"))
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.pick())
         self.full = ttk.Label(f, text="", wraplength=1000, justify="left")
         self.full.pack(fill="x", pady=(2, 4))
+        two = ttk.Frame(f); two.pack(fill="x", pady=(0, 6))       # 前の結果と、今回直した内容を、左右に並べる（v1.78.0）
+        two.columnconfigure((0, 1), weight=1, uniform="two")
+        self.l_hist, self.t_hist = self.box(two, 0)
+        self.l_fix, self.t_fix = self.box(two, 1)
         mid = ttk.Frame(f); mid.pack(fill="x")
         self.canvas = tk.Canvas(mid, width=self.pw, height=self.ph + 10, bg="#101010", highlightthickness=0)
         self.canvas.pack(side="left")
@@ -13715,6 +13776,31 @@ class ReviewWindow:
         self.fill()
         self.tick()
 
+    def box(self, parent, col):
+        """見出しと、読むだけの文の欄（長いときは、中で送れる）"""
+        b = ttk.Frame(parent); b.grid(row=0, column=col, sticky="nsew", padx=(0, 6) if col == 0 else (6, 0))
+        head = ttk.Label(b, text=""); head.pack(anchor="w")
+        t = tk.Text(b, height=3 if self.ph >= 360 else 2, width=20, wrap="char", font="TkDefaultFont", state="disabled", relief="flat", padx=6, pady=3, highlightthickness=1,
+                    bg=ui_color("field"), fg=ui_color("text"), highlightbackground=ui_color("line"))
+        sb = ttk.Scrollbar(b, orient="vertical", command=t.yview)
+        t.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        t.pack(side="left", fill="both", expand=True)
+        return head, t
+
+    def show_hist(self, it):
+        """前の結果とメモ（新しい順）と、今回直した内容を出す"""
+        hist, fps = (it.get("hist") or []) if it else [], self.fps()
+        self.l_hist.config(text="前の結果とメモ" + ("（新しい順）" if len(hist) > 1 else ""))
+        self.l_fix.config(text="今回直した内容" + (f"（{len(hist) + 1}回目" + (f"・{it['fixed']}" if it.get("fixed") else "") + "）" if hist else ""))
+        for t, text in ((self.t_hist, "\n".join(review_round(n, h, fps) for n, h in reversed(list(enumerate(hist, 1)))) if hist
+                         else "（前の結果はありません。1回目です）" if it else ""),
+                        (self.t_fix, (it.get("fix") or "（AI は、直した内容を書いていません）") if hist else "")):
+            t.config(state="normal")
+            t.delete("1.0", "end")
+            t.insert("1.0", text)
+            t.config(state="disabled")
+
     # ---- 一覧
     def rows(self):
         return self.app.review_items(self.path) if self.path else []
@@ -13734,9 +13820,8 @@ class ReviewWindow:
         app = self.app
         names = []
         for p in app.files:
-            left = sum(1 for it in app.review_items(p) if it["verdict"] not in REVIEW_DONE)
-            n = len(app.review_items(p))
-            names.append(f"{app.files.index(p) + 1}. {os.path.basename(p)}" + (f"　（{n} 件・まだ {left}）" if n else ""))
+            its = app.review_items(p)
+            names.append(f"{app.files.index(p) + 1}. {os.path.basename(p)}" + (f"　（{review_count_text(its)}）" if its else ""))
         self.c_video.config(values=names)
         if self.path not in app.files:
             self.path = app.selected_path() or (app.files[0] if app.files else None)
@@ -13749,15 +13834,18 @@ class ReviewWindow:
         except OSError:
             size = None
         for it in review_sorted(items):
-            if self.v_hide.get() and it["verdict"] in REVIEW_DONE:
+            if self.v_hide.get() and it["verdict"] in REVIEW_DONE or self.v_need.get() and it["verdict"]:
                 continue
+            again, hist = review_again(it), it.get("hist") or []
             n = it["e"] - it["s"] + 1
             other = "（動画が録り直されています）" if it.get("size") and size and it["size"] != size else ""
-            self.tree.insert("", "end", iid=it["id"], values=(
-                dict(REVIEW_VERDICTS).get(it["verdict"], "―"), dict(REVIEW_PRIOS)[it["prio"]], review_where(it, fps),
-                f"{n / fps:.1f} 秒" if fps else f"{n} コマ", other + it["note"], it["memo"]))
-        done = sum(1 for it in items if it["verdict"] in REVIEW_DONE)
-        self.count.config(text=f"{len(items)} 件（済んだ {done}・残り {len(items) - done}）" if items else "")
+            self.tree.insert("", "end", iid=it["id"], tags=("again",) if again else (), values=(
+                f"再確認（{len(hist) + 1}回目）" if again else dict(REVIEW_VERDICTS).get(it["verdict"], "―"), dict(REVIEW_PRIOS)[it["prio"]], review_where(it, fps),
+                f"{n / fps:.1f} 秒" if fps else f"{n} コマ", other + it["note"],
+                it["memo"] or (f"前：{hist[-1]['memo']}" if again and hist[-1]["memo"] else "")))
+        n = review_counts(items)
+        self.count.config(text=f"この動画：{review_count_text(items)}（全部で {len(items)} 件・OK {n['ok']} 件）" if items else "",
+                          foreground=ui_color("note" if n["again"] else "muted"))
         if keep and self.tree.exists(keep):
             self.tree.selection_set(keep)
         else:
@@ -13765,7 +13853,8 @@ class ReviewWindow:
         if not items:
             self.note.config(text="この動画には、確認してほしい所は届いていません。AI連携で、AI に「確認してほしい所を確認リストに送って」と頼むと、ここに並びます。")
         elif not self.tree.get_children():
-            self.note.config(text="全部の行が済んでいます（「済んだ行を隠す」を外すと、見られます）。")
+            self.note.config(text="見る必要がある行はありません（上の「見る必要がある行だけ」を外すと、全部見られます）。" if self.v_need.get()
+                             else "全部の行が済んでいます（「済んだ行を隠す」を外すと、見られます）。")
         else:
             self.note.config(text="行を押す → 再生して、直す前・後を見比べる → 「OK／気になる／あとで」。結果とメモは、AI が読んで直しに使います。")
 
@@ -13779,28 +13868,33 @@ class ReviewWindow:
             self.fill()
 
     def toggle_hide(self):
-        self.app.review["hide_done"] = bool(self.v_hide.get())
+        self.app.review["hide_done"], self.app.review["need_only"] = bool(self.v_hide.get()), bool(self.v_need.get())
         self.app.review_changed(quiet=True)
         self.fill()
 
     def pick(self):
         """行を選んだ：プレビューをその位置へ移す。再生は、ボタンを押したとき"""
         it = self.picked()
+        turn = len(it.get("hist") or []) if it else 0
         if it and it["id"] == self.cur_id:            # 同じ行のまま（AI が行を足した、など）：再生・書きかけのメモは、そのまま
+            if turn != self.cur_turn:                 # 見ている行を、AI が「再確認」にした：文と場所を新しくする。前の回のメモは、今回の欄に残さない
+                self.cur_turn = turn
+                self.unview()
+                if self.v_memo.get() == it["hist"][-1]["memo"]:
+                    self.v_memo.set(it["memo"])
+                self.show_full(it)
+                self.pos_label.config(text="この行は、AI が直し直して「再確認」になりました。「少し手前から再生」で、見直せます。")
             return
-        self.cur_id = it["id"] if it else None
+        self.cur_id, self.cur_turn = it["id"] if it else None, turn
         self.unview()
         ok = "normal" if it else "disabled"
         for b in self.b_verdict + [self.b_memo, self.b_clear, self.b_del]:
             b.config(state=ok)
         self.b_play.config(state=ok if HAS_PREVIEW and self.app.tool("ffmpeg") else "disabled")
         self.v_memo.set(it["memo"] if it else "")
+        self.show_full(it)
         if not it:
-            self.full.config(text="")
             return
-        fps = self.fps()
-        self.full.config(text=f"{it['id']}　{review_where(it, fps)}　見てほしい点：{it['note'] or '（なし）'}"
-                              + (f"　（届いた日時 {it['at']}）" if it["at"] else ""))
         app = self.app
         if self.path in app.files and app.selected_path() != self.path:
             app.select_index(app.files.index(self.path))
@@ -13808,6 +13902,11 @@ class ReviewWindow:
         if app.cur_path == self.path:
             app.goto_frame(it["s"])
         self.pos_label.config(text="プレビューを、その位置へ移しました。「少し手前から再生」で、直す前・後を見比べられます。")
+
+    def show_full(self, it):
+        self.full.config(text=f"{it['id']}　{review_where(it, self.fps())}　見てほしい点：{it['note'] or '（なし）'}"
+                              + (f"　（届いた日時 {it['at']}）" if it["at"] else "") if it else "")
+        self.show_hist(it)
 
     # ---- 再生
     def unview(self):
@@ -13943,7 +14042,7 @@ class ReviewWindow:
     def delete(self):
         it = self.picked()
         if it and messagebox.askyesno(APP_TITLE, f"この行を、確認リストから消しますか？\n\n{review_where(it, self.fps())}\n{it['note']}\n\n"
-                                                 "（結果とメモも消えます。動画・直しには触りません）", parent=self.win):
+                                                 "（結果とメモ・前の回の履歴も消えます。動画・直しには触りません）", parent=self.win):
             self.app.review_remove(self.path, [it["id"]])
             self.fill()
 
@@ -17109,8 +17208,8 @@ class App:
         r5 = step("4", "確認", "AI連携で、AI が「確認してほしい所」を送ってきたときの一覧です（AI連携を使わないなら、ここは使いません）。")
         self.b_review = ttk.Button(r5, text="確認リスト…", command=self.open_review)
         self.b_review.pack(side="left")
-        self.fl_review_note = ttk.Label(r5, text="", foreground=ui_color("muted"))
-        self.fl_review_note.pack(side="left", padx=8)
+        self.fl_review_note = ttk.Label(r5, text="", width=1, foreground=ui_color("muted"))      # width=1 ＝ 文が長くても、タブの要る幅を広げない（左右の境目が動かなくなるため）
+        self.fl_review_note.pack(side="left", padx=8, fill="x", expand=True)
         ToolTip(self.b_review, "AI から届いた「確認してほしい所」の一覧を開きます（動画ごと）。\n"
                                "行を押すとその位置へ移り、直す前・直した後を切りかえて、少し手前から再生できます。\n"
                                "「OK／気になる／あとで」とひとことメモを残すと、AI がそれを読んで、直しに使います。\n"
@@ -17847,12 +17946,13 @@ class App:
         b = getattr(self, "b_review", None)
         if b is None:
             return
-        left = sum(1 for p in self.files for it in self.review_items(p) if it["verdict"] not in REVIEW_DONE)
+        n = review_counts(it for p in self.files for it in self.review_items(p))
+        left = [f"{t} {n[k]}" for k, t in (("again", "再確認"), ("new", "まだ"), ("later", "あとで")) if n[k]]
         here = self.review_items(self.cur_path) if self.cur_path else []
         mine = sum(1 for it in here if it["verdict"] not in REVIEW_DONE)
-        b.config(text="確認リスト…" + (f"（まだ {left}）" if left else ""))
+        b.config(text="確認リスト…" + (f"（{'・'.join(left)}）" if left else ""))
         self.fl_review_note.config(
-            text=("" if not self.cur_path else f"この動画：{len(here)} 件（まだ {mine}）" if here else "この動画には、届いていません"),
+            text=("" if not self.cur_path else f"この動画：{review_count_text(here, '')}" if here else "この動画には、届いていません"),
             foreground=ui_color("note" if mine else "muted"))
 
     def review_add(self, path, rows):
@@ -17873,6 +17973,28 @@ class App:
             ids.append(rid)
         self.review_changed()
         return ids
+
+    def review_recheck(self, rows):
+        """行を「再確認」にする（rows ＝ [(番号, 直した内容, 始まり, 終わり, 場所を決め直したか)]）。今の結果・メモ・場所は、前の回（hist）へ移す。
+        変えた行の一覧 [(動画, 行)] を返す"""
+        want, out = {r[0].upper(): r for r in rows}, []
+        for v in self.review["videos"].values():
+            for it in v["items"]:
+                r = want.get(it["id"].upper())
+                if not r:
+                    continue
+                old = {k: it.get(k) or "" for k in ("verdict", "memo", "judged", "fix", "fixed")}
+                it["hist"] = list(it.get("hist") or []) + [dict(old, s=it["s"], e=it["e"])]
+                it.update(verdict="", memo="", judged="", fix=r[1], fixed=time.strftime("%Y-%m-%d %H:%M"), s=int(r[2]), e=int(r[3]))
+                if r[4]:                               # 今の動画で場所を決め直した ＝ 「録り直されています」の印を外す
+                    try:
+                        it["size"] = os.path.getsize(v["path"])
+                    except OSError:
+                        pass
+                out.append((v["path"], it))
+        if out:
+            self.review_changed()
+        return out
 
     def review_remove(self, path, ids):
         """行を消す（path が None なら、全部の動画から探す）。消した行の一覧を返す"""
@@ -19801,9 +19923,10 @@ class App:
             return mcp_text("\n".join(lines))
         if name == "list_review_items":                   # 確認リストと、人の結果（v1.76.0。見るだけ）
             st = str(args.get("status") or "").strip().lower()
-            keep = {"": None, "all": None, "todo": ("", "later"), "ok": ("ok",), "bad": ("bad",), "later": ("later",)}
+            keep = {"": None, "all": None, "todo": ("new", "again", "later"), "ok": ("ok",), "bad": ("bad",), "later": ("later",),
+                    "recheck": ("again",), "again": ("again",), "再確認": ("again",), "new": ("new",)}
             if st not in keep:
-                return mcp_text("status は、todo（まだ・あとで）・ok・bad（気になる）・later（あとで）のどれかにしてください（省くと全部）。", True)
+                return mcp_text("status は、todo（まだ・再確認・あとで）・new（まだ）・recheck（再確認）・ok・bad（気になる）・later（あとで）のどれかにしてください（省くと全部）。", True)
             if args.get("all"):
                 paths = list(s["files"])
             elif s["err"] or not s["path"]:
@@ -19817,15 +19940,15 @@ class App:
                     continue
                 iq = info(q)
                 fps = iq["fps"] if iq else None
-                n = {k: sum(1 for it in items if it["verdict"] == k) for k in ("", "ok", "bad", "later")}
-                lines.append(f"動画：{base(q)}　{len(items)} 件（まだ {n['']}・OK {n['ok']}・気になる {n['bad']}・あとで {n['later']}）")
+                n = review_counts(items)
+                lines.append(f"動画：{base(q)}　{len(items)} 件（まだ {n['new']}・再確認 {n['again']}・OK {n['ok']}・気になる {n['bad']}・あとで {n['later']}）")
                 try:
                     size = os.path.getsize(q)
                 except OSError:
                     size = None
                 if any(it.get("size") and size and it["size"] != size for it in items):
                     lines.append("  ※この動画は、送ったあとで録り直されています（大きさが違う行があります。位置がずれているかもしれません）。")
-                show = [it for it in review_sorted(items) if keep[st] is None or it["verdict"] in keep[st]]
+                show = [it for it in review_sorted(items) if keep[st] is None or review_state(it) in keep[st]]
                 total += len(show)
                 lines += ["  " + review_line(it, fps) for it in show] or ["  （当てはまる行はありません）"]
             gone = [v["path"] for k, v in s["review"].items() if k not in {review_key(q) for q in s["files"]}]
@@ -20837,10 +20960,11 @@ MCP_TOOLS = [
                               "（時刻・コマ番号・明るすぎ／暗すぎの量・☑ か）。まだ調べていなければ、そう返す（調べるのは make_head_fix）。",
               {"video": _MCP_VIDEO}),
     _mcp_tool("list_review_items", "確認リスト（AI が送った「確認してほしい所」）と、人が付けた結果を読む（見るだけ）：番号・優先度・場所（再生時間とコマ番号）・"
-                                   "見てほしい点・結果（OK／気になる／あとで／まだ）・人のひとことメモ。「気になる」とメモを、次の直しに使う。"
+                                   "見てほしい点・結果（OK／気になる／あとで／まだ／再確認）・人のひとことメモ・前の回の結果とメモ（履歴）。「気になる」とメモを、次の直しに使う。"
+                                   "直し直したら、recheck_review_items で、同じ行を「再確認」にする。"
                                    "人が画面で隠した行（済んだ行）も出る。all=true で、一覧の全部の動画。",
               {"video": _MCP_VIDEO, "all": {"type": "boolean", "description": "一覧の全部の動画を読むとき true"},
-               "status": {"type": "string", "description": "絞りこみ：todo（まだ・あとで）／ ok ／ bad（気になる）／ later（あとで）。省くと全部"}}),
+               "status": {"type": "string", "description": "絞りこみ：todo（まだ・再確認・あとで）／ new（まだ）／ recheck（再確認。直し直して、人の結果を待っている行）／ ok ／ bad（気になる）／ later（あとで）。省くと全部"}}),
     _mcp_tool("get_record_log", "動画の横にある録画の記録（.録画の記録.json）を読む：コマ数、足したコマ・落としたコマ、"
                                 "音声とのずれ、書き込みの遅れ、テープの終わりの候補など。長い一覧は頭だけ。",
               {"video": _MCP_VIDEO}),
@@ -20865,6 +20989,8 @@ MCP_NOW = (
     "make_fix の mode ＝ finish ＝ finish_fix と同じ（finish_fix が道具の一覧に出ないとき用。start ＝ 採用してある範囲の中の位置・end は同じ値でよい。v1.77.2 から）",
     "add_review_items ＝ 人に確認してほしい所を「確認リスト」に送る（items ＝ start・end・note・priority[high／mid／low]）／ list_review_items ＝ 一覧と、人の結果（OK／気になる／あとで）とメモを読む（見るだけ）／"
     " remove_review_items ＝ 取り下げる（v1.76.0 から）",
+    "recheck_review_items ＝ 「気になる」を直し直した行を、同じ番号のまま「再確認」にする（items ＝ id・fix[何を直したか]・start・end[変えるときだけ]）。"
+    "この道具が一覧に出ないときは、add_review_items の items に id と fix を入れても同じ／ list_review_items の status ＝ recheck で、再確認だけ（v1.78.0 から）",
     "make_fix の mode ＝ flat（地が 1色の場面）／ picture（絵のある場面）／ lift（動く場面の頭の浮き。v1.69.0 から）／ manual（手で決める。v1.73.0 から）",
     "make_fix の bands ＝ true で、picture の仕上げに横の帯も消す（省くと切。v1.73.0 から）",
     "make_fix の gain_start・gain_end（倍率。黒が軸）か add_start・add_end（足し引き）＝ manual のときの値。1 コマの範囲でも使える",
@@ -20880,6 +21006,7 @@ MCP_NOW = (
     "check_flicker_fix の position ＝ そのコマの判定と数字を先頭に出す",
 )
 MCP_NEWS = (
+    ("1.78.0", "確認リストの「再確認」：recheck_review_items（直し直した行を、同じ番号のまま再確認にする。add_review_items の items に id と fix でも同じ）・list_review_items に status=recheck と履歴"),
     ("1.77.2", "make_fix の mode=finish（finish_fix と同じ）／仕上げの計算：1フィールドだけ大きく暗い所も戻す・動く絵に薄い横のむらを作りにくくした"),
     ("1.77.0", "残った点滅を消す仕上げ：make_fix の finish=true（どの mode でも）・finish_fix（採用してある直しに、あとから掛けた試しを作る）"),
     ("1.76.0", "確認リスト：add_review_items（確認してほしい所を人に送る）・list_review_items（人の結果とメモを読む。見るだけ）・remove_review_items（取り下げる）"),
@@ -20890,7 +21017,7 @@ MCP_NEWS = (
 )
 MCP_GUIDE = ("テープ工房（VHS の録画・補正・エンコードのソフト）の道具です。get_・list_・check_ で始まる道具は読むだけで、設定や動画は変えません。"
              "scan_flicker・make_fix・finish_fix・apply_fix・discard_fix・remove_fix・redo_fixes・stop_job・get_job は、明るさの揺れを探す・ならす操作、"
-             "add_review_items・remove_review_items は、人に確認してほしい所を「確認リスト」に送る・取り下げる操作で、どれも、"
+             "add_review_items・recheck_review_items・remove_review_items は、人に確認してほしい所を「確認リスト」に送る・直し直した行を「再確認」にする・取り下げる操作で、どれも、"
              "人が「AI連携」の窓で「AIに操作も許す」に印を入れている間だけ使えます（元の録画ファイルは変えません）。"
              "補正の設定を変えたいときは、値を提案して、人にソフトの画面で入れてもらってください。"
              "ソフトが起動していて、右上の「AI連携…」がオンの間だけ使えます。")
@@ -21165,16 +21292,29 @@ MCP_ACT_TOOLS = [
     _mcp_act("add_review_items", "人に確認してほしい所を、テープ工房の「確認リスト」に送る（動画ごとの一覧に並び、人が位置へ移って、直す前・後を見比べ、"
                                  "「OK／気になる／あとで」とひとことメモを返す。結果は list_review_items で読む）。動画・設定・直しは変えない。"
                                  "画面で選んでいる動画・位置も変えない。一覧はソフトを閉じても残る。"
-                                 f"1回に {REVIEW_ADD_MAX} か所まで・動画 1本に {REVIEW_MAX} か所まで。note は、何を見てほしいかを 1文で（例：白い服が一瞬暗くならないか）。",
+                                 f"1回に {REVIEW_ADD_MAX} か所まで・動画 1本に {REVIEW_MAX} か所まで。note は、何を見てほしいかを 1文で（例：白い服が一瞬暗くならないか）。"
+                                 "「気になる」が付いた所を直し直したときは、新しく足さずに recheck_review_items を使う（その道具が無ければ、ここの items に id と fix を入れても同じ）。",
              {"video": _MCP_VIDEO,
               "items": {"type": "array", "description": "確認してほしい所の一覧",
                         "items": {"type": "object", "properties": {
                             "start": dict(_MCP_POS, description="始まり。コマ番号か時間"),
                             "end": dict(_MCP_POS, description="終わり。コマ番号か時間。省くと、始まりと同じ（1 コマ）"),
                             "note": {"type": "string", "description": f"見てほしい点（{REVIEW_NOTE} 字まで）"},
-                            "priority": {"type": "string", "description": "優先度：high（高）／ mid（中。省くとこれ）／ low（低）"}},
-                            "required": ["start", "note"]}}}, ("items",)),
-    _mcp_act("remove_review_items", "確認リストに送った所を、取り下げる（行を消す。人が付けた結果とメモも一緒に消える）。動画・設定・直しは変えない。",
+                            "priority": {"type": "string", "description": "優先度：high（高）／ mid（中。省くとこれ）／ low（低）"},
+                            "id": {"type": "string", "description": "もうある行を「再確認」にするときだけ：行の番号（例 R3）。このとき start・end は、場所を変えるときだけ。note・priority は使わない（前のまま）"},
+                            "fix": {"type": "string", "description": f"id を付けたときだけ：何を直したかのひとこと（{REVIEW_FIX} 字まで）"}}}}}, ("items",)),
+    _mcp_act("recheck_review_items", "確認リストの行を、同じ番号のまま「再確認」に変える（人が「気になる」を付けた所を直し直したときに使う。新しい行は足さない）。"
+                                     "人の画面で、いちばん上に色つきで出て、前の結果とメモ・今回直した内容が並ぶ。前の結果とメモは、履歴に残る。"
+                                     "人が「OK／気になる／あとで」を選ぶと、「再確認」は外れる。動画・設定・直しは変えない。"
+                                     f"1回に {REVIEW_ADD_MAX} 行まで。1つでもまちがいがあれば、どれも変えない。",
+             {"items": {"type": "array", "description": "「再確認」にする行の一覧（動画は、番号で決まる）",
+                        "items": {"type": "object", "properties": {
+                            "id": {"type": "string", "description": "行の番号（list_review_items に出る。例 R3）"},
+                            "fix": {"type": "string", "description": f"何を直したかのひとこと（{REVIEW_FIX} 字まで。例：倍率を 1.18 に上げて、暗さをまわりに合わせた）"},
+                            "start": dict(_MCP_POS, description="新しい始まり。コマ番号か時間。省くと、前のまま"),
+                            "end": dict(_MCP_POS, description="新しい終わり。コマ番号か時間。省くと、前のまま")},
+                            "required": ["id"]}}}, ("items",)),
+    _mcp_act("remove_review_items", "確認リストに送った所を、取り下げる（行を消す。人が付けた結果とメモ・前の回の履歴も一緒に消える。直し直した行は、消さずに recheck_review_items）。動画・設定・直しは変えない。",
              {"ids": {"type": "array", "items": {"type": "string"}, "description": "取り下げる行の番号（add_review_items・list_review_items に出る。例 R3）"}}, ("ids",)),
     _mcp_act("redo_fixes", "作品を 1本決めて、その ならした所を、同じ範囲・同じ直し方のまま、今の版の計算でまとめて作り直す"
                            "（画面の「まとめてやり直す…」と同じ処理）。出来た所から入れかわる。前の ならした動画は「….前」として横に残り、"
@@ -21358,6 +21498,11 @@ class McpActs:
             return mcp_text("items に、確認してほしい所（start・end・note・priority）を 1つ以上入れてください。", True)
         if len(raw) > REVIEW_ADD_MAX:
             return mcp_text(f"1回に送れるのは {REVIEW_ADD_MAX} か所までです（{len(raw)} か所ありました）。分けて送ってください。", True)
+        ids = [str(it.get("id") if it.get("id") is not None else "").strip() for it in raw if isinstance(it, dict)]
+        if any(ids):                                   # id ＝ もうある行を「再確認」にする（recheck_review_items と同じ。v1.78.0）
+            if len(ids) != len(raw) or not all(ids):
+                return mcp_text("id を付けたもの（「再確認」にする行）と、付けないもの（新しく足す所）は、分けて送ってください。どれも変えていません。", True)
+            return self.do_recheck_review_items(args, s)
         fps, rows = i["fps"], []
         for k, it in enumerate(raw, 1):
             if not isinstance(it, dict):
@@ -21396,6 +21541,55 @@ class McpActs:
         return mcp_text((f"確認リストに {len(ids)} か所送りました：{base}（番号 {'・'.join(ids)}）。" if ids else f"新しく送った所はありません：{base}。")
                         + (f"同じ場所・同じ文の {dup} か所は、もうあるので足していません。" if dup else "")
                         + "\n人が、テープ工房の「明るさの揺れ」のタブの「確認リスト…」で見ます。結果は list_review_items で読めます。")
+
+    def do_recheck_review_items(self, args, s):
+        """確認リストの行を、同じ番号のまま「再確認」にする（v1.78.0）"""
+        raw = args.get("items")
+        if isinstance(raw, dict):
+            raw = [raw]
+        if not isinstance(raw, list) or not raw:
+            return mcp_text("items に、「再確認」にする行（id・fix・start・end）を 1つ以上入れてください。", True)
+        if len(raw) > REVIEW_ADD_MAX:
+            return mcp_text(f"1回に変えられるのは {REVIEW_ADD_MAX} 行までです（{len(raw)} 行ありました）。分けて送ってください。", True)
+        have = {it["id"].upper(): (v["path"], it) for v in s["review"].values() for it in v["items"]}
+        rows, infos, none = [], {}, "どれも変えていません。"
+        for k, r in enumerate(raw, 1):
+            rid = str(r.get("id") if r.get("id") is not None else "").strip().upper() if isinstance(r, dict) else ""
+            if not rid:
+                return mcp_text(f"{k} つめに、id（行の番号。例 R3）がありません。{none}", True)
+            if rid not in have:
+                return mcp_text(f"{rid} の行はありません（list_review_items で番号を確かめてください）。{none}", True)
+            if rid in {x[0] for x in rows}:
+                return mcp_text(f"{rid} が 2 回入っています。{none}", True)
+            p, it = have[rid]
+            pos = {key: str(r.get(key)).strip() for key in ("start", "end") if r.get(key) is not None and str(r.get(key)).strip()}
+            a, b = it["s"], it["e"]
+            if p not in infos:                         # 場所を変えないときも、返す文に再生時間を出すために調べる（調べられなくても、進める）
+                infos[p] = s["finfo"].get(p) or probe_video(s["ffprobe"], p)
+            i = infos[p]
+            if pos:
+                if not i:
+                    return mcp_text(f"{rid} の動画（{os.path.basename(p)}）の長さを調べられないので、場所を変えられません。{none}", True)
+                try:
+                    a = int(parse_position(pos["start"], i["fps"], i["nframes"])) if "start" in pos else a
+                    b = int(parse_position(pos["end"], i["fps"], i["nframes"])) if "end" in pos else b
+                except ValueError as e:
+                    return mcp_text(f"{rid} の位置が読めません：{e}　{none}".replace("\n", " "), True)
+                if b < a:
+                    return mcp_text(f"{rid} は、終わり（#{b}）が始まり（#{a}）より前になります。start と end の両方を入れてください。{none}", True)
+            rows.append((rid, review_clean(r.get("fix"), REVIEW_FIX), a, b, len(pos) == 2))
+        done = self.app.mcp_main(lambda: self.app.review_recheck(rows))
+        lines = []
+        for p, it in done:
+            h, fps = it["hist"][-1], (infos.get(p) or {}).get("fps")
+            moved = (h["s"], h["e"]) != (it["s"], it["e"])
+            self.log(f"確認リストを「再確認」にした  {os.path.basename(p)}  {it['id']}  #{it['s']} 〜 #{it['e']}  {it['fix']}")
+            lines.append(f"  {it['id']}（{os.path.basename(p)}）：{len(it['hist']) + 1}回目　前の結果 {dict(REVIEW_VERDICTS).get(h['verdict'], 'なし')}　場所 {review_where(it, fps)}"
+                         + (f"　← 前は {review_where(h, fps)}" if moved else "") + ("" if it["fix"] else "　※fix（何を直したか）が書かれていません"))
+        miss = [x[0] for x in rows if x[0] not in {it["id"].upper() for _, it in done}]
+        return mcp_text(f"{len(done)} 行を「再確認」にしました（番号は同じ。前の結果とメモは、履歴に残っています）：\n" + "\n".join(lines)
+                        + (f"\n見つからなかった番号（途中で消された）：{'・'.join(miss)}" if miss else "")
+                        + "\n人の結果は、list_review_items（status=recheck で、まだ見ていない再確認だけ）で読めます。", not done)
 
     def do_remove_review_items(self, args, s):
         ids = args.get("ids")
