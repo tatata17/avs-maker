@@ -20877,34 +20877,46 @@ def mcp_forward(name, args):
         return mcp_text(f"テープ工房につながりませんでした（起動しているか、「AI連携」がオンかを確かめてください）。{type(e).__name__}", True)
 
 
-MCP_LIVE = {"tools": None, "version": None}
+MCP_LIVE = {"tools": None, "version": None, "shown": None}      # shown ＝ AI のアプリに最後に渡した（か、変わったと知らせた）一覧
+MCP_LIVE_LOCK = threading.Lock()
+MCP_WATCH_SEC = 2.0
 
 
 def mcp_live_tools():
     """橋渡し：道具の一覧。起動中のソフトからもらう（v1.73.0。ソフトを更新したあと、橋渡し[AI のアプリが動かしている古いほう]を
-    開き直さなくても、新しい道具が出るように）。もらえないときは、この橋渡し自身の一覧"""
+    開き直さなくても、新しい道具が出るように）。もらえないときは、前にもらった一覧か、この橋渡し自身の一覧（次に、もらい直す）"""
     own = MCP_TOOLS + MCP_ACT_TOOLS
-    try:
-        with open(MCP_FILE, encoding="utf-8") as f:
-            ver = str(json.load(f).get("version"))
-    except (OSError, ValueError, AttributeError):
-        return MCP_LIVE["tools"] or own
-    if MCP_LIVE["tools"] is None or MCP_LIVE["version"] != ver:
-        got = mcp_forward("__tools__", {})
-        tools = got.get("tools") if isinstance(got, dict) else None
-        ok = isinstance(tools, list) and tools and all(isinstance(t, dict) and isinstance(t.get("name"), str) and isinstance(t.get("inputSchema"), dict) for t in tools)
-        MCP_LIVE["tools"], MCP_LIVE["version"] = (tools if ok else own), ver
-    return MCP_LIVE["tools"]
+    with MCP_LIVE_LOCK:
+        try:
+            with open(MCP_FILE, encoding="utf-8") as f:
+                ver = str(json.load(f).get("version"))
+        except (OSError, ValueError, AttributeError):
+            return MCP_LIVE["tools"] or own
+        if MCP_LIVE["tools"] is None or MCP_LIVE["version"] != ver:
+            got = mcp_forward("__tools__", {})
+            tools = got.get("tools") if isinstance(got, dict) else None
+            if not (isinstance(tools, list) and tools and all(isinstance(t, dict) and isinstance(t.get("name"), str) and isinstance(t.get("inputSchema"), dict) for t in tools)):
+                return MCP_LIVE["tools"] or own
+            MCP_LIVE["tools"], MCP_LIVE["version"] = tools, ver
+        return MCP_LIVE["tools"]
 
 
-def mcp_tools_changed():
-    """橋渡し：起動中のソフトの版が、前に道具の一覧を渡したときと変わったか（変わっていたら、AI のアプリに「一覧が変わった」と知らせる）"""
-    try:
-        with open(MCP_FILE, encoding="utf-8") as f:
-            ver = str(json.load(f).get("version"))
-    except (OSError, ValueError, AttributeError):
-        return False
-    return MCP_LIVE["version"] is not None and ver != MCP_LIVE["version"]
+def mcp_watch(send):
+    """橋渡し：AI のアプリに渡した一覧と、起動中のソフトの一覧がちがっていたら、「一覧が変わった」と 1回だけ知らせる。
+    頼みが来なくても気づけるように、別に見ている（v1.77.0 までは、頼みに答えるときに新しい一覧を覚えてしまい、知らせが送られなかった）"""
+    while True:
+        time.sleep(MCP_WATCH_SEC)
+        try:
+            if MCP_LIVE["shown"] is None:             # まだ一覧を渡していない：次に聞かれたとき、新しいほうを渡す
+                continue
+            now = mcp_live_tools()
+            if now != MCP_LIVE["shown"]:
+                MCP_LIVE["shown"] = now
+                send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        except OSError:                               # AI のアプリが閉じた
+            return
+        except Exception:
+            pass
 
 
 def mcp_answer(msg):
@@ -20924,7 +20936,8 @@ def mcp_answer(msg):
     elif method == "ping":
         res = {}
     elif method == "tools/list":
-        res = {"tools": mcp_live_tools()}
+        MCP_LIVE["shown"] = mcp_live_tools()
+        res = {"tools": MCP_LIVE["shown"]}
     elif method == "tools/call":
         name, args = params.get("name"), params.get("arguments")
         if not isinstance(name, str) or not re.fullmatch(r"[a-z_]{3,40}", name) or name not in [t["name"] for t in mcp_live_tools()]:
@@ -20937,7 +20950,13 @@ def mcp_answer(msg):
 
 def mcp_bridge():
     """「--mcp」で起動したとき：窓は開かず、AI のアプリと標準入出力（1行に 1つの JSON）で話す"""
-    fin, fout = sys.stdin.buffer, sys.stdout.buffer
+    fin, fout, lock = sys.stdin.buffer, sys.stdout.buffer, threading.Lock()
+
+    def send(obj):
+        with lock:
+            fout.write(json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n")
+            fout.flush()
+    threading.Thread(target=mcp_watch, args=(send,), daemon=True).start()
     while True:
         line = fin.readline()
         if not line:
@@ -20949,14 +20968,8 @@ def mcp_bridge():
             ans = mcp_answer(json.loads(line.decode("utf-8")))
         except ValueError:
             ans = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
-        changed = mcp_tools_changed()
         if ans is not None:
-            fout.write(json.dumps(ans, ensure_ascii=False).encode("utf-8") + b"\n")
-            fout.flush()
-        if changed:                                   # ソフトが更新された：AI のアプリに、道具の一覧を読み直してもらう
-            mcp_live_tools()
-            fout.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}).encode("utf-8") + b"\n")
-            fout.flush()
+            send(ans)
 
 
 def mcp_field_means(ffmpeg, path, t, nframes, tff=True, crop=None):
